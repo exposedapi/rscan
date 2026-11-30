@@ -8,7 +8,7 @@ import (
 
 // 配额不够时, 留下来的必须是更可能有回显的那些。
 //
-// 背景: 实测 某科研站 归并出 2159 个不同端点, 按 800 的配额只能留三分之一。
+// 背景: 实测某科研站归并出 2159 个不同端点, 按 800 的配额只能留三分之一。
 // 原来在"带参数"这一档内部按字典序排 —— 留下哪些全看参数名首字母,
 // 等于按首字母抽签。打分不增加任何请求, 只是把同样的配额花在对的地方。
 func TestSearchLikeParamsOutrankOpaqueOnes(t *testing.T) {
@@ -105,7 +105,7 @@ func newRankTestCrawler(t *testing.T) *Crawler {
 // 这条是整个打分改动的意义所在, 也是唯一能证明它有用的测试形状:
 // 造一批字母序靠前但参数无关紧要的端点填满配额, 再放几个字母序靠后
 // 但带着搜索词和跳转参数的。按字典序排的话后者一个都进不来 ——
-// 实测 某科研站 就是这个局面, 2159 个端点只能留 800 个。
+// 实测某科研站就是这个局面, 2159 个端点只能留 800 个。
 func TestValuableEndpointsSurviveTheCap(t *testing.T) {
 	c := gateCrawler(t)
 	c.MaxPassiveEndpoints = 50

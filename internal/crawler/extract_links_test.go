@@ -26,7 +26,7 @@ func hasLink(links []string, want string) bool {
 
 // hreflang 指向的往往是一整套独立应用, 不能漏。
 //
-// 实测 某零售站 首页挂着 85 条 hreflang, 指向四十多个区域子域
+// 实测某零售站首页挂着 85 条 hreflang, 指向四十多个区域子域
 // (ae/ar/au/eu/tn/ma/il...), 每个都是完整的站点。
 // 区域站的版本常常不一致, 落后一个补丁就是机会。
 // 而扫描器原来完全不看 <link>, 这些一条都进不来。

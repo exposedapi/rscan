@@ -111,7 +111,7 @@ func TestDataAttrAllowlistOn152ActionNames(t *testing.T) {
 // 对照: 改动本来要收的名字一个都不能少 —— 现有测试里的、真实页面上见过的 (gov.uk、某零售站、门户)。
 func TestDataAttrAllowlistKeepsRealAndDocumentedNames(t *testing.T) {
 	names := []string{
-		// gov.uk / 某零售站 真实页面
+		// gov.uk / 某零售站真实页面
 		"data-source-url", "data-ga4-search-url", "data-cmp-config-cart-url", "data-cmp-config-mini-cart-url",
 		// 门户 真实页面 (埋点副本之外还有真新地址, 见 portalFresh)
 		"data-nlog-target-url", "data-ie-url", "data-band-url", "data-blog-url", "data-cafe-url", "data-calendar-url",

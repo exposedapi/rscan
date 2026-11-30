@@ -15,7 +15,7 @@ import (
 	"github.com/r1s1226/rscan/internal/scanner"
 )
 
-// 仿 该物流站 的夹具 (前 200 个请求正常, 随后到第 700 个全是 429, 再恢复; 限速页是带标题的大页面): 覆盖留档、
+// 仿该物流站的夹具 (前 200 个请求正常, 随后到第 700 个全是 429, 再恢复; 限速页是带标题的大页面): 覆盖留档、
 // 文本报告、日志都要如实交代, 且这样的扫描不能再印一句干巴巴的「未发现 XSS 漏洞」。
 // 真有漏洞的 /v 页面也被限速 → 0 发现, 正是用户遇到的「假干净」。
 func TestSustainedShapedScanSaysItWasRateLimited(t *testing.T) {

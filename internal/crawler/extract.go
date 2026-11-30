@@ -539,7 +539,7 @@ func Extract(base *url.URL, body []byte) *PageInfo {
 				}
 			case "link":
 				// <link> 是块被整个漏掉的面。最值钱的是 hreflang:
-				// 实测 某零售站 首页挂着 85 条, 指向四十多个区域子域
+				// 实测某零售站首页挂着 85 条, 指向四十多个区域子域
 				// (ae/ar/au/eu/tn/ma/il...), 每个都是一整套应用。
 				// 区域站的版本常常不一致, 落后一个补丁就是机会。
 				// canonical、next/prev 同样值得跟。
@@ -599,8 +599,8 @@ func Extract(base *url.URL, body []byte) *PageInfo {
 				}
 			}
 			// data-* 里的地址。前端驱动的导航普遍把目标写在这儿,
-			// 点击才跳转, 页面上根本没有 a 标签 —— 实测 某科研站 和
-			// 某零售站 首页各有十五六个。
+			// 点击才跳转, 页面上根本没有 a 标签 —— 实测某科研站和
+			// 某零售站首页各有十五六个。
 			//
 			// 那九个老名字 (data-url、data-href、data-src ……) 照旧收, 不管在什么标签上:
 			// img/video 上的 data-src 大多是静态图片, 由 addLink 里的静态后缀过滤挡掉;

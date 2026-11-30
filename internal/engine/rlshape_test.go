@@ -1,6 +1,6 @@
 package engine
 
-// 仿 某物流站 的限速夹具 (RL1L): 前 200 个请求全部正常, 随后一大段 (到第 700 个) 全是 429, 之后恢复。
+// 仿某物流站的限速夹具 (RL1L): 前 200 个请求全部正常, 随后一大段 (到第 700 个) 全是 429, 之后恢复。
 // 站点是合成的 (一个首页、40 个栏目、400 个带查询参数的详情页、少量真有漏洞的页面),
 // 请求量够大, 429 窗口能同时落在抓取阶段和侦察阶段。
 //
@@ -121,7 +121,7 @@ func rlLalaRun(t *testing.T, window rlDecider, kind string) rlLalaNumbers {
 	return out
 }
 
-// TestRateLimitSustainedShape 在仿 该物流站 的夹具上记下数字 (RL_SHAPE_OUT=<文件> 时追加写出, 两棵树各跑一次并排比较)。
+// TestRateLimitSustainedShape 在仿该物流站的夹具上记下数字 (RL_SHAPE_OUT=<文件> 时追加写出, 两棵树各跑一次并排比较)。
 func TestRateLimitSustainedShape(t *testing.T) {
 	kinds := []string{rlHTML, rlShort, rlJSON}
 	for _, kind := range kinds {

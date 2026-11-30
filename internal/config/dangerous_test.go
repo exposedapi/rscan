@@ -114,22 +114,22 @@ func TestIsDangerousStillCatchesPathAndQuery(t *testing.T) {
 func TestIsDangerousFallsBackToWholeStringWhenUnsure(t *testing.T) {
 	cfg := newDangerCfg(t, "https://a.com/")
 	for _, u := range []string{
-		"logout",                            // 没有 scheme://
-		"/logout",                           // 相对路径
-		"dropzone.example.com/home",                  // 没有 scheme, 无从判断哪段是主机: 整串检查
-		"//dropzone.example.com/home",                // 协议相对写法, 同上
-		"/go?u=http://x.com/ok&drop=1",      // "://" 出现在查询串里, 不是 scheme 分隔
-		"/go?u=http://x.com/logout",         // 同上
-		"https://user:pw@dropzone.example.com/home",  // 带用户信息: 不去猜, 整串检查
-		"https://a.com;logout/",             // 主机部分有分号
-		"https://a.com:80logout/",           // 非数字端口
-		"https://a b.com/x drop",            // 空白
-		"https://[::1/logout",               // 方括号没闭合
-		"1http://dropzone.example.com/x",             // 不是合法 scheme
-		"https://%64rop.example.com/",       // 百分号编码的主机: 不去猜
-		"https://a.com/x?u=://logout",       // "://" 前面就是路径
-		"data://a.com/x;logout,",            // 其他 scheme 同样只剥主机, 路径里的关键字照旧命中
-		"http://a.com:8080:9090/x;delete=1", // 多个冒号
+		"logout",                                    // 没有 scheme://
+		"/logout",                                   // 相对路径
+		"dropzone.example.com/home",                 // 没有 scheme, 无从判断哪段是主机: 整串检查
+		"//dropzone.example.com/home",               // 协议相对写法, 同上
+		"/go?u=http://x.com/ok&drop=1",              // "://" 出现在查询串里, 不是 scheme 分隔
+		"/go?u=http://x.com/logout",                 // 同上
+		"https://user:pw@dropzone.example.com/home", // 带用户信息: 不去猜, 整串检查
+		"https://a.com;logout/",                     // 主机部分有分号
+		"https://a.com:80logout/",                   // 非数字端口
+		"https://a b.com/x drop",                    // 空白
+		"https://[::1/logout",                       // 方括号没闭合
+		"1http://dropzone.example.com/x",            // 不是合法 scheme
+		"https://%64rop.example.com/",               // 百分号编码的主机: 不去猜
+		"https://a.com/x?u=://logout",               // "://" 前面就是路径
+		"data://a.com/x;logout,",                    // 其他 scheme 同样只剥主机, 路径里的关键字照旧命中
+		"http://a.com:8080:9090/x;delete=1",         // 多个冒号
 	} {
 		want := oldIsDangerous(u)
 		if got := cfg.IsDangerous(u); got != want {

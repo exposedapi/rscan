@@ -542,7 +542,7 @@ func (s *Scanner) probeTemplateInjection(ctx context.Context, pageURL string, sl
 // 判据: 取出污点所在的那个"词" (以空白、引号、尖括号为界), 词里含有 ://
 // 说明它是个地址; 污点又出现在问号之后, 说明它是某个查询参数的取值。
 //
-// 实测依据: 某保险站 的五条 DOM 报告全出自同一个第三方像素,
+// 实测依据: 某保险站的五条 DOM 报告全出自同一个第三方像素,
 // 送 < 进去出来是 %253C —— 双重编码, 文档里一处原始尖括号都没有。
 func taintInsideURLQuery(value, taint string) bool {
 	i := strings.Index(value, taint)

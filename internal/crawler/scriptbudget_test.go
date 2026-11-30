@@ -51,7 +51,7 @@ func TestScriptBudgetFollowsRequestBudget(t *testing.T) {
 
 // 默认预算下的配额必须显著高于真实站点的脚本数, 否则等于没放开。
 //
-// 实测八个站点首页的同源脚本: 最多的 某科研站 二十五个, 合计五十三个。
+// 实测八个站点首页的同源脚本: 最多的某科研站二十五个, 合计五十三个。
 func TestDefaultBudgetCoversRealSites(t *testing.T) {
 	const measuredBiggestSite = 25
 	const measuredEightSitesTotal = 53

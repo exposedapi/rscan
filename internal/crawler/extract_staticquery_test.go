@@ -395,7 +395,7 @@ func TestCrawlerFetchesStaticSuffixWithRealQuery(t *testing.T) {
 // 8 张公开首页上的实测:
 // BASE 比 BEFORE 少 82 条链接, 其中 17 条带查询串。本轮之后: 7 条带真参数的回来 (163 的
 // cms-bucket .jpg?imageView&thumbnail=240x240 一条、带签名的 pdf 四条, 京东的 combo 样式合并地址两条),
-// 剩下 10 条都是 某科研站 (Drupal) 的 .css?tls2fv —— 纯缓存戳, 照旧不抓。
+// 剩下 10 条都是某科研站 (Drupal) 的 .css?tls2fv —— 纯缓存戳, 照旧不抓。
 // 数字随语料变化, 这里只断言"形状": 缓存戳的静态资源不出现, 真参数的回来, 名字后缀来源照旧。
 func TestRealPagesStaticQueryAndDataNames(t *testing.T) {
 	dir := realDataDirOrSkip(t)

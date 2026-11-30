@@ -41,3 +41,14 @@ jobs:
       # 完整跑法见 README: go test ./... -timeout 40m
       - name: go test -short
         run: go test ./... -short -timeout 20m
+
+      # lowprio 这组测试要求子进程以 NORMAL 优先级起步, 而这个前提随环境变:
+      # 不满足时 startPing 会把整组跳过 (见 lowprio_windows_test.go 里的说明)。
+      # 跳过在非 verbose 的输出里是隐形的, 于是上面那一步的"绿"分不清
+      # "测过了"和"根本没测到" —— 这正是这几条路径之前在 runner 上红了两轮
+      # 却看不出所以然的原因。单独 verbose 跑一遍, 让它在日志里留痕。
+      #
+      # -count=1 不能省: 上一步刚跑过, 不禁用缓存的话这里只会打印 (cached)。
+      - name: go test -v (lowprio 跑了还是跳过)
+        if: matrix.os == 'windows-latest'
+        run: go test ./internal/verify -short -count=1 -v -run TestOverlapLowPriority

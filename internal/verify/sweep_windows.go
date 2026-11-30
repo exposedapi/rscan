@@ -7,12 +7,15 @@ import (
 	"time"
 )
 
-// claimForRemoval 判断一个临时用户目录是否没人在用, 没人用就把它"认领"下来 (改名) 并返回新路径。
+// claimForRemoval judges whether a temporary user directory is being used by nobody, and when
+// nobody is using it "claims" it (by renaming it) and returns the new path.
 //
-// Windows 上有个可靠的判据: 目录里只要有任何文件被别的进程打开着, 整个目录就改不了名
-// (浏览器的缓存文件、lockfile 运行期间一直开着)。改名成功就说明没人占用, 并且同时完成了认领 ——
-// 两个进程同时清扫同一个目录时只有一个改名能成功。
-// 用改名而不是"尝试删除": 删除会把正在运行的浏览器的缓存删掉一半。
+// Windows has a reliable criterion: as long as any file in the directory is open in another process,
+// the whole directory cannot be renamed (the browser's cache files and lockfile stay open the whole
+// time it runs). A successful rename means nobody is holding it, and it completes the claim at the
+// same time -- when two processes sweep the same directory at once, only one of the renames can
+// succeed.
+// A rename rather than "try to delete": deleting would wipe out half the cache of a running browser.
 func claimForRemoval(path string, _ func() time.Time) (string, bool) {
 	claimed := path + ".rscan-sweep"
 	if err := os.Rename(path, claimed); err != nil {

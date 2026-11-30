@@ -9,33 +9,37 @@ import (
 	"testing"
 )
 
-// data-* 里装地址的属性不止 dataURLAttr 那九个精确名字。
+// The data-* attributes that hold a URL are not just dataURLAttr's nine exact names.
 //
-// 实测 24 个真实页面: gov.uk 的 data-source-url=/api/search/autocomplete.json、
-// data-ga4-search-url=/search/all, 某零售站的 data-cmp-config-cart-url,
-// 门户 一页十来种 data-*-url。这些是应用自己的接口, 页面上没有别处提到过。
-// 这里按名字后缀补收, 但要防住埋点噪声: 门户 首页 data-nlog-target-url 有 116 个、
-// data-ie-url 有 40 个, 几乎全是 <a href> 的埋点副本。
+// Measured on 24 real pages: gov.uk's data-source-url=/api/search/autocomplete.json and
+// data-ga4-search-url=/search/all, one retail site's data-cmp-config-cart-url,
+// a dozen kinds of data-*-url on one page of the portal. These are the application's own APIs, and
+// nowhere else on the page mentions them.
+// They are topped up here by name suffix, but telemetry noise has to be kept out: the portal's home page
+// had 116 data-nlog-target-url and 40 data-ie-url, almost all of them telemetry copies of an <a href>.
 
-// 名字以 -url/-uri/-endpoint/-api/-href 收尾的 data-* 地址要收, 而且带参数的要保留参数。
+// A data-* URL whose name ends in -url/-uri/-endpoint/-api/-href is to be taken, and one with parameters
+// has to keep its parameters.
 func TestDataAttrNameSuffixLinks(t *testing.T) {
 	names := []string{
 		"data-search-url", "data-source-url", "data-autocomplete-url", "data-cmp-config-cart-url",
 		"data-ga4-search-url", "data-ajax-url", "data-api-url", "data-load-url", "data-remote-endpoint",
 		"data-uri", "data-api", "data-nav-href", "data-Search-Suggest-URL",
 	}
-	// 一个名字一个页面: 每页的名额只有 dataURLExtraCap 个, 放在一起会互相挤。
+	// One name per page: each page has only dataURLExtraCap slots, and put together they would squeeze
+	// each other.
 	for i, n := range names {
 		body := fmt.Sprintf(`<html><body><div %s="/e/%s?p=1"></div></body></html>`, n, daName(i))
 		want := "https://a.com/e/" + daName(i) + "?p=1"
 		if links := linksOf(t, "https://a.com/", body); len(links) != 1 || links[0] != want {
-			t.Errorf("%s 应当只收到 %s, 实际 %v", n, want, links)
+			t.Errorf("%s should take only %s, got %v", n, want, links)
 		}
 	}
 }
 
-// 不该收的: 框架属性、没有地址类后缀的名字、拼在一起的名字、模板占位符、JSON、纯文本、
-// 静态资源、媒体标签。名字对了但值不像路径的也不收。
+// The ones that must not be taken: framework attributes, names with no URL-ish suffix, run-together
+// names, template placeholders, JSON, plain text, static assets, media tags. One whose name is right but
+// whose value is not path-like is not taken either.
 func TestDataAttrNameSuffixRejects(t *testing.T) {
 	body := `<html><body>
 <div data-controller="c" data-c-url-value="/r/stimulus?x=1"></div>
@@ -53,11 +57,12 @@ func TestDataAttrNameSuffixRejects(t *testing.T) {
 </body></html>`
 	links := linksOf(t, "https://a.com/", body)
 	for _, l := range links {
-		t.Errorf("不该收却收了: %s", l)
+		t.Errorf("should not have been accepted but was: %s", l)
 	}
 }
 
-// 精确名字的老白名单原样保留: 就地入账、不占额外名额、不受名额上限约束。
+// The old whitelist of exact names is kept exactly as it was: booked in on the spot, taking none of the
+// extra slots, and not bound by the slot cap.
 func TestDataAttrExactWhitelistStillWorks(t *testing.T) {
 	names := []string{"href", "url", "src", "link", "target-url", "action", "endpoint", "path", "route"}
 	var b strings.Builder
@@ -65,7 +70,7 @@ func TestDataAttrExactWhitelistStillWorks(t *testing.T) {
 	for i, n := range names {
 		fmt.Fprintf(&b, `<div data-%s="/w/%d?q=1"></div>`, n, i)
 	}
-	// 比额外名额上限多得多的精确名字地址, 一条都不能少
+	// far more exact-name URLs than the extra slot cap, and not one of them may be missing
 	for i := 0; i < dataURLExtraCap*3; i++ {
 		fmt.Fprintf(&b, `<div data-url="/w/many/%s"></div>`, daName(i))
 	}
@@ -74,16 +79,17 @@ func TestDataAttrExactWhitelistStillWorks(t *testing.T) {
 	for i, n := range names {
 		want := fmt.Sprintf("https://a.com/w/%d?q=1", i)
 		if !hasLink(links, want) {
-			t.Errorf("data-%s 没收到 %s, 实际 %v", n, want, links)
+			t.Errorf("data-%s did not take %s, got %v", n, want, links)
 		}
 	}
 	if len(links) != len(names)+dataURLExtraCap*3 {
-		t.Errorf("精确名字的地址数量变了: 期望 %d, 实际 %d", len(names)+dataURLExtraCap*3, len(links))
+		t.Errorf("the number of exact-name URLs changed: want %d, got %d", len(names)+dataURLExtraCap*3, len(links))
 	}
 }
 
-// 名额: 名字后缀认出来的地址每页最多新增 dataURLExtraCap 条, 按文档顺序先到先得,
-// 而且一律排在其他来源的链接后面, 原有链接的相对顺序不受影响。
+// Slots: at most dataURLExtraCap URLs recognised by their name suffix may be added per page, first come
+// first served in document order, and they always come after the links from the other sources, leaving
+// the relative order of the existing links unaffected.
 func TestDataAttrExtraCapAndOrder(t *testing.T) {
 	var b strings.Builder
 	b.WriteString(`<html><body><a href="/first">1</a>`)
@@ -94,28 +100,29 @@ func TestDataAttrExtraCapAndOrder(t *testing.T) {
 	links := linksOf(t, "https://a.com/", b.String())
 
 	if len(links) != 2+dataURLExtraCap {
-		t.Fatalf("应当是 2 条 a 链接加 %d 条额外地址, 实际 %d 条: %v", dataURLExtraCap, len(links), links)
+		t.Fatalf("should be 2 a links plus %d extra URLs, got %d: %v", dataURLExtraCap, len(links), links)
 	}
 	if links[0] != "https://a.com/first" || links[1] != "https://a.com/last" {
-		t.Errorf("原有链接的顺序被动到了: %v", links[:2])
+		t.Errorf("the order of the existing links was disturbed: %v", links[:2])
 	}
 	for i := 0; i < dataURLExtraCap; i++ {
 		want := "https://a.com/x/n" + daName(i)
 		if links[2+i] != want {
-			t.Errorf("第 %d 条额外地址应当是 %s, 实际 %s", i, want, links[2+i])
+			t.Errorf("extra URL number %d should be %s, got %s", i, want, links[2+i])
 		}
 	}
 }
 
-// 门户 式页面: 上百个埋点属性全是 <a href> 的副本, 属性可以在 a 之前也可以在之后,
-// 一条新地址都不该多出来 —— 输出和去掉这些属性之后逐字一致。
+// A portal-style page: the hundreds of telemetry attributes are all copies of an <a href>, the attribute
+// may come before the a or after it, and not one new URL should turn up -- the output is word for word
+// identical to the output with those attributes removed.
 func TestDataAttrTelemetryDuplicatesAddNothing(t *testing.T) {
 	var with, without strings.Builder
 	head, tail := "<html><body>", "</body></html>"
 	with.WriteString(head)
 	without.WriteString(head)
 	for i := 0; i < 116; i++ {
-		// 属性在前、a 在后的写法: 埋点属性先于 href 出现
+		// the form with the attribute first and the a after: the telemetry attribute appears before the href
 		fmt.Fprintf(&with, `<div data-nlog-target-url="/post/%s?from=nlog"></div>`, daName(i))
 	}
 	for i := 0; i < 116; i++ {
@@ -131,13 +138,14 @@ func TestDataAttrTelemetryDuplicatesAddNothing(t *testing.T) {
 	got := linksOf(t, "https://a.com/", with.String())
 	want := linksOf(t, "https://a.com/", without.String())
 	if strings.Join(got, "\n") != strings.Join(want, "\n") {
-		t.Errorf("埋点副本不该带来任何新地址: 多出 %d 条 (%d vs %d)", len(got)-len(want), len(got), len(want))
+		t.Errorf("telemetry copies must not bring in any new URL: %d extra (%d vs %d)", len(got)-len(want), len(got), len(want))
 	}
 }
 
-// 埋点属性排在 <a> 前面也不该占名额: 名额只数"入账时页面上还没有的地址",
-// 所以候选要等全页走完再统一处理。否则前面 dataURLExtraCap 个副本会把名额吃光,
-// 排在后面的真端点就进不来。
+// A telemetry attribute coming before the <a> must not take a slot either: the slots only count "URLs
+// that were not yet on the page when they were booked in", so the candidates have to wait until the
+// whole page has been walked and then be handled together. Otherwise the first dataURLExtraCap copies
+// would eat the slots up and the real endpoint further down could not get in.
 func TestDataAttrDuplicatesOfLaterLinksDoNotUseCap(t *testing.T) {
 	var b strings.Builder
 	b.WriteString("<html><body>")
@@ -150,23 +158,24 @@ func TestDataAttrDuplicatesOfLaterLinksDoNotUseCap(t *testing.T) {
 	b.WriteString(`<div data-feed-endpoint="/api/only-here.json"></div></body></html>`)
 	links := linksOf(t, "https://a.com/", b.String())
 	if !hasLink(links, "https://a.com/api/only-here.json") {
-		t.Errorf("排在埋点副本后面的真端点被挤掉了, 实际 %d 条: %v", len(links), links)
+		t.Errorf("the real endpoint coming after the telemetry copies was squeezed out, got %d: %v", len(links), links)
 	}
 	if len(links) != dataURLExtraCap*3+1 {
-		t.Errorf("应当是 %d 条 a 链接加 1 个真端点, 实际 %d 条", dataURLExtraCap*3, len(links))
+		t.Errorf("should be %d a links plus 1 real endpoint, got %d", dataURLExtraCap*3, len(links))
 	}
 }
 
-// 去重按端点签名: 同一个端点的一堆取值只占一个名额, 页面上别处已经有的端点不占名额。
+// Deduplication goes by endpoint signature: a pile of values for the same endpoint takes only one slot,
+// and an endpoint already present elsewhere on the page takes no slot.
 func TestDataAttrExtraDedupesByEndpoint(t *testing.T) {
 	var b strings.Builder
 	b.WriteString(`<html><body><a href="/search?q=hello">s</a>`)
 	for i := 0; i < 10; i++ {
-		// 和上面那条 a 是同一个端点, 只是参数值不同
+		// the same endpoint as the a above, only the parameter value differs
 		fmt.Fprintf(&b, `<div data-suggest-url="/search?q=v%d"></div>`, i)
 	}
 	for i := 0; i < 10; i++ {
-		// 这一批彼此是同一个端点, 但页面上没有别的地方提过
+		// this batch is all the same endpoint as each other, but nowhere else on the page has mentioned it
 		fmt.Fprintf(&b, `<div data-items-url="/share/pin?sm=s%d&where=w"></div>`, i)
 	}
 	b.WriteString(`<div data-feed-endpoint="/api/real.json"></div></body></html>`)
@@ -177,16 +186,18 @@ func TestDataAttrExtraDedupesByEndpoint(t *testing.T) {
 		"https://a.com/api/real.json",
 	}
 	if strings.Join(links, "\n") != strings.Join(want, "\n") {
-		t.Errorf("按端点去重的结果不对\n实际: %q\n期望: %q", links, want)
+		t.Errorf("the result of deduplicating by endpoint is wrong\ngot: %q\nwant: %q", links, want)
 	}
 }
 
-// daName 生成不含数字的三字母编号: 数字会被端点签名折成占位符, 测试要的是"不同端点"。
+// daName generates a three-letter number containing no digits: digits get folded into a placeholder by
+// the endpoint signature, and what the test wants is "different endpoints".
 func daName(i int) string {
 	return string([]rune{'a' + rune(i/676%26), 'a' + rune(i/26%26), 'a' + rune(i%26)})
 }
 
-// 候选再多也只入账 dataURLExtraCap 条, 几千个同类属性的页面不会撑大结果。
+// However many candidates there are, only dataURLExtraCap are booked in, so a page with a few thousand
+// attributes of this kind does not blow the result up.
 func TestDataAttrExtraStaysWithinCapOnHugePages(t *testing.T) {
 	var b strings.Builder
 	b.WriteString("<html><body>")
@@ -196,13 +207,15 @@ func TestDataAttrExtraStaysWithinCapOnHugePages(t *testing.T) {
 	b.WriteString("</body></html>")
 	links := linksOf(t, "https://a.com/", b.String())
 	if len(links) != dataURLExtraCap {
-		t.Errorf("候选再多也只入账 %d 条, 实际 %d 条", dataURLExtraCap, len(links))
+		t.Errorf("however many candidates there are, only %d are booked in, got %d", dataURLExtraCap, len(links))
 	}
 }
 
-// 攒候选本身也有上限 (只为保护内存): 前 dataURLExtraScanCap 个候选之后的属性不再考虑。
-// 这里让前面的候选全是别处已有的副本, 于是第 Cap 个位置上的真端点还能进来,
-// 再往后一位就被丢掉 —— 上限是有意为之的, 改它要连这条测试一起改。
+// Gathering the candidates has a cap of its own too (purely to protect memory): the attributes after the
+// first dataURLExtraScanCap candidates are no longer considered.
+// Here the leading candidates are all made copies of something present elsewhere, so the real endpoint
+// in position Cap can still get in, and one position further on it is discarded -- the cap is
+// deliberate, and changing it means changing this test along with it.
 func TestDataAttrExtraScanCapBoundary(t *testing.T) {
 	page := func(dups int) string {
 		var b strings.Builder
@@ -218,14 +231,15 @@ func TestDataAttrExtraScanCapBoundary(t *testing.T) {
 	}
 	const real = "https://a.com/the-real-endpoint"
 	if !hasLink(linksOf(t, "https://a.com/", page(dataURLExtraScanCap-1)), real) {
-		t.Errorf("第 %d 个候选应当还能进来", dataURLExtraScanCap)
+		t.Errorf("candidate number %d should still be able to get in", dataURLExtraScanCap)
 	}
 	if hasLink(linksOf(t, "https://a.com/", page(dataURLExtraScanCap)), real) {
-		t.Errorf("第 %d 个候选已经越过攒候选的上限, 不该进来", dataURLExtraScanCap+1)
+		t.Errorf("candidate number %d is already past the candidate-gathering cap and should not get in", dataURLExtraScanCap+1)
 	}
 }
 
-// 相对写法、协议相对写法、跨主机写法都要按页面地址正确解析。
+// The relative form, the protocol-relative form and the cross-host form all have to resolve correctly
+// against the page URL.
 func TestDataAttrExtraResolvesRelativeAndAbsolute(t *testing.T) {
 	body := `<html><body>
 <div data-list-url="./rel?x=1" data-items-url="../up?x=1" data-feed-url="//cdn.a.com/proto?x=1" data-api-url="https://other.example/abs?x=1"></div>
@@ -236,14 +250,15 @@ func TestDataAttrExtraResolvesRelativeAndAbsolute(t *testing.T) {
 		"https://cdn.a.com/proto?x=1", "https://other.example/abs?x=1",
 	} {
 		if !hasLink(links, want) {
-			t.Errorf("没解析出 %s, 实际 %v", want, links)
+			t.Errorf("did not resolve %s, got %v", want, links)
 		}
 	}
 }
 
-// ---------- 端到端 ----------
+// ---------- end-to-end ----------
 
-// 爬虫真跑一遍: data-search-url 这类属性里的端点要被抓到, 参数要登记成注入点。
+// The crawler really runs through once: the endpoints inside attributes like data-search-url have to be
+// fetched, and their parameters have to be registered as injection points.
 func TestCrawlerFollowsDataURLNameSuffix(t *testing.T) {
 	var (
 		mu   sync.Mutex
@@ -285,12 +300,12 @@ func TestCrawlerFollowsDataURLNameSuffix(t *testing.T) {
 	}
 	for _, p := range []string{"/s/da-search", "/api/da-source.json", "/s/da-auto", "/s/da-cart"} {
 		if !hit(p) {
-			t.Errorf("data-*-url 里的端点 %s 没被抓到, 命中: %v", p, hits)
+			t.Errorf("the endpoint %s inside a data-*-url was not fetched, matches: %v", p, hits)
 		}
 	}
 	for _, p := range []string{"/s/da-stimulus", "/s/da-theme.css", "/s/da-img"} {
 		if hit(p) {
-			t.Errorf("不该抓的 %s 被抓了", p)
+			t.Errorf("%s should not have been fetched but was", p)
 		}
 	}
 	got := map[string]bool{}
@@ -301,12 +316,12 @@ func TestCrawlerFollowsDataURLNameSuffix(t *testing.T) {
 	}
 	for _, name := range []string{"q_ds", "term_ds", "ac_ds", "cart_ds"} {
 		if !got[name] {
-			t.Errorf("参数 %s 没有登记成注入点", name)
+			t.Errorf("parameter %s was not registered as an injection point", name)
 		}
 	}
 	for _, name := range []string{"st_ds", "v", "img_ds"} {
 		if got[name] {
-			t.Errorf("不该登记的参数 %s 出现在注入点里", name)
+			t.Errorf("parameter %s should not have been registered but appears among the injection points", name)
 		}
 	}
 }

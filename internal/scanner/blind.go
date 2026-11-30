@@ -10,9 +10,9 @@ import (
 	"github.com/r1s1226/rscan/internal/model"
 )
 
-// BlindPlant 是一次盲打投放的记录。
+// BlindPlant is the record of one blind planting.
 type BlindPlant struct {
-	ID       string // 唯一标识, 回调到达时用它反查投放位置
+	ID       string // unique identifier, used to look the planting site back up when the callback arrives
 	URL      string
 	Method   string
 	Param    string
@@ -20,14 +20,16 @@ type BlindPlant struct {
 	Payload  string
 }
 
-// blindPayloads 生成盲打载荷。
+// blindPayloads builds the blind payloads.
 //
-// 盲打针对的是那些当场看不到结果的位置: 客服工单、后台日志、管理面板、
-// 邮件通知。数据在这些地方被渲染时, 触发的是运维或客服的浏览器,
-// 扫描器永远看不到响应, 所以只能靠外带回调来确认。
+// blind targets the positions where the result cannot be seen on the spot: support tickets,
+// back-office logs, admin panels, email notifications. When the data is rendered in those
+// places, what it fires is the browser of an operator or a support agent, the scanner never
+// sees the response, so the only way to confirm is an out-of-band callback.
 //
-// 每条载荷都带一个唯一 ID。回调到达时按 ID 就能反查出是哪个参数打进去的 ——
-// 没有这一步, 收到回调也不知道该怎么复现。
+// Every payload carries a unique ID. When the callback arrives, the ID is enough to look up
+// which parameter it was planted through -- without that step, a callback that arrives still
+// tells you nothing about how to reproduce it.
 func blindPayloads(callback, id string) []string {
 	base := strings.TrimSuffix(callback, "/") + "/" + id
 	return []string{
@@ -38,11 +40,12 @@ func blindPayloads(callback, id string) []string {
 	}
 }
 
-// ScanBlind 向可写入的注入点投放盲打载荷。
+// ScanBlind plants blind payloads into the writable injection points.
 //
-// 这一步会真的发送攻击载荷, 所以只在显式给出回调地址时才执行。
-// 它不产出漏洞结论 —— 结论要等回调到达, 可能是几分钟, 也可能是几天之后。
-// 扫描器能做的是把投放位置记清楚, 让回调到达时有据可查。
+// This step really does send attack payloads, so it only runs when a callback URL is given
+// explicitly. It produces no vulnerability verdict -- the verdict waits for the callback to
+// arrive, which may be minutes, or days, later. What the scanner can do is record the planting
+// sites clearly, so that there is evidence to check when the callback arrives.
 func (s *Scanner) ScanBlind(ctx context.Context, points []*model.InjectionPoint, callback string) []BlindPlant {
 	if callback == "" || len(points) == 0 {
 		return nil
@@ -69,7 +72,7 @@ func (s *Scanner) ScanBlind(ctx context.Context, points []*model.InjectionPoint,
 
 			id := "b" + detect.RandToken(10)
 			var planted []BlindPlant
-			limited := false // 登记的那一次投放收到的是限速响应
+			limited := false // the planting that got registered received a rate limited response
 
 			for _, pv := range blindPayloads(callback, id) {
 				if ctx.Err() != nil {
@@ -82,7 +85,7 @@ func (s *Scanner) ScanBlind(ctx context.Context, points []*model.InjectionPoint,
 					continue
 				}
 				if resp.RateLimited {
-					// 载荷多半没送达: 投放表照旧登记 (请求序列和表都与以前一致), 只在进度里如实标注。
+					// the payload most likely did not arrive: the planting table is registered as before (both the request sequence and the table are identical to before), it is only noted truthfully in the progress.
 					s.noteAuxInconclusive(req.URL)
 				}
 				if resp.Blocked {
@@ -94,7 +97,7 @@ func (s *Scanner) ScanBlind(ctx context.Context, points []*model.InjectionPoint,
 					ID: id, URL: effectiveURL(req), Method: req.Method,
 					Param: p.Name, Location: p.Location, Payload: pv,
 				})
-				break // 一个注入点投一条即可, 多了只是给对方增加噪声
+				break // one payload per injection point is enough, more only adds noise for the other side
 			}
 
 			mu.Lock()
@@ -104,14 +107,14 @@ func (s *Scanner) ScanBlind(ctx context.Context, points []*model.InjectionPoint,
 			mu.Unlock()
 
 			if s.Progress != nil {
-				result := "已投放 " + id
+				result := "planted " + id
 				if len(planted) == 0 {
-					result = "投放失败"
+					result = "planting failed"
 				} else if limited {
-					result += " (目标限速, 可能未送达)"
+					result += " (target rate limited, may not have arrived)"
 				}
 				s.Progress(Event{
-					Stage: "盲打", Done: n, Total: total,
+					Stage: "blind", Done: n, Total: total,
 					Method: p.Base.Method, URL: shortURL(p.Base.URL),
 					Param: p.Name, Result: result,
 				})
@@ -122,16 +125,16 @@ func (s *Scanner) ScanBlind(ctx context.Context, points []*model.InjectionPoint,
 	return plants
 }
 
-// BlindTable 把投放记录整理成可读的对照表。
+// BlindTable arranges the planting records into a readable lookup table.
 func BlindTable(plants []BlindPlant, callback string) string {
 	if len(plants) == 0 {
 		return ""
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "盲打投放记录 (回调地址 %s)\n", callback)
-	fmt.Fprintf(&b, "收到回调时, 按路径里的 ID 反查下表即可定位注入点。\n\n")
+	fmt.Fprintf(&b, "blind planting records (callback URL %s)\n", callback)
+	fmt.Fprintf(&b, "when a callback arrives, look the ID in its path up in the table below to locate the injection point.\n\n")
 	for _, p := range plants {
-		fmt.Fprintf(&b, "  %s  %s %s  参数 %s (%s)\n",
+		fmt.Fprintf(&b, "  %s  %s %s  parameter %s (%s)\n",
 			p.ID, p.Method, p.URL, p.Param, p.Location)
 	}
 	return b.String()

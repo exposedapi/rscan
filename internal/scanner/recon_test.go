@@ -17,14 +17,14 @@ import (
 	"github.com/r1s1226/rscan/internal/testapp"
 )
 
-// countingApp 包一层靶场, 统计有多少请求带着攻击特征。
+// countingApp wraps the practice target in a layer that counts how many requests carry an attack signature.
 type countingApp struct {
 	*testapp.App
 	attacks atomic.Int64
 }
 
-// attackMarkers 是真实攻击载荷才会出现的特征。
-// 无害探针里不应该出现它们中的任何一个。
+// attackMarkers are the signatures that only a real attack payload shows.
+// Not one of them should ever appear in a harmless probe.
 var attackMarkers = []string{
 	"alert(", "onerror=", "onload=", "onfocus=", "onmouseover=",
 	"<script", "javascript:", "import(", "eval(",
@@ -65,7 +65,7 @@ func reconSetup(t *testing.T) (*Scanner, []*model.InjectionPoint, *countingApp) 
 	cli := httpx.New(cfg)
 	cw := crawler.New(cfg, cli)
 	if err := cw.Run(ctx); err != nil {
-		t.Fatalf("抓取失败: %v", err)
+		t.Fatalf("crawl failed: %v", err)
 	}
 	sc := New(cfg, cli, nil)
 	sc.ScanRecon(ctx, cw.Points())
@@ -78,24 +78,25 @@ func decodeAll(s string) string {
 	return r.Replace(s)
 }
 
-// TestReconSendsNoAttackPayload 是这一模式的根本约束。
+// TestReconSendsNoAttackPayload is the fundamental constraint of this mode.
 //
-// 侦察模式的全部意义就在于不把攻击特征暴露给防护设备。
-// 一旦有任何一个请求带上 alert 或 onerror, WAF 立刻能识别,
-// 轻则这次被拦, 重则整个来源 IP 被收紧策略, 之后连侦察都做不了。
+// The entire point of recon mode is not to expose an attack signature to the WAF.
+// The moment any one request carries alert or onerror, the WAF can recognise it at once:
+// at best this request is blocked, at worst the whole source IP gets a tightened policy,
+// and afterwards not even reconnaissance is possible.
 func TestReconSendsNoAttackPayload(t *testing.T) {
 	_, _, app := reconSetup(t)
 	if n := app.attacks.Load(); n != 0 {
-		t.Fatalf("侦察模式下有 %d 个请求带着攻击特征, 必须为 0", n)
+		t.Fatalf("in recon mode %d requests carried an attack signature, it must be 0", n)
 	}
 }
 
-// TestReconStillFindsInjectionPoints 验证不打载荷也能把注入点找全。
+// TestReconStillFindsInjectionPoints checks that every injection point is still found without sending a payload.
 func TestReconStillFindsInjectionPoints(t *testing.T) {
 	sc, _, _ := reconSetup(t)
 	fs := sc.Findings()
 	if len(fs) == 0 {
-		t.Fatal("应当报出注入点")
+		t.Fatal("injection points should be reported")
 	}
 
 	for _, want := range testapp.Expected() {
@@ -109,56 +110,56 @@ func TestReconStillFindsInjectionPoints(t *testing.T) {
 			}
 		}
 		if !hit {
-			t.Errorf("漏报: %s 参数 %s (%s)", want.Path, want.Param, want.Comment)
+			t.Errorf("missed: %s parameter %s (%s)", want.Path, want.Param, want.Comment)
 		}
 	}
 }
 
-// TestReconNoFalsePositives 验证正确转义的页面仍然不报。
+// TestReconNoFalsePositives checks that a page which encodes correctly is still not reported.
 func TestReconNoFalsePositives(t *testing.T) {
 	sc, _, _ := reconSetup(t)
 	for _, safe := range testapp.SafePaths() {
 		for _, f := range sc.Findings() {
 			if strings.Contains(f.URL, safe) {
-				t.Errorf("误报: %s 防护正确却被报出, 存活字符=%q", safe, f.Kept)
+				t.Errorf("false positive: %s encodes correctly yet was reported, chars kept=%q", safe, f.Kept)
 			}
 		}
 	}
 }
 
-// TestReconFindingsCarryHandoffInfo 验证每条结果都带着人工接手所需的信息。
+// TestReconFindingsCarryHandoffInfo checks that every result carries the information a human needs to take over.
 func TestReconFindingsCarryHandoffInfo(t *testing.T) {
 	sc, _, _ := reconSetup(t)
 	for _, f := range sc.Findings() {
 		if f.Confidence != model.ConfInjectable {
-			t.Errorf("侦察模式下置信度应为 injectable, 实际 %s", f.Confidence)
+			t.Errorf("in recon mode the confidence should be injectable, got %s", f.Confidence)
 		}
 		if f.Payload != "" {
-			t.Errorf("侦察模式不应记录已发送的载荷, 实际 %q", f.Payload)
+			t.Errorf("recon mode should record no payload as sent, got %q", f.Payload)
 		}
 		if f.Kept == "" {
-			t.Errorf("%s 参数 %s 缺少存活字符信息", f.URL, f.Param)
+			t.Errorf("%s parameter %s is missing the chars kept information", f.URL, f.Param)
 		}
 		if len(f.Suggested) == 0 {
-			t.Errorf("%s 参数 %s 缺少建议载荷", f.URL, f.Param)
+			t.Errorf("%s parameter %s is missing the suggested payloads", f.URL, f.Param)
 		}
 		if f.ProbeURL == "" {
-			t.Errorf("%s 参数 %s 缺少探针地址", f.URL, f.Param)
+			t.Errorf("%s parameter %s is missing the probe URL", f.URL, f.Param)
 		}
 		if f.Context == model.CtxUnknown {
-			t.Errorf("%s 参数 %s 未能识别上下文", f.URL, f.Param)
+			t.Errorf("%s parameter %s failed to identify the context", f.URL, f.Param)
 		}
-		// 建议载荷只是文本, 不应带随机令牌, 方便人直接改写
+		// the suggested payloads are only text and should carry no random token, so a human can rewrite them directly
 		for _, sg := range f.Suggested {
 			if strings.Contains(sg, "alert(1)") || strings.Contains(sg, "base64,") {
 				continue
 			}
-			t.Errorf("建议载荷格式异常: %q", sg)
+			t.Errorf("suggested payload has an abnormal format: %q", sg)
 		}
 	}
 }
 
-// TestReconProgressReportsEveryPoint 验证进度回调覆盖全部注入点。
+// TestReconProgressReportsEveryPoint checks that the progress callback covers every injection point.
 func TestReconProgressReportsEveryPoint(t *testing.T) {
 	sc, points, _ := reconSetup(t)
 	_ = sc
@@ -167,10 +168,10 @@ func TestReconProgressReportsEveryPoint(t *testing.T) {
 	sc2 := New(sc.cfg, sc.cli, nil)
 	sc2.Progress = func(ev Event) {
 		if ev.Total != len(points) {
-			t.Errorf("进度总数应为 %d, 实际 %d", len(points), ev.Total)
+			t.Errorf("the progress total should be %d, got %d", len(points), ev.Total)
 		}
 		if ev.URL == "" || ev.Result == "" {
-			t.Errorf("进度事件缺少内容: %+v", ev)
+			t.Errorf("the progress event is missing content: %+v", ev)
 		}
 		got.Add(1)
 	}
@@ -179,11 +180,11 @@ func TestReconProgressReportsEveryPoint(t *testing.T) {
 	sc2.ScanRecon(ctx, points)
 
 	if int(got.Load()) != len(points) {
-		t.Errorf("应当为每个注入点回调一次, 期望 %d 次, 实际 %d 次", len(points), got.Load())
+		t.Errorf("there should be one callback per injection point, want %d, got %d", len(points), got.Load())
 	}
 }
 
-// TestContextRankPrefersExecutable 验证上下文排序把最好利用的排在前面。
+// TestContextRankPrefersExecutable checks that the context ranking puts the easiest to exploit first.
 func TestContextRankPrefersExecutable(t *testing.T) {
 	order := []model.Context{
 		model.CtxScriptBlock, model.CtxScriptString, model.CtxHTMLText,
@@ -191,20 +192,21 @@ func TestContextRankPrefersExecutable(t *testing.T) {
 	}
 	for i := 1; i < len(order); i++ {
 		if contextRank(order[i-1]) >= contextRank(order[i]) {
-			t.Errorf("%s 应当比 %s 更容易利用", order[i-1], order[i])
+			t.Errorf("%s should be easier to exploit than %s", order[i-1], order[i])
 		}
 	}
 }
 
-// TestOnFindingFiresOncePerResult 验证即时回调对每条结果只触发一次。
+// TestOnFindingFiresOncePerResult checks that the live callback fires only once per result.
 //
-// 回调背后是落档写文件。触发多次会让同一条结果在文件里重复出现,
-// 事后核对时分不清是两个不同的点还是同一个点被记了两遍。
+// Behind the callback is the live-write to a file. Firing several times makes the same
+// result appear repeatedly in the file, and when checking afterwards there is no telling
+// whether those are two different points or one point recorded twice.
 func TestOnFindingFiresOncePerResult(t *testing.T) {
 	sc, _, _ := reconSetup(t)
 	total := len(sc.Findings())
 	if total == 0 {
-		t.Fatal("应当有结果")
+		t.Fatal("there should be results")
 	}
 
 	var fired atomic.Int64
@@ -217,14 +219,14 @@ func TestOnFindingFiresOncePerResult(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		if seen[f.FindingKey()] {
-			t.Errorf("同一条结果回调了两次: %s", f.FindingKey())
+			t.Errorf("the same result was called back twice: %s", f.FindingKey())
 		}
 		seen[f.FindingKey()] = true
 		if f.ID == "" {
-			t.Error("回调时结果应当已经分配好编号")
+			t.Error("by callback time the result should already have been assigned an ID")
 		}
 		if f.DetectedAt.IsZero() {
-			t.Error("回调时结果应当已经打好时间戳")
+			t.Error("by callback time the result should already have been timestamped")
 		}
 	}
 
@@ -234,14 +236,15 @@ func TestOnFindingFiresOncePerResult(t *testing.T) {
 	sc2.ScanRecon(ctx, points)
 
 	if int(fired.Load()) != len(sc2.Findings()) {
-		t.Errorf("回调次数 %d 应当等于结果条数 %d", fired.Load(), len(sc2.Findings()))
+		t.Errorf("the callback count %d should equal the result count %d", fired.Load(), len(sc2.Findings()))
 	}
 }
 
-// TestOnFindingCalledOutsideLock 验证回调不持有扫描器的锁。
+// TestOnFindingCalledOutsideLock checks that the callback does not hold the scanner's lock.
 //
-// 落档要写文件并 fsync。如果回调是在锁里执行的, 所有并发的检测协程
-// 都会排队等这次磁盘写入, 扫描会被落档拖慢。
+// The live-write has to write a file and fsync it. If the callback ran inside the lock,
+// every concurrent detection goroutine would queue up waiting for that disk write, and the
+// scan would be dragged down by the live-write.
 func TestOnFindingCalledOutsideLock(t *testing.T) {
 	_, points, _ := reconSetup(t)
 
@@ -254,7 +257,7 @@ func TestOnFindingCalledOutsideLock(t *testing.T) {
 
 	done := make(chan bool, 1)
 	sc.OnFinding = func(f *model.Finding, index int) {
-		// 回调里再访问扫描器状态。持锁的话这里会死锁。
+		// access the scanner state again from inside the callback. If the lock were held, this would deadlock.
 		_ = sc.Findings()
 		done <- true
 	}
@@ -269,6 +272,6 @@ func TestOnFindingCalledOutsideLock(t *testing.T) {
 	select {
 	case <-done:
 	case <-time.After(3 * time.Second):
-		t.Fatal("回调中访问扫描器状态发生了死锁, 说明回调是在锁内执行的")
+		t.Fatal("accessing the scanner state from the callback deadlocked, which means the callback runs inside the lock")
 	}
 }

@@ -11,30 +11,34 @@ import (
 	"testing"
 )
 
-// 名字后缀规则 (data-*-url) 放开了任意前缀, 带来三个跟进问题:
+// The name-suffix rule (data-*-url) opened up any prefix at all, which brings three follow-up problems:
 //
-//  1. 名字自己说"退出/删除", 取值里却没有破坏性关键字 (data-logoff-url=/Account/LogOff、
-//     data-remove-url=/cart/lines/7)。config.IsDangerous 只看取值, 挡不住,
-//     爬虫就会去 GET 页面自己标了破坏性的端点。要在名字上再挡一道, 而且要在计入名额之前。
-//  2. 名字说"图片/头像/缩略图/logo/cdn"的属性在非媒体标签上照样进来, 按文档顺序吃掉名额,
-//     排在后面的 data-search-url 反而挤不进去。
-//  3. 页面上一旦出现真正新的候选, 去重要给页面上每一条链接都算一遍端点签名,
-//     十几万条链接的页面上瞬时分配翻倍。
+//  1. The name itself says "log out / delete", yet the value holds no destructive keyword
+//     (data-logoff-url=/Account/LogOff, data-remove-url=/cart/lines/7). config.IsDangerous only looks
+//     at the value, so it cannot stop them, and the crawler goes and GETs an endpoint the page itself
+//     marked as destructive. One more gate is needed on the name, and it has to come before the slot
+//     is counted.
+//  2. Attributes whose name says "image/avatar/thumbnail/logo/cdn" still come in on non-media tags and
+//     eat up the slots in document order, so the data-search-url further down cannot squeeze in.
+//  3. As soon as a genuinely new candidate appears on the page, the dedupe has to compute an endpoint
+//     signature for every single link on the page, which doubles the instantaneous allocation on a page
+//     with over a hundred thousand links.
 
-// 名字里带破坏性词的 data-*-url: 一条都不该收 (各词一页, 名额不会互相遮挡)。
+// data-*-url with a destructive word in the name: not one should be accepted (one word per page, so
+// the slots do not mask each other).
 func TestDataAttrDestructiveNamesAreNotAdmitted(t *testing.T) {
 	names := []string{
-		// 复核给出的六个真实写法
+		// the six real-world spellings the review gave
 		"data-logoff-url", "data-logout-url", "data-unsubscribe-url",
 		"data-remove-url", "data-delete-url", "data-revoke-url",
-		// 其余词
+		// the remaining words
 		"data-signout-url", "data-destroy-url", "data-drop-url", "data-purge-url",
 		"data-deactivate-url", "data-cancel-url", "data-reset-url", "data-clear-url",
 		"data-exit-url", "data-disable-url", "data-ban-url", "data-terminate-url",
 		"data-uninstall-url", "data-unlink-url", "data-erase-url", "data-wipe-url", "data-kill-url",
-		// 被分隔符拆开的写法, 和拼在一起的写法一个待遇
+		// the spelling split by a separator gets the same treatment as the glued-together one
 		"data-log-out-url", "data-sign-out-url", "data-sign_out-url", "data-log-off-url",
-		// 词在名字中间、下划线分隔、别的地址类后缀、常见变形
+		// the word in the middle of the name, underscore-separated, another URL-type suffix, common variants
 		"data-user-delete-url", "data-delete_item-url", "data-x-remove-endpoint", "data-x-cancel-api",
 		"data-x-revoke-href", "data-x-logout-uri", "data-item-deleted-url", "data-removal-url",
 		"data-cancellation-url", "data-Log-Out-URL",
@@ -42,18 +46,22 @@ func TestDataAttrDestructiveNamesAreNotAdmitted(t *testing.T) {
 	for _, n := range names {
 		body := fmt.Sprintf(`<html><body><div %s="/e/x-target?p=1"></div></body></html>`, n)
 		if links := linksOf(t, "https://a.com/", body); len(links) != 0 {
-			t.Errorf("%s 的名字自己说了是破坏性操作, 不该收, 实际收到 %v", n, links)
+			t.Errorf("the name of %s itself says it is a destructive action, it should not be accepted, got %v", n, links)
 		}
 	}
 }
 
-// 对照: 正常的只读名字一个都不能少 (改动要挡的只是名字里带破坏性词的那一类)。
+// control: not one ordinary read-only name may be lost (all the change blocks is the kind with a
+// destructive word in the name).
 //
-// 第四轮改动: 名字闸的主闸从黑名单换成允许名单 (dataURLNameAllow, 见 extract_dataname_allow_test.go),
-// 这条测试里原来那批"含有 ban/drop/kill/reset/clear/exit 这些字母但不是这个词"的名字
-// (data-banner-url、data-dropdown-url、data-login-url ……) 词本身不在允许名单里, 主闸不再放行它们 ——
-// 认不出的名字一律不去 GET 是有意的。它们原来要证明的事 ("次闸 skippedDataName 不误伤好词")
-// 改由 TestDataAttrBlacklistBeltDoesNotMisfire 直接对次闸验证。
+// Round four of the change: the main gate of the name gate went from a blacklist to an allowlist
+// (dataURLNameAllow, see extract_dataname_allow_test.go). The batch of names in this test that
+// "contain the letters ban/drop/kill/reset/clear/exit but are not that word" (data-banner-url,
+// data-dropdown-url, data-login-url ...) have words that are not in the allowlist themselves, so the
+// main gate no longer lets them through -- never going to GET a name it cannot recognise is deliberate.
+// What they were originally there to prove ("the secondary gate skippedDataName does not hit good words
+// by mistake") is now verified directly against the secondary gate by
+// TestDataAttrBlacklistBeltDoesNotMisfire.
 func TestDataAttrLegitNamesStillAdmitted(t *testing.T) {
 	names := []string{
 		"data-search-url", "data-source-url", "data-autocomplete-url", "data-cmp-config-cart-url",
@@ -64,15 +72,17 @@ func TestDataAttrLegitNamesStillAdmitted(t *testing.T) {
 		body := fmt.Sprintf(`<html><body><div %s="/e/%s?p=1"></div></body></html>`, n, daName(i))
 		want := "https://a.com/e/" + daName(i) + "?p=1"
 		if links := linksOf(t, "https://a.com/", body); len(links) != 1 || links[0] != want {
-			t.Errorf("%s 应当照旧收到 %s, 实际 %v", n, want, links)
+			t.Errorf("%s should still be accepted as %s, got %v", n, want, links)
 		}
 	}
 }
 
-// 次闸 (黑名单 skippedDataName) 自身的精确度: 名字里只是"含有"ban/drop/kill/reset/clear/exit/log/sign/remo
-// 这些字母、但不是这个词的, 次闸不误挡 (整词匹配, 短词不做子串)。
-// 这些名字在主闸 (允许名单) 那里因为词不认识不会被收, 但次闸不该把它们当破坏性 ——
-// 将来把 banner、dropdown 之类加进允许名单时, 次闸不能成为绊脚石。
+// The precision of the secondary gate (the blacklist skippedDataName) itself: a name that merely
+// "contains" the letters ban/drop/kill/reset/clear/exit/log/sign/remo but is not that word is not
+// blocked by mistake (whole-word match, short words are not substring-matched).
+// These names are not accepted at the main gate (the allowlist) because their words are unknown, but
+// the secondary gate should not treat them as destructive -- when banner, dropdown and the like are
+// added to the allowlist later, the secondary gate must not become a stumbling block.
 func TestDataAttrBlacklistBeltDoesNotMisfire(t *testing.T) {
 	for _, n := range []string{
 		"data-banner-url", "data-urban-url", "data-dropdown-url", "data-skill-url",
@@ -81,13 +91,15 @@ func TestDataAttrBlacklistBeltDoesNotMisfire(t *testing.T) {
 		"data-emptystate-help-url", "data-news-url", "data-search-url",
 	} {
 		if skippedDataName(n) {
-			t.Errorf("次闸把正常名字 %s 当成了破坏性/资源类", n)
+			t.Errorf("the secondary gate took the ordinary name %s for destructive/asset-type", n)
 		}
 	}
 }
 
-// 次闸是真的第二道闸: 即便主闸 (允许名单) 出了错、把一个动作词放了进来, 次闸仍然拦得住。
-// 这里给 dataURLExtraAttrWith 一个"什么都放行"的假主闸, 破坏性词/动作词/资源类词的名字照样不能收。
+// The secondary gate really is a second gate: even if the main gate (the allowlist) gets it wrong and
+// lets an action word in, the secondary gate can still stop it.
+// Here dataURLExtraAttrWith is given a fake main gate that "lets everything through", and names with a
+// destructive word / action word / asset-type word still cannot be accepted.
 func TestDataAttrBlacklistBeltStillBlocksWhenAllowlistIsWrong(t *testing.T) {
 	openGate := func(string) bool { return true }
 	bad := []string{"logout", "logoff", "delete", "remove", "cancel", "reset", "clear", "reboot", "restart",
@@ -95,34 +107,35 @@ func TestDataAttrBlacklistBeltStillBlocksWhenAllowlistIsWrong(t *testing.T) {
 		"image", "avatar", "cdn", "thumbnail", "logo"}
 	for _, w := range bad {
 		if dataURLExtraAttrWith("data-"+w+"-url", openGate) {
-			t.Errorf("主闸误放了 %s 时, 次闸应当还能拦住 data-%s-url", w, w)
+			t.Errorf("when the main gate wrongly lets %s through, the secondary gate should still block data-%s-url", w, w)
 		}
 	}
-	// 对照: 次闸认得的好名字, 假主闸放行时照收 (证明上面不是因为假主闸本身有问题)
+	// control: a good name the secondary gate recognises is accepted as usual when the fake main gate
+	// lets it through (proving the above is not caused by a problem in the fake main gate itself)
 	for _, n := range []string{"data-search-url", "data-source-url", "data-frobnicate-url"} {
 		if !dataURLExtraAttrWith(n, openGate) {
-			t.Errorf("次闸不该拦 %s", n)
+			t.Errorf("the secondary gate should not block %s", n)
 		}
 	}
 }
 
-// 名字闸在计入名额之前: 前面再多破坏性命名的属性 (哪怕多过攒候选的上限),
-// 排在后面的真端点照样进得来。
+// The name gate comes before the slot is counted: however many destructively named attributes come
+// first (even more than the candidate-collection cap), the real endpoint further down still gets in.
 func TestDataAttrDestructiveNamesDoNotUseCap(t *testing.T) {
 	var b strings.Builder
 	b.WriteString("<html><body>")
-	for i := 0; i < 300; i++ { // 比攒候选的上限 256 还多
+	for i := 0; i < 300; i++ { // more than the candidate-collection cap of 256
 		fmt.Fprintf(&b, `<div data-logoff-url="/Account/Off%s"></div>`, daName(i))
 	}
 	b.WriteString(`<div data-feed-endpoint="/api/only-here.json"></div></body></html>`)
 	links := linksOf(t, "https://a.com/", b.String())
 	if len(links) != 1 || links[0] != "https://a.com/api/only-here.json" {
-		t.Errorf("破坏性命名的属性不该占名额或攒候选的位置, 期望只剩真端点, 实际 %d 条: %v", len(links), links)
+		t.Errorf("a destructively named attribute should take neither a slot nor a candidate-collection place, want only the real endpoint left, got %d: %v", len(links), links)
 	}
 }
 
-// 名额被资源类名字吃光: 八个媒体味的名字排在 data-search-url 前面,
-// 真端点不能被挤掉, 媒体地址也一个不收。
+// Slots eaten up by asset-type names: eight media-flavoured names sit before data-search-url; the real
+// endpoint must not be squeezed out, and not one media URL is accepted either.
 func TestDataAttrAssetishNamesDoNotCrowdOutEndpoints(t *testing.T) {
 	body := `<html><body>
 <div data-image-url="/media/1" data-avatar-url="/a/2x" data-thumbnail-url="/t/3x" data-poster-url="/p/4x"
@@ -131,11 +144,11 @@ func TestDataAttrAssetishNamesDoNotCrowdOutEndpoints(t *testing.T) {
 </body></html>`
 	links := linksOf(t, "https://a.com/", body)
 	if len(links) != 1 || links[0] != "https://a.com/api/search?q=1" {
-		t.Errorf("八个资源类名字不该收也不该挤掉 data-search-url, 实际 %v", links)
+		t.Errorf("the eight asset-type names should be neither accepted nor allowed to squeeze out data-search-url, got %v", links)
 	}
 }
 
-// 资源类的词 (含复数和常见写法): 单独出现也不收。
+// Asset-type words (including plurals and common spellings): not accepted even on their own.
 func TestDataAttrAssetishNamesAreNotAdmitted(t *testing.T) {
 	names := []string{
 		"data-image-url", "data-images-url", "data-img-url", "data-thumb-url", "data-thumbnail-url",
@@ -147,13 +160,14 @@ func TestDataAttrAssetishNamesAreNotAdmitted(t *testing.T) {
 	for _, n := range names {
 		body := fmt.Sprintf(`<html><body><div %s="/e/x-target?p=1"></div></body></html>`, n)
 		if links := linksOf(t, "https://a.com/", body); len(links) != 0 {
-			t.Errorf("%s 是资源类名字, 不该收, 实际收到 %v", n, links)
+			t.Errorf("%s is an asset-type name, it should not be accepted, got %v", n, links)
 		}
 	}
 }
 
-// 精确白名单里的名字 (data-url、data-href ...) 是中性名字, 名字闸不该碰:
-// 原有行为逐条不变, 照旧就地入账、不受名额约束。
+// The names in the exact whitelist (data-url, data-href ...) are neutral names and the name gate must
+// not touch them: the original behaviour is unchanged item for item, they are still recorded on the
+// spot and not bound by the slots.
 func TestDataAttrExactWhitelistNotTouchedByNameGuard(t *testing.T) {
 	body := `<html><body>
 <div data-url="/w/a?q=1" data-href="/w/b?q=1" data-src="/w/c?q=1" data-link="/w/d?q=1"
@@ -161,12 +175,13 @@ func TestDataAttrExactWhitelistNotTouchedByNameGuard(t *testing.T) {
 </body></html>`
 	links := linksOf(t, "https://a.com/", body)
 	if len(links) != 9 {
-		t.Errorf("精确白名单的九个名字应当原样收下, 实际 %d 条: %v", len(links), links)
+		t.Errorf("the nine names of the exact whitelist should be accepted verbatim, got %d: %v", len(links), links)
 	}
 }
 
-// <picture> 自己带 data-*: 老名字 (data-src、data-url) 照旧收, 名字后缀来源 (data-search-url) 不收。
-// (把 picture 从 mediaTag 里去掉, 这条会失败。)
+// <picture> carrying its own data-*: the old names (data-src, data-url) are accepted as before, the
+// name-suffix source (data-search-url) is not.
+// (Take picture out of mediaTag and this one fails.)
 func TestPictureElementDataAttrsAreSkipped(t *testing.T) {
 	body := `<html><body>
 <picture data-src="/p/pic-src?id=1" data-url="/p/pic-url?id=1" data-search-url="/p/pic-x?id=1"><img src="/p/fallback.png"></picture>
@@ -174,29 +189,31 @@ func TestPictureElementDataAttrsAreSkipped(t *testing.T) {
 	links := linksOf(t, "https://a.com/", body)
 	for _, l := range links {
 		if strings.Contains(l, "pic-x") {
-			t.Errorf("picture 上的名字后缀来源不该收: %s", l)
+			t.Errorf("a name-suffix source on picture should not be accepted: %s", l)
 		}
 	}
 	for _, want := range []string{"https://a.com/p/pic-src?id=1", "https://a.com/p/pic-url?id=1"} {
 		if !hasLink(links, want) {
-			t.Errorf("picture 上的老名字 %s 改动之前会收, 不能丢: %v", want, links)
+			t.Errorf("the old name %s on picture was accepted before the change and must not be lost: %v", want, links)
 		}
 	}
 }
 
-// 两个上限的数值要钉死: 改常量就得连这条一起改, 想清楚再改。
-// (原来的边界测试按常量缩放, 常量改成多少都能过。)
+// The values of the two caps are pinned: changing the constant means changing this test along with it,
+// so think it through first.
+// (The original boundary test scaled with the constant, so it passed whatever the constant was changed to.)
 func TestDataURLExtraCapsArePinned(t *testing.T) {
 	if dataURLExtraCap != 8 {
-		t.Errorf("dataURLExtraCap 是 %d, 期望 8 — 改它意味着每页多发/少发几个请求, 要连同注释里的实测依据一起改", dataURLExtraCap)
+		t.Errorf("dataURLExtraCap is %d, want 8 -- changing it means a few more or fewer requests per page, change it together with the measured rationale in the comment", dataURLExtraCap)
 	}
 	if dataURLExtraScanCap != 256 {
-		t.Errorf("dataURLExtraScanCap 是 %d, 期望 256 — 改它意味着攒候选的内存上限变了", dataURLExtraScanCap)
+		t.Errorf("dataURLExtraScanCap is %d, want 256 -- changing it means the memory cap for collecting candidates has changed", dataURLExtraScanCap)
 	}
 }
 
-// 攒候选的上限按字面数字验一遍 (不随常量缩放): 前 255 个候选都是别处已有的副本时,
-// 第 256 个位置上的真端点进得来; 再多一个副本, 它就越过上限被丢掉。
+// The candidate-collection cap is verified against the literal number (it does not scale with the
+// constant): when the first 255 candidates are all duplicates of something already found elsewhere, the
+// real endpoint in position 256 gets in; one more duplicate and it goes past the cap and is dropped.
 func TestDataAttrExtraScanCapLiteralBoundary(t *testing.T) {
 	page := func(dups int) string {
 		var b strings.Builder
@@ -212,15 +229,16 @@ func TestDataAttrExtraScanCapLiteralBoundary(t *testing.T) {
 	}
 	const real = "https://a.com/the-real-endpoint"
 	if !hasLink(linksOf(t, "https://a.com/", page(255)), real) {
-		t.Errorf("第 256 个候选应当还能进来")
+		t.Errorf("the 256th candidate should still be able to get in")
 	}
 	if hasLink(linksOf(t, "https://a.com/", page(256)), real) {
-		t.Errorf("第 257 个候选已经越过攒候选的上限 256, 不该进来")
+		t.Errorf("the 257th candidate is already past the candidate-collection cap of 256 and should not get in")
 	}
 }
 
-// 一页里既有破坏性命名、资源类命名, 也有真端点: 端到端跑一遍真实爬虫,
-// 破坏性端点一个请求都不能发, 正常端点照抓, 参数照登记。
+// One page carrying destructive names, asset-type names and real endpoints all at once: run the real
+// crawler end-to-end, not a single request may be sent to a destructive endpoint, the ordinary
+// endpoints are crawled as usual and the parameters registered as usual.
 func TestCrawlerNeverRequestsSelfDeclaredDestructiveEndpoints(t *testing.T) {
 	var (
 		mu   sync.Mutex
@@ -267,12 +285,12 @@ func TestCrawlerNeverRequestsSelfDeclaredDestructiveEndpoints(t *testing.T) {
 		"/media/1", "/a/2x", "/t/3x", "/p/4x", "/b/5x", "/l/6x", "/v/7x", "/c/8x",
 	} {
 		if hit(p) {
-			t.Errorf("名字自己标了破坏性/资源的端点 %s 不该被请求, 命中: %v", p, hits)
+			t.Errorf("the endpoint %s, whose name marks it destructive/asset itself, should not be requested, matched: %v", p, hits)
 		}
 	}
 	for _, p := range []string{"/s/gd-search", "/api/gd-source.json", "/s/gd-auto", "/s/gd-cart", "/s/gd-ga4"} {
 		if !hit(p) {
-			t.Errorf("正常名字的端点 %s 丢了, 命中: %v", p, hits)
+			t.Errorf("the endpoint %s with an ordinary name is lost, matched: %v", p, hits)
 		}
 	}
 	got := map[string]bool{}
@@ -283,14 +301,15 @@ func TestCrawlerNeverRequestsSelfDeclaredDestructiveEndpoints(t *testing.T) {
 	}
 	for _, name := range []string{"q_gd", "term_gd", "ac_gd", "cart_gd", "ga_gd"} {
 		if !got[name] {
-			t.Errorf("参数 %s 没有登记成注入点", name)
+			t.Errorf("the parameter %s was not registered as an injection point", name)
 		}
 	}
 }
 
-// ---------- 去重的开销上限 ----------
+// ---------- the cost cap of the dedupe ----------
 
-// bigLinkPage 造一个有 n 条 <a> 的页面, 可选地带一个真正新的 data-*-url 候选。
+// bigLinkPage builds a page with n <a> elements, optionally carrying one genuinely new data-*-url
+// candidate.
 func bigLinkPage(n int, withNovel bool) []byte {
 	var b strings.Builder
 	b.WriteString("<html><body>")
@@ -304,7 +323,8 @@ func bigLinkPage(n int, withNovel bool) []byte {
 	return []byte(b.String())
 }
 
-// extractAlloc 返回解析一页时的累计分配字节数, 取几次里最小的, 压掉后台噪声。
+// extractAlloc returns the cumulative allocated bytes for parsing one page, taking the smallest of
+// several runs to squash the background noise.
 func extractAlloc(t *testing.T, body []byte) uint64 {
 	t.Helper()
 	base, err := url.Parse("https://a.com/")
@@ -326,10 +346,12 @@ func extractAlloc(t *testing.T, body []byte) uint64 {
 	return best
 }
 
-// 十几万条链接的页面上, 出现一个真正新的 data-*-url 候选不该让 Extract 的瞬时分配翻倍:
-// 去重拿来比的链接数要有上限。
-// 实测 (12 万条 <a>, 4.6 MB): 没有候选 134 MB, 有一个新候选 248 MB —— 多出来的
-// 全是给每条链接算端点签名 (两遍 URL 解析加参数名排序) 的开销。
+// On a page with over a hundred thousand links, one genuinely new data-*-url candidate appearing must
+// not double Extract's instantaneous allocation: the number of links the dedupe takes for the
+// comparison needs a cap.
+// Measured (120,000 <a>, 4.6 MB): 134 MB without a candidate, 248 MB with one new candidate -- the
+// extra is all the cost of computing an endpoint signature for every link (two URL parses plus sorting
+// the parameter names).
 func TestDataAttrExtraDedupeCostIsBounded(t *testing.T) {
 	const links = 40000
 	plain := extractAlloc(t, bigLinkPage(links, false))
@@ -338,19 +360,24 @@ func TestDataAttrExtraDedupeCostIsBounded(t *testing.T) {
 	if novel > plain {
 		extra = novel - plain
 	}
-	// 不设上限时 4 万条链接要多出 ~37 MB; 有上限时只为窗口内的链接算签名, 十几 MB 以内。
+	// Without a cap, 40,000 links cost ~37 MB extra; with the cap only the links inside the window get a
+	// signature, which stays within a dozen-odd MB.
 	const budget = 12 << 20
 	if extra > budget {
-		t.Errorf("新候选让 %d 条链接的页面多分配了 %.1f MB (无候选 %.1f MB, 有候选 %.1f MB), 超过 %d MB 的预算 — 端点签名去重没有上限",
+		t.Errorf("the new candidate made a page of %d links allocate %.1f MB more (%.1f MB without a candidate, %.1f MB with one), over the budget of %d MB -- the endpoint-signature dedupe has no cap",
 			links, float64(extra)/1e6, float64(plain)/1e6, float64(novel)/1e6, budget>>20)
 	}
 }
 
-// 对照: 门户 式页面 (116 个 data-nlog-target-url 埋点、40 个 data-ie-url, 其中 100 个埋点挂在 <a> 自己身上,
-// 绝大多数是 <a href> 的副本, 只有几条指向真正新的内容页; 候选总数 162, 在攒候选的上限之内)。
-// 名字闸和窗口加上之后, 新增的还是且仅是那几条真新地址 (实测 门户 首页新增 6 条), 副本一条都不多收。
+// control: a portal-style page (116 data-nlog-target-url tracking attributes, 40 data-ie-url, of which
+// 100 tracking attributes hang on the <a> itself, the vast majority being duplicates of the <a href>,
+// with only a few pointing at genuinely new content pages; 162 candidates in total, within the
+// candidate-collection cap).
+// Once the name gate and the window are added, what is new is still exactly those few genuinely new
+// URLs (measured: the portal home page added 6), and not one extra duplicate is accepted.
 func TestDataAttrNaverLikePageAddsOnlyGenuinelyNew(t *testing.T) {
-	// withAttrs=false 时把埋点属性换成不会被识别的名字, 得到"没有这些属性"的基线
+	// when withAttrs=false, the tracking attributes are swapped for names that will not be recognised,
+	// giving the "without these attributes" baseline
 	build := func(withAttrs bool) string {
 		attr := "data-nlog-target-url"
 		ieAttr := "data-ie-url"
@@ -360,13 +387,13 @@ func TestDataAttrNaverLikePageAddsOnlyGenuinelyNew(t *testing.T) {
 		var b strings.Builder
 		b.WriteString("<html><body>")
 		for i := 0; i < 300; i++ {
-			if i < 100 { // 前 100 条 <a> 自带埋点属性
+			if i < 100 { // the first 100 <a> carry the tracking attribute themselves
 				fmt.Fprintf(&b, `<a href="/post/%s?from=nlog" %s="/post/%s?from=nlog">t</a>`, daName(i), attr, daName(i))
 			} else {
 				fmt.Fprintf(&b, `<a href="/post/%s?from=nlog">t</a>`, daName(i))
 			}
 		}
-		for i := 0; i < 16; i++ { // 其余 16 个埋点单独挂在 div 上
+		for i := 0; i < 16; i++ { // the remaining 16 tracking attributes hang on a div of their own
 			fmt.Fprintf(&b, `<div %s="/post/%s?from=nlog"></div>`, attr, daName(100+i))
 		}
 		for i := 0; i < 40; i++ {
@@ -381,20 +408,23 @@ func TestDataAttrNaverLikePageAddsOnlyGenuinelyNew(t *testing.T) {
 	base := linksOf(t, "https://a.com/", build(false))
 	got := linksOf(t, "https://a.com/", build(true))
 	if added := len(got) - len(base); added != len(portalFresh) || added > 6 {
-		t.Errorf("只该多出 %d 条真正新的地址, 实际多出 %d 条", len(portalFresh), added)
+		t.Errorf("only %d genuinely new URLs should be added, got %d added", len(portalFresh), added)
 	}
 	for _, f := range portalFresh {
 		if !hasLink(got, "https://a.com"+f+"?from=nlog") {
-			t.Errorf("真正新的内容页 %s 丢了", f)
+			t.Errorf("the genuinely new content page %s is lost", f)
 		}
 	}
 }
 
-// portalFresh 是 门户 式页面上页面别处没提过的几个端点 (5 条内容页加 1 条 band)。
+// portalFresh holds the few endpoints on a portal-style page that are mentioned nowhere else on the
+// page (5 content pages plus 1 band).
 var portalFresh = []string{"/chzzk/live", "/tv/clip", "/m/blog", "/cafe/feed", "/news/rank", "/band/home"}
 
-// 名字闸的漏网之鱼 (复审时探出来的): 拼在词里的 logout、以及 quit/trash/empty/unfollow/discard/abort。
-// 而 dropdown、banner、skill 这类好词绝不能被误伤 —— 短词不做子串匹配。
+// The ones that slipped through the name gate (turned up during the review): a logout glued inside a
+// word, plus quit/trash/empty/unfollow/discard/abort.
+// Meanwhile good words such as dropdown, banner and skill must never be hit by mistake -- short words
+// are not substring-matched.
 func TestDataAttrNameGuardCatchesGluedAndSynonymNames(t *testing.T) {
 	for _, name := range []string{
 		"data-userlogout-url", "data-forcesignout-url", "data-dologoff-url",
@@ -402,41 +432,46 @@ func TestDataAttrNameGuardCatchesGluedAndSynonymNames(t *testing.T) {
 		"data-discard-url", "data-abort-url",
 	} {
 		if dataURLExtraAttr(name) {
-			t.Errorf("%s 说的是破坏性操作, 不该被当成可抓的地址", name)
+			t.Errorf("%s says a destructive action, it should not be taken for a crawlable URL", name)
 		}
 	}
-	// 次闸对好词不误伤 (dropdown/banner/skill 是好词, 短词不做子串匹配); 主闸 (允许名单) 认得的 search/autocomplete 照收。
-	// (第四轮: dropdown/banner/skill/emptystate 不在允许名单里, 主闸不收它们, 所以这里直接验次闸。)
+	// the secondary gate does not hit good words by mistake (dropdown/banner/skill are good words, short
+	// words are not substring-matched); the search/autocomplete that the main gate (the allowlist)
+	// recognises are accepted as usual.
+	// (Round four: dropdown/banner/skill/emptystate are not in the allowlist, so the main gate does not
+	// accept them, which is why the secondary gate is verified directly here.)
 	for _, name := range []string{"data-dropdown-url", "data-banner-url", "data-skill-url", "data-emptystate-help-url"} {
 		if skippedDataName(name) {
-			t.Errorf("%s 是正常的名字, 次闸不该误伤", name)
+			t.Errorf("%s is an ordinary name, the secondary gate should not hit it by mistake", name)
 		}
 	}
 	for _, name := range []string{"data-search-url", "data-autocomplete-url"} {
 		if !dataURLExtraAttr(name) {
-			t.Errorf("%s 是正常的名字, 不该被误伤", name)
+			t.Errorf("%s is an ordinary name, it should not be hit by mistake", name)
 		}
 	}
 }
 
-// 名字闸放在后缀判断之后: 不是地址后缀的 data-* 属性 (data-id、data-testid ...) 不该为它付分配。
+// The name gate sits after the suffix check: a data-* attribute that is not a URL suffix (data-id,
+// data-testid ...) should not pay any allocation for it.
 func TestDataAttrPlainNamesCostNoAllocations(t *testing.T) {
 	names := []string{"data-id", "data-index", "data-testid", "data-toggle", "data-target", "data-value"}
 	allocs := testing.AllocsPerRun(200, func() {
 		for _, n := range names {
 			if dataURLExtraAttr(n) {
-				t.Fatalf("%s 不该被当成地址", n)
+				t.Fatalf("%s should not be taken for a URL", n)
 			}
 		}
 	})
-	if allocs > float64(len(names)) { // 小写转换可能各分配一次, 但名字闸的切片分配不该出现
-		t.Errorf("普通 data-* 属性每次判断分配 %.1f 次, 名字闸不该跑在它们身上", allocs)
+	if allocs > float64(len(names)) { // the lowercase conversion may allocate once each, but the slice allocation of the name gate should not appear
+		t.Errorf("an ordinary data-* attribute allocates %.1f times per check, the name gate should not be running on them", allocs)
 	}
 }
 
-// data-*-url 的名字闸要跟取值路由用同一张动词表: 复审时构造的 data-reboot-url、data-shutdown-url、
-// data-restore-url、data-restart-url、data-stop-url、data-install-url 改动之前一个都不会被抓,
-// 而 config.IsDangerous 只有十几个关键词, 值里没有它们就放行了。
+// The name gate for data-*-url must use the same verb table as the value route: the data-reboot-url,
+// data-shutdown-url, data-restore-url, data-restart-url, data-stop-url and data-install-url constructed
+// during the review were none of them crawled before the change, whereas config.IsDangerous has only a
+// dozen or so keywords and lets them through when the value does not hold one.
 func TestDataAttrNameGuardSharesTheRouteVerbTable(t *testing.T) {
 	for _, name := range []string{
 		"data-reboot-url", "data-shutdown-url", "data-restore-url", "data-restart-url",
@@ -447,16 +482,16 @@ func TestDataAttrNameGuardSharesTheRouteVerbTable(t *testing.T) {
 		"data-do_backup-url", "data-cancelOrder-url",
 	} {
 		if dataURLExtraAttr(name) {
-			t.Errorf("%s 名字里说的是一个动作, 不该被当成可抓的地址", name)
+			t.Errorf("the name %s says an action, it should not be taken for a crawlable URL", name)
 		}
 	}
-	// 对照: 正常的数据端点名字不受影响
+	// control: ordinary data-endpoint names are unaffected
 	for _, name := range []string{
 		"data-search-url", "data-source-url", "data-autocomplete-url", "data-suggest-url",
 		"data-cmp-config-cart-url", "data-ga4-search-url", "data-results-url", "data-list-url",
 	} {
 		if !dataURLExtraAttr(name) {
-			t.Errorf("%s 是正常的数据端点名字, 不该被误伤", name)
+			t.Errorf("%s is an ordinary data-endpoint name, it should not be hit by mistake", name)
 		}
 	}
 }

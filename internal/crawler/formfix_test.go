@@ -10,18 +10,18 @@ import (
 	"golang.org/x/net/html"
 )
 
-// 这组测试守的是表单模型审查 (H1) 之后补上的五处修复:
-//  1. 解析器指针补全的"序号对不上"(表格里的表单 + 被寄养出去的表单) 要靠属性指纹挡住, 不能只比数量;
-//  2. 下拉框 / 单选的默认值和改动前一致, 只认显式的 selected / checked, 且绝不让显式标记把默认值变成删除;
-//  3. 删除类词只认祈使句 (Delete / Remove ……), 描述性的 "Search deleted items" 之类的良性表单不能被丢;
-//  4. form= 指向"挂不上"的表单 (超出各项上限) 时, 控件必须留在原表单, 不能两边都没有;
-//  5. 落在表单外面的良性提交按钮 (解析器指针归过来的) 不能把"自己唯一的提交是 Delete"的表单救回来。
+// this group of tests guards the five fixes added after the form model review (H1):
+//  1. the "indices do not line up" case in the parser pointer top-up (a form inside a table + a form that was foster-parented out) has to be blocked by the attribute fingerprint, comparing counts alone is not enough;
+//  2. the default values of a select / a radio are identical to before the change, only an explicit selected / checked counts, and an explicit mark must never turn a default value into a deletion;
+//  3. destructive words count only as imperatives (Delete / Remove ...), benign forms of the descriptive "Search deleted items" kind must not be dropped;
+//  4. when form= points at a form that "cannot be attached to" (one of the caps is exceeded), the control must stay in its enclosing form, it must not end up in neither of them;
+//  5. a benign submit button that lands outside the form (brought over by the parser pointer) must not rescue a form whose "only submit of its own is Delete".
 
-// ---------- 1. 序号错位 (foster parenting) ----------
+// ---------- 1. index misalignment (foster parenting) ----------
 
-// 复现: <table><form A>..</form><input name=hdr><ul><form B>..</form></ul></table>。
-// ul 在表格里会被寄养到表格前面, B 在 DOM 里排在 A 前面, 词法顺序却是 A、B —— 表单数量相等, 序号互换。
-// 改前: A 拿到 B 的控件, B 拿到 A 的 (良性的 /search 继承 _method=delete 被丢掉, 删除表单反倒多出 q 字段被探测)。
+// reproduction: <table><form A>..</form><input name=hdr><ul><form B>..</form></ul></table>.
+// a ul inside a table is foster-parented in front of the table, so B comes before A in the DOM while the lexical order is A, B -- the form counts are equal and the indices are swapped.
+// before the change: A got B's controls and B got A's (the benign /search inherited _method=delete and was dropped, while the delete form gained an extra q field and got probed).
 func TestPointerPassSwappedFormsGetNothing(t *testing.T) {
 	cases := map[string]string{
 		"extract-level": `<table><form action="/del" method=post><input type=hidden name=_method value=delete><input name=x></form><input name=hdr><ul><form action="/search" method=get><input name=q></form></ul></table>`,
@@ -30,7 +30,7 @@ func TestPointerPassSwappedFormsGetNothing(t *testing.T) {
 	for name, body := range cases {
 		info := guardForms(t, body)
 		if info.DroppedForms != 0 {
-			t.Errorf("%s: 良性的 /search 不该被当成删除表单丢掉 (DroppedForms=%d)", name, info.DroppedForms)
+			t.Errorf("%s: the benign /search should not be dropped as a delete form (DroppedForms=%d)", name, info.DroppedForms)
 		}
 		var sawSearch bool
 		for _, f := range info.Forms {
@@ -38,54 +38,54 @@ func TestPointerPassSwappedFormsGetNothing(t *testing.T) {
 				sawSearch = true
 				for _, bad := range []string{"_method", "authenticity_token", "hdr"} {
 					if _, has := f.Fields[bad]; has {
-						t.Errorf("%s: /search 不该继承别的表单的字段 %s: %v", name, bad, f.Fields)
+						t.Errorf("%s: /search should not inherit field %s from another form: %v", name, bad, f.Fields)
 					}
 				}
 				continue
 			}
 			if _, has := f.Fields["q"]; has {
-				t.Errorf("%s: %s 不该拿到 /search 的字段 q: %v", name, f.Action, f.Fields)
+				t.Errorf("%s: %s should not get /search's field q: %v", name, f.Action, f.Fields)
 			}
 		}
 		if !sawSearch {
-			t.Errorf("%s: /search 必须照常登记, 实际 %v", name, formActions(info))
+			t.Errorf("%s: /search must be registered as usual, got %v", name, formActions(info))
 		}
 	}
 }
 
-// 对照: 序号对得上的两个表格表单 (各自带属性) 仍然各拿各的 —— 指纹不能把正常的补全一并挡掉。
+// control: two table forms whose indices do line up (each with its own attributes) still get their own -- the fingerprint must not block the normal top-up along with the bad case.
 func TestPointerPassCorrectOrderStillMerges(t *testing.T) {
 	info := guardForms(t, `<table><form action="/a" method=post id=fa><tr><td><input name=a1></td></tr></form><form action="/b" method=get class=b><tr><td><input name=b1></td></tr></form></table>`)
 	a, b := fieldsOf(info, "https://ex.com/a"), fieldsOf(info, "https://ex.com/b")
 	if _, has := a["a1"]; !has {
-		t.Errorf("a1 应归 /a: %v", a)
+		t.Errorf("a1 should belong to /a: %v", a)
 	}
 	if _, has := b["b1"]; !has {
-		t.Errorf("b1 应归 /b: %v", b)
+		t.Errorf("b1 should belong to /b: %v", b)
 	}
 	if _, has := a["b1"]; has {
-		t.Errorf("/a 不该有 b1: %v", a)
+		t.Errorf("/a should not have b1: %v", a)
 	}
 	if _, has := b["a1"]; has {
-		t.Errorf("/b 不该有 a1: %v", b)
+		t.Errorf("/b should not have a1: %v", b)
 	}
 }
 
-// 扫描那边的表单和 DOM 的逐个对不上 (这里模拟成 DOM 第 0 个表单的指纹被换掉) 时, pointerControls 一个都不补。
+// when the forms on the scan side do not line up one by one with the DOM (simulated here by swapping out the fingerprint of DOM form 0), pointerControls tops up nothing at all.
 func TestPointerPassFingerprintMismatchFailsSafe(t *testing.T) {
 	body := `<table><form action="/c" method=post><tr><td><input name=z></td></tr></form></table>`
 	o := newFormOwn(mustParseHTML(t, body), []byte(body))
 	if got := o.pointerControls(o.forms[0]); len(got) != 1 {
-		t.Fatalf("基线: 应补到 z, 实际 %v", got)
+		t.Fatalf("baseline: z should be topped up, got %v", got)
 	}
 	o2 := newFormOwn(mustParseHTML(t, body), []byte(body))
 	o2.fps[0] = formFingerprint(nil)
 	if got := o2.pointerControls(o2.forms[0]); got != nil {
-		t.Errorf("指纹对不上时不该补任何东西, 实际 %v", got)
+		t.Errorf("nothing should be topped up when the fingerprints do not line up, got %v", got)
 	}
 }
 
-// 指纹对属性敏感: 同一个标记两边逐字相同, 换任何一个属性取值就不同。
+// the fingerprint is sensitive to attributes: the same markup is word for word identical on both sides, change any one attribute value and it differs.
 func TestFormFingerprintSensitiveToAttributes(t *testing.T) {
 	mk := func(kv ...string) []html.Attribute {
 		var out []html.Attribute
@@ -96,18 +96,18 @@ func TestFormFingerprintSensitiveToAttributes(t *testing.T) {
 	}
 	a := formFingerprint(mk("action", "/a", "method", "post"))
 	if a != formFingerprint(mk("action", "/a", "method", "post")) {
-		t.Error("相同属性的指纹必须相同")
+		t.Error("the fingerprint of identical attributes must be identical")
 	}
 	for _, other := range [][]html.Attribute{
 		mk("action", "/b", "method", "post"), mk("action", "/a", "method", "get"), mk("action", "/a"), mk("id", "x", "action", "/a", "method", "post"), nil,
 	} {
 		if formFingerprint(other) == a {
-			t.Errorf("属性不同指纹不该相同: %v", other)
+			t.Errorf("with different attributes the fingerprint should not be identical: %v", other)
 		}
 	}
 }
 
-// 端到端 (经过真实抓取): 复现页上 Delete 表单 (/posts/5/x) 不能多出 POST 注入点, 良性的 /search 路径点照旧。
+// end-to-end (through a real crawl): on the reproduction page the Delete form (/posts/5/x) must not gain an extra POST injection point, and the benign /search path point is unchanged.
 func TestCrawlSwappedFormsNoForeignPostPoint(t *testing.T) {
 	index := `<html><body><table><form action="/posts/5/x" method="post"><input type="hidden" name="authenticity_token" value="tok"><button type="submit">Delete</button></form><input name="hdr"><ul><form action="/search" method="get"><input name="q"><button>Search</button></form></ul></table></body></html>`
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -122,14 +122,14 @@ func TestCrawlSwappedFormsNoForeignPostPoint(t *testing.T) {
 	c := crawlStaticFarm(t, srv)
 	keys := strings.Join(rcPointKeys(c, srv.URL), "\n")
 	if strings.Contains(keys, "POST /posts/5/x") {
-		t.Errorf("Delete 表单不该多出 POST 注入点:\n%s", keys)
+		t.Errorf("the Delete form should not gain an extra POST injection point:\n%s", keys)
 	}
 	if !strings.Contains(keys, "GET /search ") {
-		t.Errorf("良性的 /search 必须照旧登记注入点:\n%s", keys)
+		t.Errorf("the benign /search must register its injection point as before:\n%s", keys)
 	}
 }
 
-// ---------- 2. 下拉框 / 单选的默认值 ----------
+// ---------- 2. default values of a select / a radio ----------
 
 type optSpec struct {
 	hasValue bool
@@ -144,7 +144,7 @@ func (o optSpec) html() string {
 	return fmt.Sprintf(`<option>%s</option>`, o.text)
 }
 
-// refFirstOption 是改动前 firstOption 的逻辑 (参照实现): 第一个 value 非空、或文字非空的选项, 都没有退回 rscan。
+// refFirstOption is the logic of firstOption from before the change (a reference implementation): the first option with a non-empty value, or with non-empty text; when there is neither, it falls back to rscan.
 func refFirstOption(opts []optSpec) string {
 	for _, o := range opts {
 		if o.hasValue && o.value != "" {
@@ -169,8 +169,8 @@ func findFirst(n *html.Node, tag string) *html.Node {
 	return nil
 }
 
-// 没有 selected 的下拉框, 默认值逐个和改动前一致 (含 value="" 的占位项: 取它的文字, 不跳过)。
-// 穷举 1~4 个选项、每个选项六种写法。
+// for a select without selected, the default value is identical to before the change case by case (including a placeholder option with value="": its text is taken, it is not skipped).
+// exhaustive over 1~4 options, six spellings per option.
 func TestSelectDefaultWithoutSelectedMatchesBase(t *testing.T) {
 	kinds := []optSpec{
 		{true, "", "Choose"}, {true, "", "  "}, {true, "v1", "L1"}, {false, "", "Alpha"}, {false, "", " "}, {true, "delete", "Delete"},
@@ -185,7 +185,7 @@ func TestSelectDefaultWithoutSelectedMatchesBase(t *testing.T) {
 			}
 			node := findFirst(mustParseHTML(t, `<select name=s>`+b.String()+`</select>`), "select")
 			if got, want := selectDefault(node), refFirstOption(prefix); got != want {
-				t.Errorf("%s: 默认值应与改动前一致 %q, 实际 %q", b.String(), want, got)
+				t.Errorf("%s: the default value should be identical to before the change %q, got %q", b.String(), want, got)
 			}
 			n++
 		}
@@ -198,12 +198,12 @@ func TestSelectDefaultWithoutSelectedMatchesBase(t *testing.T) {
 	}
 	rec(nil, 4)
 	if n < 1000 {
-		t.Fatalf("穷举数量不对: %d", n)
+		t.Fatalf("the exhaustive count is wrong: %d", n)
 	}
 }
 
-// 复现 (审查者): 动作字段名不在 verbFieldNames 里的下拉框, 占位项后面是 delete。
-// 改前 (H1 跳过占位项): 默认变成 delete, 表单不会被丢, 侦察会 POST bulk_action=delete。
+// reproduction (reviewer): a select whose action field name is not in verbFieldNames, with delete right after the placeholder option.
+// before the change (H1 skipped the placeholder option): the default became delete, the form was not dropped, and reconnaissance would POST bulk_action=delete.
 func TestSelectDefaultNamedBulkActionKeepsBaseValue(t *testing.T) {
 	for _, c := range []struct{ name, sel, want string }{
 		{"bulk_action", `<select name=bulk_action><option value="">Choose an action</option><option value=delete>Delete</option><option value=archive>Archive</option></select>`, "Choose an action"},
@@ -212,19 +212,19 @@ func TestSelectDefaultNamedBulkActionKeepsBaseValue(t *testing.T) {
 	} {
 		info := guardForms(t, `<form method=post action="/bulk">`+c.sel+`<input name=note><input type=submit value=Apply></form>`)
 		if len(info.Forms) != 1 {
-			t.Fatalf("%s: 表单应照常登记, 实际 %v", c.name, formActions(info))
+			t.Fatalf("%s: the form should be registered as usual, got %v", c.name, formActions(info))
 		}
 		got := info.Forms[0].Fields[c.name]
 		if got != c.want {
-			t.Errorf("%s: 默认值应与改动前一致 %q, 实际 %q", c.name, c.want, got)
+			t.Errorf("%s: the default value should be identical to before the change %q, got %q", c.name, c.want, got)
 		}
 		if destructiveText(got) {
-			t.Errorf("%s: 默认值不该是删除类: %q", c.name, got)
+			t.Errorf("%s: the default value should not be destructive: %q", c.name, got)
 		}
 	}
 }
 
-// 显式的 selected 才改默认值; 但 selected 落在删除类选项上、或 value 明写成空串, 都退回第一个选项 (和改动前一样)。
+// only an explicit selected changes the default value; but when selected lands on a destructive option, or the value is written out as an empty string, it falls back to the first option (the same as before the change).
 func TestSelectExplicitSelectedRules(t *testing.T) {
 	cases := []struct{ name, html, want string }{
 		{"selected-wins", `<option value="">pick</option><option value=a>a</option><option value=b selected>b</option>`, "b"},
@@ -241,13 +241,13 @@ func TestSelectExplicitSelectedRules(t *testing.T) {
 	for _, c := range cases {
 		info := guardForms(t, `<form action="/f"><select name=s>`+c.html+`</select></form>`)
 		if len(info.Forms) != 1 || info.Forms[0].Fields["s"] != c.want {
-			t.Errorf("%s: 下拉框默认应为 %q, 实际 %v", c.name, c.want, info.Forms)
+			t.Errorf("%s: the select default should be %q, got %v", c.name, c.want, info.Forms)
 		}
 	}
 }
 
-// 单选组没人选中时和改动前一样取最后一个 (不翻转): [delete, keep] 默认仍是 keep, 镜像 [keep, delete] 仍是 delete。
-// 穷举 1~4 个单选, 值取 a / delete / b, 全部没有 checked。
+// when nothing in a radio group is selected the last one is taken, the same as before the change (no flipping): [delete, keep] still defaults to keep, and the mirror [keep, delete] still defaults to delete.
+// exhaustive over 1~4 radios, values a / delete / b, none of them checked.
 func TestRadioGroupWithoutCheckedMatchesBase(t *testing.T) {
 	vals := []string{"a", "delete", "b"}
 	n := 0
@@ -258,11 +258,11 @@ func TestRadioGroupWithoutCheckedMatchesBase(t *testing.T) {
 			for _, v := range prefix {
 				fmt.Fprintf(&b, `<input type=radio name=pick value=%s>`, v)
 			}
-			// 组名用 pick (不在动词字段表里), 这样只测默认值, 不触发"字段说删除"的丢弃
+			// the group name is pick (not in the verb field table), so only the default value is tested and the "the field says delete" drop is not triggered
 			info := guardForms(t, `<form action="/f">`+b.String()+`<input name=q></form>`)
 			want := prefix[len(prefix)-1]
 			if len(info.Forms) != 1 || info.Forms[0].Fields["pick"] != want {
-				t.Errorf("%s: 无 checked 的单选组默认应取最后一个 %q, 实际 %v", b.String(), want, info.Forms)
+				t.Errorf("%s: a radio group without checked should default to the last one %q, got %v", b.String(), want, info.Forms)
 			}
 			n++
 		}
@@ -275,7 +275,7 @@ func TestRadioGroupWithoutCheckedMatchesBase(t *testing.T) {
 	}
 	rec(nil, 4)
 	if n < 100 {
-		t.Fatalf("穷举数量不对: %d", n)
+		t.Fatalf("the exhaustive count is wrong: %d", n)
 	}
 }
 
@@ -291,34 +291,34 @@ func TestRadioExplicitCheckedRules(t *testing.T) {
 	for _, c := range cases {
 		info := guardForms(t, `<form action="/f">`+c.html+`<input name=q></form>`)
 		if len(info.Forms) != 1 || info.Forms[0].Fields["pick"] != c.want {
-			t.Errorf("%s: 默认应为 %q, 实际 %v", c.name, c.want, info.Forms)
+			t.Errorf("%s: the default should be %q, got %v", c.name, c.want, info.Forms)
 		}
 	}
-	// 动作字段名的单选组: 没人选中取最后一个 (和改动前一样); 最后一个是删除就由"字段说删除"这条丢掉整个表单, 不探测
+	// a radio group with an action field name: when nothing is selected the last one is taken (the same as before the change); if the last one is destructive the whole form is dropped by the "the field says delete" rule and not probed
 	info := guardForms(t, `<form method=post action="/f"><input type=radio name=action value=view><input type=radio name=action value=delete><input name=q></form>`)
 	if len(info.Forms) != 0 || info.DroppedForms != 1 {
-		t.Errorf("action 单选组默认落在 delete 上, 应丢弃该表单, 实际 %v dropped=%d", formActions(info), info.DroppedForms)
+		t.Errorf("the action radio group defaults to delete, the form should be dropped, got %v dropped=%d", formActions(info), info.DroppedForms)
 	}
 	info = guardForms(t, `<form method=post action="/f"><input type=radio name=action value=delete checked><input type=radio name=action value=view><input name=q></form>`)
 	if len(info.Forms) != 1 || info.Forms[0].Fields["action"] != "view" {
-		t.Errorf("checked 落在 delete 上不算数, 应保留表单并取 view, 实际 %v", info.Forms)
+		t.Errorf("checked landing on delete does not count, the form should be kept and view taken, got %v", info.Forms)
 	}
 }
 
-// ---------- 3. 删除类词: 只认祈使句 ----------
+// ---------- 3. destructive words: only imperatives count ----------
 
 func TestSubmitLabelBenignVersusDestructive(t *testing.T) {
 	benign := []string{
 		"Search deleted items", "Show cancelled orders", "Show canceled orders", "Drop us a line", "Price drops",
 		"Search removed posts", "Clearing house", "Cleared", "Deleted posts", "Removing duplicates", "Search", "Drop down",
 		"Drop me a note", "Drop a line", "Archive", "Go",
-		// H1G: 日常词里含删除类词的子串 / 名词复数 (见 formfix2_test.go)
+		// H1G: everyday words that contain a destructive word as a substring / noun plurals (see formfix2_test.go)
 		"刊登出租", "刊登出售", "获取消息", "已取消订单", "Shop wipes",
 	}
 	for _, l := range benign {
 		info := guardForms(t, `<form action=/s method=get><input name=q><button type=submit>`+l+`</button></form>`)
 		if len(info.Forms) != 1 {
-			t.Errorf("良性标签 %q 的表单必须保留, 实际 %v", l, formActions(info))
+			t.Errorf("the form with the benign label %q must be kept, got %v", l, formActions(info))
 		}
 	}
 	destructive := []string{
@@ -330,13 +330,13 @@ func TestSubmitLabelBenignVersusDestructive(t *testing.T) {
 	for _, l := range destructive {
 		info := guardForms(t, `<form action=/s method=post><input name=q><button type=submit>`+l+`</button></form>`)
 		if len(info.Forms) != 0 {
-			t.Errorf("删除类标签 %q 的唯一提交按钮, 表单应丢弃, 实际 %v", l, formActions(info))
+			t.Errorf("the only submit button carries the destructive label %q, the form should be dropped, got %v", l, formActions(info))
 		}
 	}
 }
 
-// title / aria-label 只在没有可见文字时才看: 带可见文字的 Search 按钮, 提示里夹一个 clear 不算删除;
-// 图标按钮 (没有文字或只有一个字形) 靠它们认出是 Delete。
+// title / aria-label are consulted only when there is no visible text: a Search button with visible text, with a clear tucked into its tooltip, does not count as destructive;
+// an icon button (no text, or only one glyph) relies on them to be recognised as a Delete.
 func TestTitleAriaConsultedOnlyWithoutVisibleLabel(t *testing.T) {
 	kept := []string{
 		`<input type=submit value=Search title="Search or clear filters">`,
@@ -347,7 +347,7 @@ func TestTitleAriaConsultedOnlyWithoutVisibleLabel(t *testing.T) {
 	for _, b := range kept {
 		info := guardForms(t, `<form action=/s method=get><input name=q>`+b+`</form>`)
 		if len(info.Forms) != 1 {
-			t.Errorf("%s: 有可见文字, title / aria 里的词不该丢表单, 实际 %v", b, formActions(info))
+			t.Errorf("%s: there is visible text, a word in title / aria should not drop the form, got %v", b, formActions(info))
 		}
 	}
 	dropped := []string{
@@ -355,36 +355,36 @@ func TestTitleAriaConsultedOnlyWithoutVisibleLabel(t *testing.T) {
 		`<button title="Delete"><i class=ico></i></button>`,
 		`<button aria-label="Remove">×</button>`,
 		`<button aria-label="Remove">x</button>`,
-		`<button value="Go now" aria-label="Delete"><i class=ico></i></button>`, // button 的 value 不显示在界面上
+		`<button value="Go now" aria-label="Delete"><i class=ico></i></button>`, // a button's value is not shown in the interface
 		`<input type=submit title="Delete">`,
 		`<input type=image src=/i.png title="Sign out">`,
 	}
 	for _, b := range dropped {
 		info := guardForms(t, `<form action=/s method=post>`+b+`</form>`)
 		if len(info.Forms) != 0 {
-			t.Errorf("%s: 图标按钮靠 title / aria 认出删除, 应丢弃, 实际 %v", b, formActions(info))
+			t.Errorf("%s: an icon button is recognised as destructive through title / aria, it should be dropped, got %v", b, formActions(info))
 		}
 	}
 }
 
-// 动作字段的取值: 描述性的 (hide_cancelled / show_deleted) 不算, 祈使的 (cancel_order / removeall) 算。
+// values of an action field: descriptive ones (hide_cancelled / show_deleted) do not count, imperative ones (cancel_order / removeall) do.
 func TestVerbFieldValuesImperativeOnly(t *testing.T) {
 	kept := []string{"hide_cancelled", "show_deleted", "removed", "deleted", "cancelled", "dropdown", "include_removed_items"}
 	for _, v := range kept {
 		info := guardForms(t, `<form action=/e method=post><input type=hidden name=mode value=`+v+`><input name=q><button>Go</button></form>`)
 		if len(info.Forms) != 1 {
-			t.Errorf("mode=%s 是描述性的, 表单必须保留, 实际 %v", v, formActions(info))
+			t.Errorf("mode=%s is descriptive, the form must be kept, got %v", v, formActions(info))
 		}
 	}
 	for _, v := range []string{"cancel_order", "removeall", "deleteall", "purgeCache", "delete", "remove_all", "clear", "drop_table"} {
 		info := guardForms(t, `<form action=/e method=post><input type=hidden name=mode value=`+v+`><input name=q></form>`)
 		if len(info.Forms) != 0 {
-			t.Errorf("mode=%s 是删除类, 应丢弃, 实际 %v", v, formActions(info))
+			t.Errorf("mode=%s is destructive, it should be dropped, got %v", v, formActions(info))
 		}
 	}
 }
 
-// ---------- 4. form= 与各项上限 ----------
+// ---------- 4. form= and the various caps ----------
 
 func manyForms(n int, extraInFirst string) string {
 	var b strings.Builder
@@ -398,27 +398,27 @@ func manyForms(n int, extraInFirst string) string {
 	return b.String()
 }
 
-// 目标表单超出 maxFormsPerPage 时挂不上, 控件必须留在原表单 (改前两边都没有); 没超出的照常挪走。
+// when the target form is beyond maxFormsPerPage it cannot be attached to, and the control must stay in its enclosing form (before the change it ended up in neither); one that is not beyond the cap is moved as usual.
 func TestFormAttrBeyondFormsPerPageStaysInEnclosingForm(t *testing.T) {
 	info := guardForms(t, manyForms(maxFormsPerPage+10, fmt.Sprintf(`<input name=moves form=f%d><input name=stays form=f%d>`, maxFormsPerPage-1, maxFormsPerPage)))
 	f0 := fieldsOf(info, "https://ex.com/f0")
 	last := fieldsOf(info, fmt.Sprintf("https://ex.com/f%d", maxFormsPerPage-1))
 	beyond := fieldsOf(info, fmt.Sprintf("https://ex.com/f%d", maxFormsPerPage))
 	if _, has := f0["moves"]; has {
-		t.Errorf("目标在上限以内, moves 应挪走: %v", f0)
+		t.Errorf("the target is within the cap, moves should be moved away: %v", f0)
 	}
 	if _, has := last["moves"]; !has {
-		t.Errorf("moves 应归第 %d 个表单: %v", maxFormsPerPage, last)
+		t.Errorf("moves should belong to form number %d: %v", maxFormsPerPage, last)
 	}
 	if _, has := f0["stays"]; !has {
-		t.Errorf("目标超出 maxFormsPerPage 挂不上, stays 必须留在原表单: %v", f0)
+		t.Errorf("the target is beyond maxFormsPerPage and cannot be attached to, stays must remain in its enclosing form: %v", f0)
 	}
 	if _, has := beyond["stays"]; has {
-		t.Errorf("超出上限的表单不接收补进来的控件: %v", beyond)
+		t.Errorf("a form beyond the cap does not accept controls topped up into it: %v", beyond)
 	}
 }
 
-// 整页 form= 控件超过 maxFormAttrControls 的部分挂不上, 留在原表单; 之前的照常挪走。
+// the part of the page-wide form= controls that goes over maxFormAttrControls cannot be attached and stays in the enclosing form; the ones before it are moved as usual.
 func TestFormAttrBeyondPageCapStaysInEnclosingForm(t *testing.T) {
 	const targets = 50
 	total := maxFormAttrControls + 8
@@ -436,24 +436,24 @@ func TestFormAttrBeyondPageCapStaysInEnclosingForm(t *testing.T) {
 	for _, i := range []int{0, 1, maxFormAttrControls - 1} {
 		name := fmt.Sprintf("c%d", i)
 		if _, has := src[name]; has {
-			t.Errorf("%s 在整页上限以内, 应挪到目标表单: src 里仍有", name)
+			t.Errorf("%s is within the page-wide cap and should be moved to the target form: it is still in src", name)
 		}
 		if _, has := fieldsOf(info, fmt.Sprintf("https://ex.com/t%d", i%targets))[name]; !has {
-			t.Errorf("%s 应出现在目标表单 t%d", name, i%targets)
+			t.Errorf("%s should appear in target form t%d", name, i%targets)
 		}
 	}
 	for i := maxFormAttrControls; i < total; i++ {
 		name := fmt.Sprintf("c%d", i)
 		if _, has := src[name]; !has {
-			t.Errorf("%s 超出整页 form= 上限挂不上, 必须留在原表单", name)
+			t.Errorf("%s is beyond the page-wide form= cap and cannot be attached, it must stay in its enclosing form", name)
 		}
 		if _, has := fieldsOf(info, fmt.Sprintf("https://ex.com/t%d", i%targets))[name]; has {
-			t.Errorf("%s 不该出现在目标表单", name)
+			t.Errorf("%s should not appear in the target form", name)
 		}
 	}
 }
 
-// 目标表单已经挂满 maxFieldsPerForm 个的, 多出来的控件留在原表单。
+// when the target form is already full with maxFieldsPerForm of them, the extra controls stay in the enclosing form.
 func TestFormAttrBeyondPerFormCapStaysInEnclosingForm(t *testing.T) {
 	var b strings.Builder
 	b.WriteString(`<form id=src action="/src" method=post>`)
@@ -464,25 +464,25 @@ func TestFormAttrBeyondPerFormCapStaysInEnclosingForm(t *testing.T) {
 	info := guardForms(t, b.String())
 	src, tgt := fieldsOf(info, "https://ex.com/src"), fieldsOf(info, "https://ex.com/tgt")
 	if len(tgt) != maxFieldsPerForm {
-		t.Errorf("目标应恰好挂满 %d 个, 实际 %d", maxFieldsPerForm, len(tgt))
+		t.Errorf("the target should be exactly full at %d, got %d", maxFieldsPerForm, len(tgt))
 	}
 	for i := 0; i < maxFieldsPerForm+6; i++ {
 		name := fmt.Sprintf("c%d", i)
 		_, inSrc := src[name]
 		_, inTgt := tgt[name]
 		if inSrc == inTgt {
-			t.Errorf("%s 必须恰好在一个表单里 (src=%v tgt=%v)", name, inSrc, inTgt)
+			t.Errorf("%s must be in exactly one form (src=%v tgt=%v)", name, inSrc, inTgt)
 		}
 		if i < maxFieldsPerForm && !inTgt {
-			t.Errorf("%s 在目标的名额以内, 应挪过去", name)
+			t.Errorf("%s is within the target's slots and should be moved over", name)
 		}
 	}
 }
 
-// 指针补全的边界: 恰好 formIndexCap 个表单照常补, 多一个就不补; 只服务前 maxFormsPerPage 个表单。
+// the boundary of the pointer top-up: exactly formIndexCap forms are topped up as usual, one more and nothing is topped up; it only serves the first maxFormsPerPage forms.
 func TestPointerPassFormCountBoundaries(t *testing.T) {
 	tbl := `<table><form action="/p" method=post><tr><td><input name=z></td></tr></form></table>`
-	// mk 生成 nSimple 个普通表单, 表格表单插在第 tableAt 个普通表单之前 (即它的序号就是 tableAt)
+	// mk builds nSimple plain forms, with the table form inserted before plain form number tableAt (so its own index is tableAt)
 	mk := func(nSimple int, tableAt int) string {
 		var b strings.Builder
 		for i := 0; i < nSimple; i++ {
@@ -500,54 +500,54 @@ func TestPointerPassFormCountBoundaries(t *testing.T) {
 		_, has := fieldsOf(guardForms(t, body), "https://ex.com/p")["z"]
 		return has
 	}
-	if !hasZ(mk(formIndexCap-1, 0)) { // 共 formIndexCap 个表单
-		t.Error("恰好 formIndexCap 个表单时应照常补全")
+	if !hasZ(mk(formIndexCap-1, 0)) { // formIndexCap forms in all
+		t.Error("with exactly formIndexCap forms the top-up should happen as usual")
 	}
-	if hasZ(mk(formIndexCap, 0)) { // 共 formIndexCap+1 个
-		t.Error("超过 formIndexCap 个表单不做指针补全")
+	if hasZ(mk(formIndexCap, 0)) { // formIndexCap+1 in all
+		t.Error("beyond formIndexCap forms no pointer top-up is done")
 	}
-	if !hasZ(mk(maxFormsPerPage-1, maxFormsPerPage-1)) { // 表格表单序号 maxFormsPerPage-1
-		t.Error("序号在 maxFormsPerPage 以内的表单应补全")
+	if !hasZ(mk(maxFormsPerPage-1, maxFormsPerPage-1)) { // the table form index is maxFormsPerPage-1
+		t.Error("a form whose index is within maxFormsPerPage should be topped up")
 	}
-	if hasZ(mk(maxFormsPerPage, maxFormsPerPage)) { // 序号 maxFormsPerPage
-		t.Error("序号达到 maxFormsPerPage 的表单不补全")
+	if hasZ(mk(maxFormsPerPage, maxFormsPerPage)) { // index maxFormsPerPage
+		t.Error("a form whose index reaches maxFormsPerPage is not topped up")
 	}
 }
 
-// ---------- 5. 落在外面的良性提交按钮不"救"自己已有提交的删除表单 ----------
+// ---------- 5. a benign submit button that lands outside does not "rescue" a delete form that already has a submit of its own ----------
 
 func TestPointerOwnedBenignSubmitDoesNotRescueDeleteForm(t *testing.T) {
-	// 表单自己唯一的提交是 Delete, 后面落在 div 里的 Search 提交是解析器指针归过来的, 不算
+	// the form's only submit of its own is Delete, the Search submit that lands in the div after it was brought over by the parser pointer and does not count
 	info := guardForms(t, `<div><form action=/posts/5 method=post><button>Delete</button></div><div><input name=search><input type=submit value=Search></div>`)
 	if len(info.Forms) != 0 || info.DroppedForms != 1 {
-		t.Errorf("外面的 Search 不该救回 Delete 表单, 实际 %v dropped=%d", formActions(info), info.DroppedForms)
+		t.Errorf("the Search outside should not rescue the Delete form, got %v dropped=%d", formActions(info), info.DroppedForms)
 	}
-	// 对照: 表格布局里只有外面的良性提交、表单自己没有任何提交 —— 照常保留并补出字段
+	// control: in a table layout there is only the benign submit outside and the form has no submit of its own -- it is kept as usual and its fields are topped up
 	info = guardForms(t, `<table><form action=/c method=post><tr><td><input name=z></td><td><input type=submit value=Search></td></tr></form></table>`)
 	if len(info.Forms) != 1 || info.Forms[0].Fields["z"] == "" {
-		t.Errorf("只有指针归来的良性提交的表单必须保留, 实际 %v", info.Forms)
+		t.Errorf("a form whose only benign submit came back through the pointer must be kept, got %v", info.Forms)
 	}
-	// 对照: 表格布局里表单自己没有任何提交, 按钮全是指针归来的 (购物车的 Update + Remove) —— 它们就是这个表单的按钮, 良性的照常救它
+	// control: in a table layout the form has no submit of its own and all the buttons came back through the pointer (a shopping cart's Update + Remove) -- they are this form's buttons, and the benign one rescues it as usual
 	info = guardForms(t, `<table><form action=/cart method=post><tr><td><input name=qty value=1></td><td><input type=submit value=Update></td><td><input type=submit name=rm value=Remove></td></tr></form></table>`)
 	if len(info.Forms) != 1 || info.Forms[0].Fields["qty"] == "" {
-		t.Errorf("表格布局里 Update + Remove 的表单必须保留, 实际 %v", info.Forms)
+		t.Errorf("in a table layout the form with Update + Remove must be kept, got %v", info.Forms)
 	}
 	if _, has := info.Forms[0].Fields["rm"]; has {
-		t.Errorf("Remove 按钮的名字不并进默认字段: %v", info.Forms[0].Fields)
+		t.Errorf("the name of the Remove button is not merged into the default fields: %v", info.Forms[0].Fields)
 	}
-	// 对照: 外面的删除类按钮仍然加重 —— 自己的提交只有良性的 Save 也不受影响, 但自己什么提交都没有、外面只有 Remove 时丢弃
+	// control: a destructive button outside still weighs in -- a form whose own submit is only the benign Save is unaffected, but one with no submit of its own and only a Remove outside is dropped
 	info = guardForms(t, `<table><form action=/cart method=post><tr><td><input name=qty value=1></td><td><input type=submit value=Remove></td></tr></form></table>`)
 	if len(info.Forms) != 0 {
-		t.Errorf("只有指针归来的 Remove 的表单应丢弃, 实际 %v", formActions(info))
+		t.Errorf("a form whose only submit is a Remove that came back through the pointer should be dropped, got %v", formActions(info))
 	}
-	// 对照: 表单自己的后代里有良性提交 —— 仍然救得回 Delete
+	// control: there is a benign submit among the form's own descendants -- it still rescues the Delete
 	info = guardForms(t, `<form action=/posts/5 method=post><input name=t><button>Save</button><button>Delete</button></form>`)
 	if len(info.Forms) != 1 {
-		t.Errorf("自己的 Save 提交应让表单保留, 实际 %v", formActions(info))
+		t.Errorf("the form's own Save submit should keep the form, got %v", formActions(info))
 	}
-	// 对照: form= 指过来的良性按钮同样算 (写明归它)
+	// control: a benign button pointed here by form= counts just the same (explicitly assigned to it)
 	info = guardForms(t, `<form id=F action=/posts/5 method=post><input name=t><button>Delete</button></form><button form=F>Save</button>`)
 	if len(info.Forms) != 1 {
-		t.Errorf("form= 指过来的 Save 应让表单保留, 实际 %v", formActions(info))
+		t.Errorf("a Save pointed here by form= should keep the form, got %v", formActions(info))
 	}
 }

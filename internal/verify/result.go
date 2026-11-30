@@ -2,35 +2,36 @@ package verify
 
 import "github.com/r1s1226/rscan/internal/block"
 
-// VisitResult 是一次页面访问的完整结果。
+// VisitResult is the complete result of one page visit.
 type VisitResult struct {
 	Hits    []Hit
 	Title   string
 	BodyLen int
 	URL     string
-	// Blocked 表示这个页面看起来是防护设备返回的拦截页, 而不是目标应用本身。
+	// Blocked means this page looks like a block page returned by the WAF, not the target
+	// application itself.
 	Blocked bool
-	// Framework 是页面使用的前端模板框架, 为空表示没有检测到。
+	// Framework is the front-end template framework the page uses; empty means none was detected.
 	Framework string
-	// Polluted 表示页面的 Object.prototype 上出现了我们的标记,
-	// 也就是原型链污染成立。
+	// Polluted means our marker turned up on the page's Object.prototype,
+	// in other words prototype chain pollution holds.
 	Polluted bool
-	// PollutedBy 是实际写入 Object.prototype 的脚本地址, 取不到时为空。
+	// PollutedBy is the URL of the script that actually wrote to Object.prototype, empty when it cannot be obtained.
 	PollutedBy string
-	// Libs 是页面加载的前端库及其版本。
+	// Libs are the front-end libraries the page loaded and their versions.
 	//
-	// 版本是判断"有没有已知可利用构造"的前提: 同一个 jQuery,
-	// 3.2.1 和 3.5.0 的可利用性完全不同。
+	// The version is the precondition for judging "whether there is a known exploitable construct":
+	// for one and the same jQuery, 3.2.1 and 3.5.0 differ completely in exploitability.
 	Libs []LibVersion
-	// TemplateEval 表示页面里出现了模板表达式被求值的结果,
-	// 也就是客户端模板注入成立的证据。
+	// TemplateEval means the result of a template expression being evaluated turned up in the page,
+	// in other words the evidence that client-side template injection holds.
 	TemplateEval bool
 }
 
-// Sinks 返回污点到达的 sink 事件。
+// Sinks returns the sink events the taint reached.
 func (r VisitResult) Sinks() []Hit { return Sinks(r.Hits) }
 
-// LooksBlocked 判断一次响应是否来自防护设备而非目标应用。
+// LooksBlocked judges whether a response came from the WAF rather than from the target application.
 func LooksBlocked(title, body string, bodyLen int) bool {
 	return block.Looks(title, body, bodyLen)
 }

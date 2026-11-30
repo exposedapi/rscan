@@ -8,12 +8,15 @@ import (
 	"time"
 )
 
-// idleBeforeClaim 是非 Windows 系统上判断"没人在用"所要求的静默时长:
-// 目录里最近这么久没有任何文件被改过。浏览器活着时缓存文件会不断更新。
+// idleBeforeClaim is the quiet period required on non-Windows systems to judge "nobody is using it":
+// no file in the directory has been modified for that long. While the browser is alive its cache
+// files are updated constantly.
 const idleBeforeClaim = 60 * time.Minute
 
-// claimForRemoval 判断一个临时用户目录是否没人在用。这些系统上没有 Windows 那种
-// "有文件打开就改不了名"的判据, 只能看最近有没有文件被改过: 保守, 宁可少删。
+// claimForRemoval judges whether a temporary user directory is being used by nobody. These systems
+// have no criterion like Windows' "a directory cannot be renamed while a file in it is open", so all
+// that can be looked at is whether any file was modified recently: conservative, better to delete
+// too few.
 func claimForRemoval(path string, now func() time.Time) (string, bool) {
 	newest := time.Time{}
 	seen := 0
@@ -32,7 +35,7 @@ func claimForRemoval(path string, now func() time.Time) (string, bool) {
 		}
 		return nil
 	})
-	// 没遍历完就不知道最新的修改时间, 保守起见当作有人在用。
+	// Without a complete walk the newest modification time is unknown, so to be conservative treat it as in use.
 	if truncated || now().Sub(newest) < idleBeforeClaim {
 		return "", false
 	}

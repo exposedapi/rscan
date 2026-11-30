@@ -11,68 +11,76 @@ import (
 	"github.com/chromedp/cdproto/network"
 )
 
-// 浏览器回收的触发条件。
+// The conditions that trigger browser recycling.
 //
-// 一次大扫描能跑十几个小时, 这期间同一个浏览器进程一直活着: 它的磁盘缓存和代码缓存
-// 只增不减 (实测每小时约涨 0.2 GB, 跑了 13 小时的一个扫描到过 1.95 GB 临时目录),
-// 进程自身的内存也跟着涨。标签页是每次访问新开、用完即关的, 配置里的登录 Cookie 和请求头
-// 每次访问时都重新设置 (见 authTasks), 所以换浏览器不影响它们。
-// 会丢的是同一代浏览器里跨标签页留下的东西: 访问别的主机时由服务端设下的 Cookie (比如防护设备的)、
-// 缓存和 localStorage —— 换代之后要到下次访问那个主机才重新有。阈值取得很宽就是为了让它只发生在
-// 真正长时间运行的扫描里。
+// One big scan can run for a dozen hours or more, and throughout that time the same browser
+// process stays alive: its disk cache and code cache only grow and never shrink (measured at
+// about 0.2 GB an hour; one scan that ran for 13 hours reached a 1.95 GB temporary directory),
+// and the memory of the process itself grows along with them. Tabs are opened fresh for each
+// visit and closed as soon as they are done, and the login cookies and request headers from the
+// configuration are set again on every visit (see authTasks), so changing the browser does not
+// affect them. What is lost is what one generation of browser kept across its tabs: cookies set
+// by the server while other hosts were being visited (a WAF's, for instance), the cache and
+// localStorage -- after a generation change those are only there again the next time that host
+// is visited. The thresholds are set very wide precisely so that this only happens in scans that
+// really do run for a long time.
 //
-// 阈值取得很宽, 普通规模的扫描一次都不会触发, 只有真正长时间运行的才会换。
-// 变量而不是常量: 测试要调小。
+// The thresholds are set very wide: a scan of ordinary size never triggers one even once, only a
+// really long-running one changes generation.
+// Variables rather than constants: the tests turn them down.
 var (
-	// recycleAfterTabs 是一代浏览器最多开多少个标签页。
+	// recycleAfterTabs is how many tabs one generation of browser opens at most.
 	recycleAfterTabs int64 = 2500
-	// recycleAfterAge 是一代浏览器最长活多久。
+	// recycleAfterAge is how long one generation of browser lives at most.
 	recycleAfterAge = 3 * time.Hour
-	// recycleProfileCap 是临时用户目录涨到多大就换。
+	// recycleProfileCap is how large the temporary user directory has to grow before a change.
 	recycleProfileCap int64 = 768 << 20
-	// profileCheckEvery 是每开多少个标签页量一次临时目录大小 (量目录要遍历文件, 不能太勤)。
+	// profileCheckEvery is how many tabs are opened between measurements of the temporary directory's size (measuring a directory means traversing files, so it cannot be done too often).
 	profileCheckEvery int64 = 250
-	// recycleRetryAfter 是换浏览器失败 (比如系统内存吃紧起不来) 之后多久再试。
+	// recycleRetryAfter is how long to wait before trying again after changing the browser failed (because the system is short of memory and it will not start, for instance).
 	recycleRetryAfter = 5 * time.Minute
 )
 
-var errBrowserClosed = errors.New("浏览器已关闭")
+var errBrowserClosed = errors.New("the browser is closed")
 
-// gen 是浏览器的一"代": 一个浏览器进程树, 加它专属的临时用户目录。
+// gen is one "generation" of browser: one browser process tree, plus the temporary user
+// directory that belongs to it alone.
 //
-// 回收时新开的标签页去新一代, 旧一代等在途的标签页都用完了再关 ——
-// 不让任何一次正在进行的访问被中途掐断, 也不让新访问等旧浏览器收尾。
+// On recycling, newly opened tabs go to the new generation, and the old generation is not closed
+// until its in-flight tabs have all finished -- so that no visit under way is ever cut off half
+// way, and no new visit has to wait for the old browser to wind up.
 type gen struct {
 	baseCtx context.Context
 	born    time.Time
-	dir     string // 临时用户目录, 量大小用; 空表示不量
-	pid     int    // 浏览器主进程号; 0 表示未知
+	dir     string // the temporary user directory, used for measuring the size; empty means do not measure
+	pid     int    // the browser's main process id; 0 means unknown
 
-	tabs     atomic.Int64 // 这一代已经开过的标签页数
-	oversize atomic.Bool  // 临时目录已经超过 recycleProfileCap
+	tabs     atomic.Int64 // how many tabs this generation has opened so far
+	oversize atomic.Bool  // the temporary directory has already gone past recycleProfileCap
 
-	// 以下两个字段由 genPool.mu 保护。
+	// The two fields below are protected by genPool.mu.
 	inflight int
 	retired  bool
 
 	stopOnce sync.Once
-	kill     func() // 取消上下文, 让浏览器进程退出
-	cleanup  func() // 等进程退出并删掉临时目录
+	kill     func() // cancels the context, so that the browser process exits
+	cleanup  func() // waits for the process to exit and deletes the temporary directory
 
-	// 后台访问专用的浏览器上下文 (并行 DOM 用, 见 bgcontext.go), 由 bgMu 保护。
+	// The browser context dedicated to background visits (used by parallel DOM, see bgcontext.go), protected by bgMu.
 	bgMu     sync.Mutex
 	bgID     cdp.BrowserContextID
 	bgErr    error
 	bgClosed bool
 
-	// 默认上下文 -> 后台上下文的 cookie 同步状态 (bgcookies.go), 由 ckMu 保护。
+	// The state of the default context -> background context cookie sync (bgcookies.go), protected by ckMu.
 	ckMu    sync.Mutex
 	ck      cookieSync
 	ckDef   []*network.Cookie
 	ckDefAt time.Time
 }
 
-// stop 结束这一代: 先杀浏览器再收拾临时目录。可重复调用。
+// stop ends this generation: the browser is killed first, then the temporary directory is
+// cleared up. It may be called repeatedly.
 func (g *gen) stop() {
 	g.stopOnce.Do(func() {
 		if g.kill != nil {
@@ -84,17 +92,17 @@ func (g *gen) stop() {
 	})
 }
 
-// genPool 管着"当前这一代"和"正在收尾的旧几代"。
+// genPool manages "the current generation" and "the few old generations that are winding up".
 type genPool struct {
-	// ctx 是起新一代浏览器用的上下文: 关闭时取消, 在途的启动随之中止, 不用干等。
+	// ctx is the context used to start a new generation of browser: it is cancelled on close, a startup in flight is aborted with it, and there is no waiting around.
 	ctx    context.Context
 	cancel context.CancelFunc
 	start  func(ctx context.Context) (*gen, error)
-	sizeOf func(g *gen) int64 // 量临时目录大小; 为空则不按大小回收
+	sizeOf func(g *gen) int64 // measures the size of the temporary directory; when nil there is no recycling by size
 	logf   func(format string, args ...any)
 	now    func() time.Time
-	// onNewGen 在回收出新一代、并把它设为当前代之后调用 (不持有 p.mu), 可为空。
-	// 并行 DOM 的"降低浏览器优先级"靠它给新进程树补上限制。
+	// onNewGen is called once recycling has produced a new generation and made it the current one (p.mu is not held); it may be nil.
+	// Parallel DOM's "lower the browser's priority" relies on it to apply the restriction to the new process tree.
 	onNewGen func(g *gen)
 
 	mu        sync.Mutex
@@ -103,8 +111,8 @@ type genPool struct {
 	closed    bool
 	recycling bool
 	retryAt   time.Time
-	recycles  sync.WaitGroup // 在途的回收; close 要等它们收尾, 免得关闭之后还冒出一个新浏览器
-	stops     sync.WaitGroup // 已经派出去、还没做完的后台停止; close 也要等, 免得返回时临时目录还没删完
+	recycles  sync.WaitGroup // recycling in flight; close has to wait for it to wind up, so that no new browser pops up after the close
+	stops     sync.WaitGroup // background stops already dispatched and not yet finished; close has to wait for these too, so that no temporary directory is still undeleted when it returns
 }
 
 func newGenPool(parent context.Context, first *gen, start func(context.Context) (*gen, error)) *genPool {
@@ -120,9 +128,11 @@ func newGenPool(parent context.Context, first *gen, start func(context.Context) 
 	}
 }
 
-// acquire 取当前这一代来开一个标签页, 返回用完要调用的 release。
+// acquire takes the current generation to open a tab on, and returns the release to call when
+// the tab is done with.
 //
-// 该换了就在后台换 (不阻塞这一次访问): 这一次照旧用旧的, 新的起来之后才切换。
+// When a change is due, the change happens in the background (without blocking this visit): this
+// visit uses the old one as before, and the switch only happens once the new one is up.
 func (p *genPool) acquire() (*gen, func(), error) {
 	p.mu.Lock()
 	if p.closed {
@@ -150,11 +160,11 @@ func (p *genPool) acquire() (*gen, func(), error) {
 			}
 		}()
 	}
-	// 归还只算一次: 重复调用 (比如两条收尾路径都调了) 不能把在途数减成负数、去停一个正忙的代。
+	// A return counts only once: calling it repeatedly (both wind-up paths calling it, for instance) must not take the in-flight count down below zero and stop a generation that is still busy.
 	return g, sync.OnceFunc(func() { p.release(g) }), nil
 }
 
-// due 判断这一代是不是该换了。调用方须持有 p.mu。
+// due judges whether this generation is due for a change. The caller must hold p.mu.
 func (p *genPool) due(g *gen, tabs int64) bool {
 	return tabs >= recycleAfterTabs || g.oversize.Load() || p.now().Sub(g.born) >= recycleAfterAge
 }
@@ -166,7 +176,7 @@ func (p *genPool) release(g *gen) {
 	if stopNow {
 		delete(p.draining, g)
 		if p.closed {
-			stopNow = false // 关闭时已经统一停掉了
+			stopNow = false // on close they have all been stopped together already
 		} else {
 			p.stops.Add(1)
 		}
@@ -180,7 +190,8 @@ func (p *genPool) release(g *gen) {
 	}
 }
 
-// recycle 起一个新的浏览器顶替 old。失败就保留旧的继续用, 过一阵再试。
+// recycle starts a new browser to take over from old. On failure the old one is kept and goes on
+// being used, and it tries again a while later.
 func (p *genPool) recycle(old *gen) {
 	defer p.recycles.Done()
 	ng, err := p.start(p.ctx)
@@ -191,7 +202,7 @@ func (p *genPool) recycle(old *gen) {
 		p.retryAt = p.now().Add(recycleRetryAfter)
 		p.mu.Unlock()
 		if err != nil && p.ctx.Err() == nil {
-			p.logf("浏览器回收失败, 继续用当前这个: %v", err)
+			p.logf("browser recycling failed, carrying on with the current one: %v", err)
 		}
 		return
 	}
@@ -201,7 +212,7 @@ func (p *genPool) recycle(old *gen) {
 		return
 	}
 	if p.cur != old {
-		// 已经被别处换过了 (不该发生, 留个兜底): 新起的这个没用。
+		// It has already been changed somewhere else (this should not happen, it is left in as a backstop): the one just started is of no use.
 		p.mu.Unlock()
 		ng.stop()
 		return
@@ -219,7 +230,7 @@ func (p *genPool) recycle(old *gen) {
 	if cb := p.onNewGen; cb != nil {
 		cb(ng)
 	}
-	p.logf("浏览器已回收: 旧的开过 %d 个标签页、存活 %s, 换了新的", old.tabs.Load(), p.now().Sub(old.born).Round(time.Second))
+	p.logf("browser recycled: the old one opened %d tabs and lived %s, a new one has taken over", old.tabs.Load(), p.now().Sub(old.born).Round(time.Second))
 	if stopOld {
 		go func() {
 			defer p.stops.Done()
@@ -228,8 +239,9 @@ func (p *genPool) recycle(old *gen) {
 	}
 }
 
-// close 立刻结束所有代 (包括还在收尾的旧几代)。在途的访问会因上下文取消而失败,
-// 和回收之前的 Close 行为一致。
+// close ends every generation at once (including the few old ones that are still winding up).
+// Visits in flight fail because the context is cancelled, which is the same behaviour Close had
+// before recycling existed.
 func (p *genPool) close() {
 	p.mu.Lock()
 	if p.closed {
@@ -237,7 +249,7 @@ func (p *genPool) close() {
 		return
 	}
 	p.closed = true
-	p.cancel() // 在途的新浏览器启动随之中止
+	p.cancel() // a new-browser startup in flight is aborted with it
 	all := make([]*gen, 0, 1+len(p.draining))
 	all = append(all, p.cur)
 	for g := range p.draining {
@@ -255,15 +267,18 @@ func (p *genPool) close() {
 		}(g)
 	}
 	wg.Wait()
-	// 等在途的回收收尾: 它发现已经关闭会自己把新起的那代停掉。不等的话,
-	// close 返回之后还会冒出一个刚停掉的浏览器, 临时目录来不及清。
+	// Wait for the recycling in flight to wind up: when it finds the pool already closed it stops
+	// the generation it has just started itself. Without the wait, a browser that was only just
+	// stopped still pops up after close returns, and there is no time to clear its temporary directory.
 	p.recycles.Wait()
-	// 再等后台已经派出去的停止: 最后一个在途标签页刚归还、旧一代的收尾还在进行时关闭,
-	// 不等的话进程在删临时目录途中就退出了。
+	// Then wait for the background stops that have already been dispatched: when the close comes
+	// just as the last in-flight tab has been returned and the old generation is still winding up,
+	// then without the wait the process exits in the middle of deleting the temporary directory.
 	p.stops.Wait()
 }
 
-// currentPID 返回当前这一代浏览器主进程的进程号 (0 表示未知或已关闭)。
+// currentPID returns the process id of the current generation's browser main process (0 means
+// unknown or already closed).
 func (p *genPool) currentPID() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -273,7 +288,8 @@ func (p *genPool) currentPID() int {
 	return p.cur.pid
 }
 
-// allGens 返回当前代和还在收尾的旧几代 (拷贝, 可在锁外使用)。
+// allGens returns the current generation and the few old ones that are still winding up (a copy,
+// usable outside the lock).
 func (p *genPool) allGens() []*gen {
 	p.mu.Lock()
 	defer p.mu.Unlock()

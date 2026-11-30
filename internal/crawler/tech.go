@@ -11,24 +11,32 @@ import (
 	"github.com/r1s1226/rscan/internal/model"
 )
 
-// noteTech 对一个响应做技术识别, 命中新产品时登记它已知的入口。
+// noteTech runs technology identification on one response and, when a new product matches,
+// registers the entries known for it.
 //
-// 这一步必须对每个响应都做, 包括非 HTML 和 4xx 的响应。
-// 恰恰是那些"没内容可爬"的响应最有价值: 一个只返回 JSON 错误的根路径,
-// 页面上什么都没有, 但那段错误结构本身就写明了后端是什么产品。
-// 认出产品, 就知道它会暴露哪些端点 —— 这是这类主机唯一的入口来源。
+// This step must be done for every response, including non-HTML and 4xx responses.
+// It is precisely the responses with "no content to crawl" that are the most valuable: a root
+// path that returns nothing but a JSON error has nothing at all on the page, yet that error
+// structure itself spells out which product the backend is.
+// Recognise the product and you know which endpoints it exposes -- for this kind of host that
+// is the only source of entries.
 //
-// "识别到了什么"按产品名记一份 (Techs 的报告口径不变), 而"该产品的已知入口
-// 有没有登记过"按 产品+主机 记。原来两件事共用一本账: 通配符扫描下同一个产品
-// 摆在几十个主机上, 入口只在第一个主机上登记, 其余主机上的 wp-login.php 之类
-// 从来没人问过 —— 而每个主机是各自独立部署的一套。
+// "what was identified" is recorded once per product name (the reporting basis of Techs is
+// unchanged), while "whether the known entries of that product have been registered" is
+// recorded per product+host. The two things used to share one ledger: under a wildcard scan the
+// same product sits on dozens of hosts, the entries were registered on the first host only, and
+// nobody ever asked for the wp-login.php and the like on the other hosts -- yet each host is a
+// separately deployed installation of its own.
 //
-// 代价: 每多一个命中的主机, 就多这个产品的全部已知入口 (一个入口抓一个页面),
-// 其中带参数的入口另外登记查询注入点。按现在的入口表, 单个产品最多 8 页、19 个点
-// (WSO2), WordPress 是 3 页 6 个点; 逐产品的数字见 TestKnownEntriesCostBounds 的日志,
-// 那条测试只守一个宽松上限, 入口表加了产品不必回来改这里。签名松的产品
-// (比如 WordPress 认的是任何引用了 /wp-content/ 的页面) 误判也会跟着扩散到更多主机,
-// 但总量仍受页数上限和全局请求预算约束。
+// The cost: every additional matching host adds all the known entries of that product (one entry
+// fetches one page), and the entries among them that carry parameters register query injection
+// points on top of that. With the current entry table a single product is at most 8 pages and 19
+// points (WSO2), WordPress is 3 pages and 6 points; for the per-product numbers see the log of
+// TestKnownEntriesCostBounds, which only guards a loose cap, so adding a product to the entry
+// table does not mean coming back to change this. For a product with a loose signature
+// (WordPress, for instance, recognises any page that references /wp-content/) a misjudgement
+// spreads to more hosts along with it, but the total is still bounded by the page cap and by the
+// global request budget.
 func (c *Crawler) noteTech(base *url.URL, resp *httpx.Response) []string {
 	if resp == nil || resp.Blocked || c.NoFingerprint {
 		return nil
@@ -43,8 +51,8 @@ func (c *Crawler) noteTech(base *url.URL, resp *httpx.Response) []string {
 		host = strings.ToLower(base.Host)
 	}
 
-	var fresh []string            // 在这个主机上第一次见到的产品, 要登记入口
-	announce := map[string]bool{} // 整个扫描里第一次见到的产品, 才打"识别到"日志
+	var fresh []string            // products seen for the first time on this host; their entries must be registered
+	announce := map[string]bool{} // only a product seen for the first time in the whole scan gets an "identified" log line
 	c.mu.Lock()
 	if c.techHosts == nil {
 		c.techHosts = map[string]bool{}
@@ -70,13 +78,14 @@ func (c *Crawler) noteTech(base *url.URL, resp *httpx.Response) []string {
 	var paths []string
 	for _, tech := range fresh {
 		entries := fingerprint.EntriesFor(tech)
-		// 日志只在第一次认出这个产品时打一条。后面每个主机再打的话,
-		// 一次通配符扫描能刷出几十行一模一样的"识别到 WordPress"。
+		// The log line is printed only the first time this product is recognised. Printed again
+		// for every host after that, a single wildcard scan could flush out dozens of identical
+		// "identified WordPress" lines.
 		if announce[tech] {
 			if len(entries) == 0 {
-				c.Log("识别到 %s (%s)", tech, hits[tech])
+				c.Log("identified %s (%s)", tech, hits[tech])
 			} else {
-				c.Log("识别到 %s (%s), 追加该产品的 %d 个已知入口", tech, hits[tech], len(entries))
+				c.Log("identified %s (%s), adding the %d known entries of this product", tech, hits[tech], len(entries))
 			}
 		}
 		for _, e := range entries {
@@ -88,7 +97,7 @@ func (c *Crawler) noteTech(base *url.URL, resp *httpx.Response) []string {
 	return paths
 }
 
-// registerEntry 把一个已知入口登记成注入点, 并返回它的绝对地址。
+// registerEntry registers one known entry as an injection point and returns its absolute URL.
 func (c *Crawler) registerEntry(base *url.URL, e fingerprint.Entry) string {
 	ref, err := url.Parse(e.Path)
 	if err != nil {
@@ -113,7 +122,7 @@ func (c *Crawler) registerEntry(base *url.URL, e fingerprint.Entry) string {
 	return abs
 }
 
-// Techs 返回识别到的技术及其判定依据。
+// Techs returns the identified technologies and the basis for each verdict.
 func (c *Crawler) Techs() map[string]string {
 	c.mu.Lock()
 	defer c.mu.Unlock()

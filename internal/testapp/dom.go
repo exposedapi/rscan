@@ -2,17 +2,17 @@ package testapp
 
 import "net/http"
 
-// DOMCase 描述靶场里一个已知的 DOM 型漏洞。
+// DOMCase describes one known DOM vulnerability in the practice target.
 type DOMCase struct {
 	Path   string
-	Source string // 数据来源
-	Sink   string // 危险接收点
+	Source string // where the data comes from
+	Sink   string // the dangerous receiving point
 }
 
-// DOMCases 返回全部已知的 DOM 型漏洞。
+// DOMCases returns every known DOM vulnerability.
 //
-// 每一条都对应一种真实存在的写法。扫描器要能把它们全找出来 ——
-// 这是"DOM 覆盖是否全面"唯一说得清的验证方式。
+// Each one corresponds to a way of writing code that really exists. The scanner has to find all
+// of them -- that is the only way to say anything definite about "whether DOM coverage is complete".
 func DOMCases() []DOMCase {
 	return []DOMCase{
 		{"/dom", "location.hash", "innerHTML"},
@@ -36,74 +36,83 @@ func DOMCases() []DOMCase {
 	}
 }
 
-// ProtoPollutionCase 是客户端原型链污染的靶场用例。
+// ProtoPollutionCase is the practice-target case for client-side prototype-chain pollution.
 //
-// 形状照着真实写法来: 把片段当查询串解析, 用点号/方括号路径
-// 一层层写进一个对象。这种 deep-merge 式的解析器在前端路由、
-// 配置合并、状态恢复里到处都是, 而它们几乎都忘了挡 __proto__。
+// The shape follows how it is really written: the fragment is parsed as a query string and
+// written level by level into an object through a dotted / bracketed path. This deep-merge kind
+// of parser is everywhere in front-end routing, config merging and state restoration, and almost
+// all of them forget to block __proto__.
 const ProtoPollutionCase = "/dom/protopollute"
 
-// SafeProtoCase 是对照页: 同样解析片段, 但挡住了危险键名。
+// SafeProtoCase is the control page: it parses the fragment the same way, but blocks the dangerous key names.
 //
-// 有它才说明检测判的是"能不能写进原型", 而不是"页面有没有解析片段"。
+// Only with it is it clear that the detection judges "whether the prototype can be written to"
+// and not "whether the page parses the fragment".
 const SafeProtoCase = "/safe/proto-guarded"
 
-// LibVersionCase 是"页面声明了一个有已知构造的库版本"的用例。
+// LibVersionCase is the case for "the page declares a library version with a known gadget".
 //
-// 不真的加载 jQuery —— 靶场不该依赖外部文件, 而且 gadget 判定要的
-// 只是版本号本身。这里伪造出 jQuery.fn.jquery 让运行期探测读得到,
-// 正好也验证了"版本从运行期取, 不看脚本文件名"这个设计。
+// jQuery is not really loaded -- the practice target should not depend on an external file, and
+// all the gadget verdict needs is the version number itself. Here jQuery.fn.jquery is faked so
+// the runtime probe can read it, which also happens to verify the design decision that "the
+// version is taken at runtime, the script file name is not consulted".
 const LibVersionCase = "/dom/libversion"
 
-// SafeMessageCase 是 postMessage 的误报诱饵页。
+// SafeMessageCase is the false-positive bait page for postMessage.
 //
-// 它和 /dom/message 只差一行: 在用数据之前先查 e.origin。
-// 这一行决定了它不是漏洞 —— 外站发来的消息会被挡在门外。
+// It is one line apart from /dom/message: it checks e.origin before using the data.
+// That one line is what makes it not a vulnerability -- a message sent by an off-site page is kept outside the door.
 //
-// 留这个用例是因为踩过一次: 探针原来用 window.postMessage 发给页面自己,
-// e.origin 就是页面自身的源, 任何白名单都会放行, 于是凡是"监听 message
-// 再做危险操作"的页面全被报成漏洞。实测在 bns.example.com 上一页报出 4 条高危,
-// 而那段代码 (milo.js) 的来源白名单写得是对的, 真实攻击者根本打不通。
+// This case is kept because we were caught out once: the probe used to send with
+// window.postMessage to the page itself, so e.origin was the page's own origin, which any
+// allow-list lets through, and so every page that "listens for message and then does something
+// dangerous" was reported as a vulnerability. In a real run on bns.example.com one page produced
+// 4 High findings, while the origin allow-list in that code (milo.js) was written correctly and
+// a real attacker could not get through at all.
 const SafeMessageCase = "/safe/message-origin"
 
-// TemplateCase 是客户端模板注入的靶场用例。
+// TemplateCase is the practice-target case for client-side template injection.
 //
-// 它不放进 DOMCases: 模板注入走的是另一条判定路径 ——
-// 看的是表达式有没有被求值, 而不是污点有没有流进某个 sink。
+// It is not put into DOMCases: template injection goes down a different verdict path --
+// it looks at whether the expression was evaluated, not at whether a taint flowed into some sink.
 const TemplateCase = "/dom/template"
 
-// EchoCase 是模板注入的误报诱饵页: 只把片段当纯文本回显, 不是漏洞。
+// EchoCase is the false-positive bait page for template injection: it only reflects the fragment as plain text, so it is not a vulnerability.
 const EchoCase = "/dom/echohash"
 
-// domPage 生成一个 DOM 测试页。
+// domPage builds a DOM test page.
 func domPage(title, script string) string {
-	return page(title, `<div id="out">加载中</div><script>`+script+`</script>`)
+	return page(title, `<div id="out">loading</div><script>`+script+`</script>`)
 }
 
-// registerEchoBait 挂上模板注入的误报诱饵页。
+// registerEchoBait hooks up the false-positive bait page for template injection.
 //
-// 这一页带着 Vue 的 data-v-app 标记, 所以框架检测会认为它用了前端模板框架,
-// 但它并没有模板编译器 —— 片段只是被当成纯文本塞进 textContent。
-// Vue 3 的生产构建正是这个样子: 运行时版本不带模板编译器, {{...}} 不会求值。
+// This page carries Vue's data-v-app marker, so framework detection will believe it uses a
+// front-end template framework, but it has no template compiler -- the fragment is only stuffed
+// into textContent as plain text.
+// Vue 3's production build looks exactly like this: the runtime version carries no template
+// compiler, and {{...}} is not evaluated.
 //
-// 它专门卡住一种自证式的误判: 模板注入的判据是"页面里搜得到标记串",
-// 载荷里一旦写死了那串字面量, 任何把输入回显出来的页面都会命中。
-// vibe.example.com 就是这么被误报成"已确认执行"的, 换成弹窗载荷根本不弹。
+// It is there specifically to stop a self-proving kind of misjudgement: the criterion for
+// template injection is "the marker string can be found in the page", and once that literal is
+// hard-coded into the payload, any page that reflects the input back will match.
+// vibe.example.com is exactly how one got falsely reported as "execution confirmed", while a
+// dialog payload would not pop at all.
 func registerEchoBait(mux *http.ServeMux) {
 	mux.HandleFunc(EchoCase, func(w http.ResponseWriter, r *http.Request) {
-		writeHTML(w, page("纯文本回显", `<div data-v-app><div id="out">加载中</div></div>`+
+		writeHTML(w, page("plain text reflection", `<div data-v-app><div id="out">loading</div></div>`+
 			`<script>document.getElementById('out').textContent = `+
 			`decodeURIComponent(location.hash.slice(1));</script>`))
 	})
 }
 
-// registerDOM 挂上全部 DOM 测试页。
+// registerDOM hooks up every DOM test page.
 func registerDOM(mux *http.ServeMux) {
 	registerEchoBait(mux)
 
-	// 读取整个片段
+	// read the whole fragment
 	hash := `var h = decodeURIComponent(location.hash.slice(1));`
-	// 从片段里解析查询串
+	// parse the query string out of the fragment
 	qs := `function gv(n){var m=new RegExp("[?&]"+n+"=([^&]*)").exec(location.hash+location.search);` +
 		`return m?decodeURIComponent(m[1]):"";}`
 
@@ -125,7 +134,7 @@ func registerDOM(mux *http.ServeMux) {
 		"/dom/referrer":  `document.getElementById('out').innerHTML = document.referrer;`,
 		"/dom/message":   `window.addEventListener('message', function(e){` + `var d = (e.data && e.data.message) ? e.data.message : e.data;` + `document.getElementById('out').innerHTML = d;});`,
 		"/dom/storage":   `document.getElementById('out').innerHTML = localStorage.getItem('redirect') || '';`,
-		// 把片段当查询串, 按路径逐层写进对象 —— 忘了挡 __proto__
+		// treat the fragment as a query string and write it level by level into an object by path -- forgot to block __proto__
 		ProtoPollutionCase: `(function(){` +
 			`var q=location.hash.replace(/^#\??/,"").split("&");var o={};` +
 			`for(var i=0;i<q.length;i++){var kv=q[i].split("=");if(kv.length<2)continue;` +
@@ -133,7 +142,7 @@ func registerDOM(mux *http.ServeMux) {
 			`for(var j=0;j<path.length-1;j++){if(!cur[path[j]])cur[path[j]]={};cur=cur[path[j]];}` +
 			`cur[path[path.length-1]]=decodeURIComponent(kv[1]);}` +
 			`document.getElementById('out').textContent='parsed';})();`,
-		// 同一个解析器, 但挡住了三个危险键名
+		// the same parser, but it blocks the three dangerous key names
 		SafeProtoCase: `(function(){` +
 			`var bad={__proto__:1,constructor:1,prototype:1};` +
 			`var q=location.hash.replace(/^#\??/,"").split("&");var o={};` +
@@ -144,26 +153,27 @@ func registerDOM(mux *http.ServeMux) {
 			`for(var j=0;j<path.length-1;j++){if(!cur[path[j]])cur[path[j]]={};cur=cur[path[j]];}` +
 			`cur[path[path.length-1]]=decodeURIComponent(kv[1]);}` +
 			`document.getElementById('out').textContent='parsed';})();`,
-		// 先校验消息结构再干活 —— 真实处理器的普遍写法。
+		// check the message structure first, then do the work -- the common way real handlers are written.
 		//
-		// 通用探针发一个字符串或固定形状的对象过来, 连 if 那一关都过不了,
-		// 数据流永远测不出来。只有照着脚本里读出的字段名和门槛值
-		// (action 必须等于 render) 拼出来的消息才进得去。
-		// 这一页就是用来验证那条通路的。
+		// A generic probe sends over a string or an object of a fixed shape, which does not even
+		// get past the if, so the data flow can never be tested. Only a message assembled from
+		// the field names and the threshold value read out of the script
+		// (action must equal render) gets in.
+		// This page is exactly what verifies that path.
 		"/dom/message-guarded": `window.addEventListener('message', function(e){` +
 			`if(!e.data || e.data.action !== 'render') { return; }` +
 			`document.getElementById('out').innerHTML = e.data.body;});`,
-		// 同样是 postMessage -> innerHTML, 但先查来源。
-		// 只接受自己这个源, 外站发来的一律丢弃, 所以这里不是漏洞。
-		// 伪造一个 3.2.1, 它落在 CVE-2020-11022/11023 的影响范围内
+		// also postMessage -> innerHTML, but it checks the origin first.
+		// It accepts only its own origin and discards anything sent by an off-site page, so this is not a vulnerability.
+		// Fake a 3.2.1, which falls inside the range affected by CVE-2020-11022/11023
 		LibVersionCase: `window.jQuery = { fn: { jquery: "3.2.1" } };` +
 			`document.getElementById('out').textContent = 'lib page';`,
 		SafeMessageCase: `window.addEventListener('message', function(e){` +
 			`if (e.origin !== window.location.origin) { return; }` +
 			`var d = (e.data && e.data.message) ? e.data.message : e.data;` +
 			`document.getElementById('out').innerHTML = d;});`,
-		// 一个极简的客户端模板引擎: 把花括号里的内容当表达式求值再渲染。
-		// AngularJS 和 Vue 做的是同一件事, 只是实现更完整。
+		// a minimal client-side template engine: it evaluates what is inside the braces as an expression and then renders it.
+		// AngularJS and Vue do the same thing, only with a more complete implementation.
 		"/dom/template": `window.angular={version:"1.5.8"};` + hash +
 			`var tpl = "<div>" + h + "</div>";` +
 			`var parts = tpl.split("{{");` +
@@ -181,7 +191,7 @@ func registerDOM(mux *http.ServeMux) {
 	for path, script := range pages {
 		p, sc := path, script
 		mux.HandleFunc(p, func(w http.ResponseWriter, r *http.Request) {
-			writeHTML(w, domPage("DOM 测试 "+p, sc))
+			writeHTML(w, domPage("DOM test "+p, sc))
 		})
 	}
 }

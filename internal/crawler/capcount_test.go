@@ -13,8 +13,9 @@ import (
 	"github.com/r1s1226/rscan/internal/httpx"
 )
 
-// linkFarm 起一个站点: 首页链出 n 个互不相同的页面 (各自的路径不同,
-// 所以端点签名也不同, 不会被"同一端点最多抓三个"那道闸门折叠掉)。
+// linkFarm starts a site: the home page links out to n pages that all differ from each other (each
+// has its own path, so the endpoint signatures differ too and the "at most three fetched per
+// endpoint" gate will not fold them away).
 func linkFarm(t *testing.T, n int) *httptest.Server {
 	t.Helper()
 	mux := http.NewServeMux()
@@ -43,27 +44,29 @@ func crawlFarm(t *testing.T, srv *httptest.Server, tune func(*config.Config, *Cr
 	cfg.Targets = []string{srv.URL + "/"}
 	cfg.MaxDepth = 3
 	cfg.RateLimit = 0
-	cfg.Concurrency = 1 // 单并发, 让"抓到第几个撞顶"是确定的
+	cfg.Concurrency = 1 // single concurrency, so that "which page number hits the cap" is deterministic
 	c := New(cfg, nil)
 	tune(cfg, c)
 	if err := cfg.Compile(); err != nil {
-		t.Fatalf("配置编译失败: %v", err)
+		t.Fatalf("config compile failed: %v", err)
 	}
 	c.cli = httpx.New(cfg)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	if err := c.Run(ctx); err != nil {
-		t.Fatalf("抓取失败: %v", err)
+		t.Fatalf("crawl failed: %v", err)
 	}
 	return c
 }
 
-// 页数在一层中途撞顶时, 没轮到抓的地址必须记进账里。
+// When the page count hits the cap half way through a level, every URL that never got its turn to
+// be fetched must be written into the ledger.
 //
-// 首页链出 26 个页面: 入队时页数才 1, 这 26 个全都过了 collect 里的页数检查。
-// 之后逐个抓、抓到第 5 页时 crawlLevel 停下, 剩下的 22 个就这么被丢了 ——
-// 原来这些不进任何计数, 结尾汇总会少报甚至完全不报, 而"页数撞顶了"
-// 正是使用者最需要知道的一件事。
+// The home page links out to 26 pages: at enqueue time the page count is still 1, so all 26 of them
+// passed the page check in collect. They are then fetched one by one, crawlLevel stops at the 5th
+// page, and the remaining 22 are simply dropped like that -- originally these entered no count at
+// all, so the final summary under-reported them or did not report them at all, and "the page count
+// hit the cap" is exactly the one thing a user most needs to know.
 func TestPageCapMidLevelIsCounted(t *testing.T) {
 	srv := linkFarm(t, 26)
 	c := crawlFarm(t, srv, func(cfg *config.Config, _ *Crawler) { cfg.MaxPages = 5 })
@@ -71,31 +74,33 @@ func TestPageCapMidLevelIsCounted(t *testing.T) {
 	pages := len(c.Pages())
 	byPages, _ := c.Capped()
 	if byPages == 0 {
-		t.Fatalf("页数上限 5 把 26 个页面截断了, 却记成 0 个没抓")
+		t.Fatalf("a page cap of 5 truncated 26 pages, yet 0 were recorded as not fetched")
 	}
-	// 一个页面要么抓了, 要么记在"因页数没抓"里, 不多不少。
+	// a page was either fetched or recorded under "not fetched because of the page count", no more and no less.
 	if got := pages + byPages; got != 27 {
-		t.Errorf("已抓 %d + 因页数没抓 %d = %d, 应当等于站点总页数 27", pages, byPages, got)
+		t.Errorf("fetched %d + not fetched because of the page count %d = %d, should equal the site total of 27 pages", pages, byPages, got)
 	}
 }
 
-// 没撞顶时什么都不记: 误报截断会让每次扫描结尾都挂一条警告, 久了就没人看了。
+// Record nothing when no cap was hit: falsely reporting truncation would hang a warning on the end
+// of every scan, and before long nobody would read them.
 func TestNoCapsRecordedWhenUnderLimits(t *testing.T) {
 	srv := linkFarm(t, 6)
 	c := crawlFarm(t, srv, func(cfg *config.Config, _ *Crawler) { cfg.MaxPages = 100 })
 
 	if byPages, byDepth := c.Capped(); byPages != 0 || byDepth != 0 {
-		t.Errorf("没撞顶却记了截断: 页数 %d 深度 %d", byPages, byDepth)
+		t.Errorf("no cap was hit, yet truncation was recorded: pages %d depth %d", byPages, byDepth)
 	}
 	if dropped, hosts := c.HostCapped(); dropped != 0 || len(hosts) != 0 {
-		t.Errorf("没撞顶却记了单主机截断: %d %v", dropped, hosts)
+		t.Errorf("no cap was hit, yet a per-host truncation was recorded: %d %v", dropped, hosts)
 	}
 }
 
-// 单主机页数上限撞顶时要记下少抓了多少、是哪个主机。
+// When the per-host page cap is hit, record how many fewer pages were fetched and which host it was.
 //
-// 这道闸门原来是静默的, 而通配符扫描下它比全局页数上限更早卡住 ——
-// 使用者调大"最多页数"毫无效果, 又看不到任何提示, 只会觉得工具没反应。
+// This gate used to be silent, and under a wildcard scan it binds earlier than the global page cap
+// -- the user raises "Max pages" to no effect at all, sees no hint either, and can only conclude
+// that the tool is not responding.
 func TestHostCapIsRecorded(t *testing.T) {
 	srv := linkFarm(t, 10)
 	c := crawlFarm(t, srv, func(cfg *config.Config, cw *Crawler) {
@@ -105,29 +110,31 @@ func TestHostCapIsRecorded(t *testing.T) {
 
 	dropped, hosts := c.HostCapped()
 	if dropped != 7 {
-		t.Errorf("10 个链接、单主机上限 3, 应当少抓 7 个, 实际 %d", dropped)
+		t.Errorf("10 links with a per-host cap of 3, 7 should have gone unfetched, got %d", dropped)
 	}
 	if len(hosts) != 1 || hosts[0].Dropped != 7 {
-		t.Fatalf("应当只有一个主机, 记 7 个, 实际 %+v", hosts)
+		t.Fatalf("there should be only one host, recorded with 7, got %+v", hosts)
 	}
 	if !strings.Contains(srv.URL, hosts[0].Host) {
-		t.Errorf("记下的主机 %q 不是测试站点 %s", hosts[0].Host, srv.URL)
+		t.Errorf("the recorded host %q is not the test site %s", hosts[0].Host, srv.URL)
 	}
-	// 单主机上限撞顶不该算成全局页数上限撞顶: 两道闸门的解法不同。
+	// hitting the per-host cap must not count as hitting the global page cap: the two gates have different remedies.
 	if byPages, _ := c.Capped(); byPages != 0 {
-		t.Errorf("全局页数上限没撞顶, 却记了 %d", byPages)
+		t.Errorf("the global page cap was not hit, yet %d was recorded", byPages)
 	}
 }
 
-// 记账不能改变抓取本身。
+// The bookkeeping must not change the crawl itself.
 //
-// 页数上限是软上限: 检查发生在等并发槽位之前, 所以会多抓在途的那几个
-// (超出量不超过并发数), 这是原来就有的行为, 历史记录里 1500 -> 1502 就是它。
-// 这里把它钉住 —— 加计数的改动只该多出账目, 不该多抓也不该少抓一页。
+// The page cap is a soft cap: the check happens before waiting for a concurrency slot, so the few
+// already in flight are fetched as well (the overshoot never exceeds the concurrency), which is the
+// behaviour that was there before -- the 1500 -> 1502 in the history record is exactly that. This
+// pins it down -- the change that added the counting should only produce extra ledger entries, it
+// should not fetch one page more or one page less.
 func TestCountingDoesNotChangeWhatIsCrawled(t *testing.T) {
 	srv := linkFarm(t, 26)
 	c := crawlFarm(t, srv, func(cfg *config.Config, _ *Crawler) { cfg.MaxPages = 5 })
 	if got := len(c.Pages()); got < 5 || got > 5+1 {
-		t.Errorf("页数上限 5、并发 1, 抓到的页数应在 5 到 6 之间, 实际 %d", got)
+		t.Errorf("with a page cap of 5 and concurrency 1, the number of pages fetched should be between 5 and 6, got %d", got)
 	}
 }

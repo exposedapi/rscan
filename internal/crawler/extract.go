@@ -8,57 +8,70 @@ import (
 	"golang.org/x/net/html"
 )
 
-// Form 是从页面里解析出的一个表单。
+// Form is one form parsed out of a page.
 type Form struct {
 	Method  string
 	Action  string
 	Enctype string
-	// Fields 保留字段的原始默认值。
-	// 这一点很关键: 很多后端会校验字段合法性, 把原值清空再提交往往直接被打回,
-	// 结果就是根本拿不到反射, 漏洞被漏掉。
+	// Fields keeps each field's original default value.
+	// This matters a great deal: many back ends validate that the fields are legal, and submitting
+	// after clearing the original values is often rejected outright,
+	// with the result that no reflection is obtained at all and the vulnerability is missed.
 	Fields map[string]string
-	Order  []string // 字段顺序, 保证扫描结果可复现
+	Order  []string // field order, so scan results are reproducible
 
-	// 提交控件的计数, 只给 formIsDestructive 用: 能点的提交按钮一共几个、其中几个不是删除类。
-	// 按钮的名字不一定进 Fields (删除类按钮的名字不并进默认字段), 所以单看字段看不出来。
+	// Counts of the submit controls, used only by formIsDestructive: how many clickable submit buttons
+	// there are in all, and how many of those are not destructive.
+	// A button's name does not necessarily reach Fields (the name of a destructive button is not merged
+	// into the default fields), so looking at the fields alone does not show it.
 	submitTotal  int
 	submitBenign int
 
-	// deadDestructive 记"这张表单里有破坏性意图的文字, 但承载它的东西不是能点的提交控件"。
+	// deadDestructive records "this form carries destructive intent in its text, but the thing carrying
+	// it is not a clickable submit control".
 	//
-	// 为什么需要它: submitTotal 只数"能点的提交按钮", 而
-	//   - 带 disabled 的按钮不计入 (选中行之前批量删除按钮是灰的, 这是最标准的写法);
-	//   - <button type=button> / <input type=button|reset> 在 control 里直接 return (单页应用自己用 JS 提交);
-	//   - 有的表单一个按钮都没有, 由 <a> 或 div 上的处理器提交。
-	// 于是这三类表单的 submitTotal 恒为 0, formIsDestructive 的第二条
-	// (submitTotal > 0 && submitBenign == 0) 永远不成立 —— 一张"批量删除"表单因此会被当成良性表单
-	// 登记下来, 探测阶段真的往它发 POST, 而报文体里带着表单自己那个有效的 CSRF 令牌。
-	// 2026-10-09 实测四种形状全部漏过 (审计见 formguard_deadbtn_test.go)。
+	// Why it is needed: submitTotal only counts "clickable submit buttons", whereas
+	//   - a button carrying disabled is not counted (the bulk-delete button is greyed out until rows are
+	//     selected, which is the most standard way of writing it);
+	//   - <button type=button> / <input type=button|reset> return straight away in control (a single-page
+	//     application submits by itself with JS);
+	//   - some forms have no button at all and are submitted by a handler on an <a> or a div.
+	// So submitTotal is permanently 0 for these three kinds of form, and formIsDestructive's second
+	// condition (submitTotal > 0 && submitBenign == 0) never holds -- a "bulk delete" form is therefore
+	// registered as a benign form, the probe stage really does send a POST to it, and the body carries
+	// the form's own valid CSRF token.
+	// Measured 2026-10-09: all four shapes slipped through (the audit is in formguard_deadbtn_test.go).
 	deadDestructive bool
 }
 
-// PageInfo 是一个页面提取出的全部可用信息。
+// PageInfo is all the usable information extracted from one page.
 type PageInfo struct {
 	Links   []string
 	Forms   []*Form
 	Scripts ScriptRefs
 
-	// DroppedForms 是因为按默认值提交就是删除类操作而没有登记的表单数 (见 formIsDestructive)。
-	// 只是个计数, 给覆盖报告 / 诊断用, 这些表单不进 Forms, 也不派生 formaction 变体。
+	// DroppedForms is the number of forms that were not registered because submitting them with their
+	// default values is itself a destructive action (see formIsDestructive).
+	// It is only a count, for the coverage report / diagnostics; these forms do not reach Forms, and no
+	// formaction variant is derived from them either.
 	DroppedForms int
 
-	// ParsedFallback 说明这一页是 html.Parse 报错 (元素嵌套超过 512 层) 后改用限深后备树读出来的,
-	// 见 parsefallback.go; FallbackTruncated 说明后备树撞到了节点数上限、后面的字节没读。
-	// 只是计数用的旗标, 给覆盖报告 / 诊断看"有多少页走了后备", 不影响抓取。
+	// ParsedFallback says this page was read with the depth-limited fallback tree after html.Parse
+	// errored out (more than 512 nested elements), see parsefallback.go; FallbackTruncated says the
+	// fallback tree hit the node cap and the bytes after it were not read.
+	// Only flags for counting, so the coverage report / diagnostics can see "how many pages took the
+	// fallback"; they do not affect the crawl.
 	ParsedFallback    bool
 	FallbackTruncated bool
 }
 
-// 从内联脚本里捞路径。SPA 的接口地址通常只出现在 JS 里, 不抓就整块漏掉。
-// 刻意收得很紧: 必须以单斜杠开头, 不含空格和引号, 长度受限。
+// Fishes paths out of inline scripts. An SPA's API URLs usually appear only in JS, and not crawling
+// them loses the whole block.
+// Deliberately kept very tight: it must start with a single slash, contain no space and no quote, and
+// its length is limited.
 var jsPathRe = regexp.MustCompile(`["'](/[A-Za-z0-9_\-./]{1,160}(?:\?[A-Za-z0-9_\-.=&%]{0,120})?)["']`)
 
-// attr 读取节点属性, 属性名不区分大小写。
+// attr reads a node attribute; the attribute name is case-insensitive.
 func attr(n *html.Node, name string) (string, bool) {
 	for _, a := range n.Attr {
 		if strings.EqualFold(a.Key, name) {
@@ -68,7 +81,7 @@ func attr(n *html.Node, name string) (string, bool) {
 	return "", false
 }
 
-// textOf 返回节点的纯文本内容。
+// textOf returns the plain-text content of a node.
 func textOf(n *html.Node) string {
 	var b strings.Builder
 	var walk func(*html.Node)
@@ -84,19 +97,21 @@ func textOf(n *html.Node) string {
 	return b.String()
 }
 
-// resolve 把可能是相对路径的 href 解析成绝对 URL。
+// resolve resolves an href that may be a relative path into an absolute URL.
 func resolve(base *url.URL, href string) string {
 	href = strings.TrimSpace(href)
 	if href == "" {
 		return ""
 	}
-	// 浏览器在解析前会删掉地址里所有的 Tab / 换行 / 回车 (不是换成空格); Go 的 url.Parse 碰到它们直接报错,
-	// 整条链接就丢了。要在下面认协议之前删: "java<换行>script:" 删完是 javascript:, 照样被挡。
+	// Before parsing, a browser deletes every Tab / newline / carriage return in a URL (it does not
+	// replace them with spaces); Go's url.Parse errors out on them outright and the whole link is lost.
+	// They have to be deleted before the protocol is recognised below: "java<newline>script:" becomes
+	// javascript: once they are gone, and is blocked just the same.
 	if href = stripURLWhitespace(href); href == "" {
 		return ""
 	}
 	low := strings.ToLower(href)
-	// 非 HTTP 协议一律丢弃, 其中 javascript: 和 data: 尤其不能去"访问"
+	// Every non-HTTP protocol is discarded; javascript: and data: in particular must never be "visited"
 	for _, p := range []string{"javascript:", "mailto:", "tel:", "data:", "blob:", "about:", "file:"} {
 		if strings.HasPrefix(low, p) {
 			return ""
@@ -113,7 +128,8 @@ func resolve(base *url.URL, href string) string {
 	return normalizeURL(abs.String())
 }
 
-// defaultValueFor 给空字段填一个合乎类型的值, 尽量让请求通过后端校验。
+// defaultValueFor fills an empty field with a value that fits its type, to get the request past the
+// back end's validation where possible.
 func defaultValueFor(inputType, name string) string {
 	t := strings.ToLower(inputType)
 	n := strings.ToLower(name)
@@ -156,7 +172,7 @@ func defaultValueFor(inputType, name string) string {
 	return "rscan"
 }
 
-// add 记录一个表单字段, 保持首次出现的顺序。
+// add records one form field, keeping the order of first appearance.
 func (f *Form) add(name, val string) {
 	if _, dup := f.Fields[name]; !dup {
 		f.Order = append(f.Order, name)
@@ -164,8 +180,10 @@ func (f *Form) add(name, val string) {
 	f.Fields[name] = val
 }
 
-// optionValue 取一个选项会提交的值: value 属性非空就用它, 否则用选项的文字 (去空白), 都没有返回空串。
-// 这是改动前 firstOption 的口径, 一字不改 —— 包括 value="" 的占位项 ("请选择国家") 取它的文字。
+// optionValue takes the value one option would submit: the value attribute if it is non-empty,
+// otherwise the option's text (whitespace trimmed), and an empty string if there is neither.
+// This is firstOption's rule from before the change, word for word -- including taking the text of a
+// placeholder item with value="" ("Please select a country").
 func optionValue(x *html.Node) string {
 	if v, ok := attr(x, "value"); ok && v != "" {
 		return v
@@ -173,14 +191,21 @@ func optionValue(x *html.Node) string {
 	return strings.TrimSpace(textOf(x))
 }
 
-// selectDefault 取下拉框的默认值。
+// selectDefault takes a dropdown's default value.
 //
-// 没有带 selected 的选项时, 和改动前完全一样: 第一个有内容的选项 (占位项也算, 不跳过)。
-// 不跳过占位项是有意的: 占位项后面常是一个删除选项 (bulk_action 的 "请选择 / 删除 / 归档"),
-// 跳过它会让没有动作字段名的下拉框默认变成 delete, 而破坏性表单的判定只看动作字段名, 拦不住。
+// When no option carries selected, it is exactly as it was before the change: the first option with
+// content (a placeholder item counts too, it is not skipped).
+// Not skipping the placeholder item is deliberate: a delete option often sits right after it
+// (bulk_action's "Please select / Delete / Archive"), and skipping it would make the default of a
+// dropdown with no action field name become delete, which the destructive-form verdict cannot stop
+// because it only looks at the action field name.
 //
-// 带 selected 的选项才改变默认值 (浏览器真的会提交它, 校验下拉框的后端靠它放行), 但有两个例外, 都退回第一个选项:
-// 它的 value 属性明写成空串 (浏览器提交的是空值, 探针没法用), 或它的值 / 文字是删除类词 (绝不让 selected 把默认值变成删除)。
+// Only an option carrying selected changes the default value (a browser really does submit it, and a
+// back end that validates the dropdown lets the request through because of it), but there are two
+// exceptions, both of which fall back to the first option:
+// its value attribute is written out as an empty string (what the browser submits is an empty value,
+// which the probe cannot use), or its value / text is a destructive word (selected must never turn the
+// default value into a delete).
 func selectDefault(sel *html.Node) string {
 	first, picked := "", ""
 	var walk func(*html.Node) bool
@@ -215,20 +240,27 @@ func selectDefault(sel *html.Node) string {
 	return "rscan"
 }
 
-// formBuilder 把控件一个个并进 Form。
+// formBuilder merges the controls into a Form one by one.
 type formBuilder struct {
 	f      *Form
-	chosen map[string]bool // 单选 / 复选组: 名字 -> 已经选定的值是不是带 checked 的
-	extra  bool            // 正在并"补"的控件 (form= / 解析器指针): 只补缺的名字, 且受 maxFieldsPerForm 限制
-	// pointer 是正在并解析器 form 指针归过来的控件。它们的提交按钮单独计数 (ptrTotal / ptrBenign), 等并完再按下面的规则合进 Form:
-	// 表单自己 (后代 / form=) 已经有提交按钮时, 只按自己的算, 落在别处的良性按钮不能把它救回来 —— 唯一的提交是 Delete 的表单,
-	// 后面某个 div 里的 Search 按钮不该让它被探测 (外面的删除类按钮不改变结论: 自己已经有提交时 total 本来就大于 0)。
-	// 表单自己一个提交都没有时 (表格布局, 按钮全被指针归来), 这些按钮就是它的按钮, 照常计。
+	chosen map[string]bool // radio / checkbox group: name -> whether the value already chosen is the one carrying checked
+	extra  bool            // currently merging the "top up" controls (form= / the parser pointer): only missing names are topped up, and maxFieldsPerForm applies
+	// pointer means the controls being merged were handed over by the parser's form pointer. Their
+	// submit buttons are counted separately (ptrTotal / ptrBenign) and folded into the Form by the rule
+	// below once the merging is done:
+	// when the form already has submit buttons of its own (a descendant / form=), only its own are
+	// counted and a benign button landing somewhere else cannot rescue it -- a form whose only submit is
+	// Delete should not become probeable because of a Search button in some later div (a destructive
+	// button outside does not change the verdict: when the form already has a submit of its own, total
+	// is greater than 0 anyway).
+	// When the form has no submit of its own at all (a table layout, with every button handed over by
+	// the pointer), these buttons are its buttons and are counted as usual.
 	pointer             bool
 	ptrTotal, ptrBenign int
 }
 
-// full 判断补进来的控件该不该跳过: 名字已经有了, 或者字段数到了上限。
+// full decides whether a topped-up control should be skipped: the name is already there, or the field
+// count has reached the cap.
 func (b *formBuilder) full(name string) bool {
 	if !b.extra {
 		return false
@@ -237,7 +269,7 @@ func (b *formBuilder) full(name string) bool {
 	return has || len(b.f.Fields) >= maxFieldsPerForm
 }
 
-// set 记一个字段。
+// set records one field.
 func (b *formBuilder) set(name, val string) {
 	if b.full(name) {
 		return
@@ -245,10 +277,16 @@ func (b *formBuilder) set(name, val string) {
 	b.f.add(name, val)
 }
 
-// choice 记一个单选 / 复选。浏览器只提交选中的; 我们仍然把整组的名字登记成字段 (不让它们从探测里消失)。
-// 默认值: 有带 checked 的取第一个 checked 的; 都没有 checked 就和改动前一样, 同名的后一个覆盖前一个 (取组里最后一个) ——
-// 不去改"没人选中时默认哪个", 否则 [删除, 保留] 这种组的默认会从 保留 翻成 删除。
-// 带 checked 但值是删除类词的不算选中 (同 selectDefault, 绝不让显式标记把默认值变成删除), 按没选处理。
+// choice records one radio / checkbox. A browser only submits the selected one; we still register the
+// whole group's name as a field (so they do not disappear from probing).
+// The default value: if any carry checked, the first checked one is taken; if none carries checked it is
+// as it was before the change, a later one of the same name overwriting the earlier one (the last one in
+// the group is taken) --
+// "which one is the default when nobody is selected" is left alone, otherwise the default of a group
+// like [delete, keep] would flip from keep to delete.
+// One that carries checked but whose value is a destructive word does not count as selected (as in
+// selectDefault, an explicit marker must never turn the default value into a delete) and is handled as
+// not selected.
 func (b *formBuilder) choice(x *html.Node, name, val string) {
 	_, checked := attr(x, "checked")
 	if checked && destructiveText(val) {
@@ -267,11 +305,13 @@ func (b *formBuilder) choice(x *html.Node, name, val string) {
 	b.f.add(name, val)
 }
 
-// submit 记一个提交控件。浏览器只会带上被点的那一个按钮, 所以:
-//   - 删除类的按钮 (Delete / 删除 / Sign out ……) 的名字和取值不并进默认字段 ——
-//     以前 Save + Delete 两个具名按钮的表单, 同名字段取最后一个, 发出去的就是 delete;
-//   - 其余按钮照旧登记名字 (名字本身是服务端会读的参数), 同名时第一个胜出;
-//   - 能点的按钮 (没有 disabled) 才计入 submitTotal / submitBenign。
+// submit records one submit control. A browser only carries the one button that was clicked, so:
+//   - the name and the value of a destructive button (Delete / 删除 / Sign out ...) are not merged into
+//     the default fields -- a form that used to have the two named buttons Save + Delete took the last
+//     field of the same name, and what went out was delete;
+//   - every other button has its name registered as before (the name itself is a parameter the server
+//     reads), and on a name clash the first one wins;
+//   - only a clickable button (no disabled) counts towards submitTotal / submitBenign.
 func (b *formBuilder) submit(x *html.Node, name string) {
 	bad := destructiveText(submitLabel(x, name))
 	if _, disabled := attr(x, "disabled"); !disabled {
@@ -284,8 +324,10 @@ func (b *formBuilder) submit(x *html.Node, name string) {
 			*benign++
 		}
 	} else if bad {
-		// 灰着的删除按钮: 不计入 submitTotal (它点不动), 但它说明了这张表单是干什么的。
-		// 不记下来的话, "选中行之前按钮是灰的"这种最标准的批量删除写法就会被当成良性表单。
+		// A greyed-out delete button: not counted towards submitTotal (it cannot be clicked), but it says
+		// what this form is for.
+		// Without recording it, "the button is greyed out until rows are selected" -- the most standard
+		// way of writing bulk delete -- would be treated as a benign form.
 		b.f.deadDestructive = true
 	}
 	if name == "" || bad {
@@ -306,7 +348,7 @@ func (b *formBuilder) submit(x *html.Node, name string) {
 	b.set(name, val)
 }
 
-// control 把一个 input / textarea / select / button 并进表单。
+// control merges one input / textarea / select / button into the form.
 func (b *formBuilder) control(x *html.Node) {
 	name, _ := attr(x, "name")
 	switch strings.ToLower(x.Data) {
@@ -315,9 +357,10 @@ func (b *formBuilder) control(x *html.Node) {
 		kind := strings.ToLower(strings.TrimSpace(t))
 		switch kind {
 		case "button", "reset":
-			// 这两种不提交, 名字不是服务端会读的参数。
-			// 但文字仍然说明这张表单是干什么的: <input type=button value="Delete selected">
-			// 配上 JS 自己提交, 是单页应用里批量删除的常见写法。
+			// These two do not submit, so the name is not a parameter the server reads.
+			// But the text still says what this form is for: <input type=button value="Delete selected">
+			// together with JS submitting by itself is a common way of writing bulk delete in a
+			// single-page application.
 			if destructiveText(submitLabel(x, name)) {
 				b.f.deadDestructive = true
 			}
@@ -326,7 +369,7 @@ func (b *formBuilder) control(x *html.Node) {
 			b.submit(x, name)
 			return
 		case "file":
-			// 文件上传字段不做注入, 语义不同且容易把业务数据写脏
+			// no injection on a file-upload field: the semantics differ and it easily dirties business data
 			return
 		}
 		if name == "" {
@@ -357,7 +400,8 @@ func (b *formBuilder) control(x *html.Node) {
 		t, _ := attr(x, "type")
 		switch strings.ToLower(strings.TrimSpace(t)) {
 		case "button", "reset":
-			// 同上: <button type=button>Delete selected</button> + JS 提交, 是单页应用最常见的形状。
+			// Same as above: <button type=button>Delete selected</button> + JS submitting is the most
+			// common shape in a single-page application.
 			if destructiveText(submitLabel(x, name)) {
 				b.f.deadDestructive = true
 			}
@@ -367,12 +411,14 @@ func (b *formBuilder) control(x *html.Node) {
 	}
 }
 
-// parseForm 把一个 form 节点解析成 Form。
+// parseForm parses one form node into a Form.
 //
-// docURL 是页面自己的地址 (响应地址, <base href> 改写之前): 空 action 按规范提交到文档自己的地址,
-// 不是 <base> 指向的地方。非空的 action 才相对 base 解析。
-// own 是整页的控件归属索引 (可以为 nil), 用来排除"通过 form= 归了别的表单"的后代控件,
-// 并补上写在表单外面、但归它的控件, 见 formown.go。
+// docURL is the page's own URL (the response URL, before <base href> rewrites it): by the spec an empty
+// action submits to the document's own URL, not to where <base> points. Only a non-empty action is
+// resolved relative to base.
+// own is the whole page's control-ownership index (it may be nil), used to exclude descendant controls
+// that "were assigned to another form via form=", and to top up the controls written outside the form
+// but belonging to it, see formown.go.
 func parseForm(docURL, base *url.URL, n *html.Node, own *formOwn) *Form {
 	f := &Form{Method: "GET", Fields: map[string]string{}}
 	if v, ok := attr(n, "method"); ok && strings.EqualFold(strings.TrimSpace(v), "post") {
@@ -381,7 +427,7 @@ func parseForm(docURL, base *url.URL, n *html.Node, own *formOwn) *Form {
 	action, _ := attr(n, "action")
 	f.Action = resolve(base, action)
 	if f.Action == "" {
-		// action 为空表示提交到当前页面
+		// an empty action means submit to the current page
 		f.Action = normalizeURL(docURL.String())
 	}
 	if v, ok := attr(n, "enctype"); ok {
@@ -394,10 +440,12 @@ func parseForm(docURL, base *url.URL, n *html.Node, own *formOwn) *Form {
 		if x.Type == html.ElementNode && isControlTag(strings.ToLower(x.Data)) && !own.foreign(x, n) {
 			b.control(x)
 		}
-		// 一个提交控件都没有的表单只能由 JS 提交, 这时"它是干什么的"只写在看着能点的东西上
-		// (<a class=btn-danger>Delete selected</a>, <div role=button>清空</div>)。
-		// 这里只采证据, 要不要据此丢弃由 formIsDestructive 判 (且只在 submitTotal == 0 时才作数),
-		// 所以带着能点提交按钮的表单行为一个字都不变。
+		// A form with no submit control at all can only be submitted by JS, and then "what it is for" is
+		// written only on something that looks clickable
+		// (<a class=btn-danger>Delete selected</a>, <div role=button>清空</div>).
+		// Only the evidence is collected here; whether to discard the form because of it is
+		// formIsDestructive's call (and it only counts when submitTotal == 0), so the behaviour of a form
+		// that does carry a clickable submit button does not change by a single word.
 		if x.Type == html.ElementNode && !f.deadDestructive && destructiveText(deadClickLabel(x)) {
 			f.deadDestructive = true
 		}
@@ -407,7 +455,9 @@ func parseForm(docURL, base *url.URL, n *html.Node, own *formOwn) *Form {
 	}
 	walk(n)
 
-	// 写在表单外面但归它的控件: form=ID 指过来的, 以及解析器 form 指针归过来的 (表格布局)。只补, 不改已有字段。
+	// Controls written outside the form but belonging to it: those pointed over by form=ID, and those
+	// handed over by the parser's form pointer (a table layout). They only top up, they do not change an
+	// existing field.
 	b.extra = true
 	for _, x := range own.attached(n) {
 		b.control(x)
@@ -422,25 +472,33 @@ func parseForm(docURL, base *url.URL, n *html.Node, own *formOwn) *Form {
 	return f
 }
 
-// Extract 解析一个页面, 提取出可继续抓取的链接和全部表单。
+// Extract parses one page and extracts the links that can be crawled on and all of the forms.
 func Extract(base *url.URL, body []byte) *PageInfo {
-	// html.Parse 对"同时打开的元素超过 512 层"直接报错放弃整页, 原来这里返回空结果 —— 整页的链接 / 表单 / 脚本
-	// 静默归零。改成退到限深后备树 (parsefallback.go) 照样读; 能正常解析的页面不走后备, 行为一个字节都不变。
+	// html.Parse errors out on "more than 512 nested open elements" and gives up on the whole page; this
+	// used to return an empty result -- the whole page's links / forms / scripts silently went to zero.
+	// Changed to fall back to the depth-limited fallback tree (parsefallback.go) and read it anyway; a
+	// page that parses normally does not take the fallback, and the behaviour does not change by a single
+	// byte.
 	doc, fallback, truncated := parseDoc(body)
 	info := &PageInfo{ParsedFallback: fallback, FallbackTruncated: truncated}
-	// noscript / 注释 / noframes / iframe 回退内容 / srcdoc 重新解析出来的子文档也可能触发后备或被截断,
-	// 旗标并进页面级的结果 (只升不降), 否则这些页面在"走了后备"的计数里是隐形的。
+	// A sub-document reparsed out of noscript / a comment / noframes / iframe fallback content / srcdoc
+	// can also trigger the fallback or be truncated, so the flags are merged into the page-level result
+	// (they only go up, never down); otherwise these pages are invisible in the "took the fallback" count.
 	noteFallback := func(fb, tr bool) {
 		info.ParsedFallback = info.ParsedFallback || fb
 		info.FallbackTruncated = info.FallbackTruncated || tr
 	}
-	// 空 action 的表单提交到页面自己, 不是 <base> 指向的地方: 在 <base href> 改写 base 之前记下页面地址。
+	// A form with an empty action submits to the page itself, not to where <base> points: record the page
+	// URL before <base href> rewrites base.
 	docURL := base
 	seen := map[string]bool{}
-	// accept 把原始取值解析成绝对地址, 不要的 (解析失败、已经有了、静态资源) 返回空串。
+	// accept resolves a raw value into an absolute URL and returns an empty string for the ones we do not
+	// want (parse failed, already have it, a static asset).
 	accept := func(raw string) string {
-		// 没渲染的模板占位符 ({{id}}、${link}、undefined ……) 不是地址, 见 looksPlaceholder。
-		// 只在这里挡, 不进共用的 resolve: 表单 action、脚本 src 的口径不动。
+		// An unrendered template placeholder ({{id}}, ${link}, undefined ...) is not a URL, see
+		// looksPlaceholder.
+		// It is blocked only here and does not go into the shared resolve: the rule for a form action and
+		// a script src is left alone.
 		if looksPlaceholder(raw) {
 			return ""
 		}
@@ -448,11 +506,15 @@ func Extract(base *url.URL, body []byte) *PageInfo {
 		if abs == "" || seen[abs] {
 			return ""
 		}
-		// 样式表、图标、字体、图片、pdf/zip 这类静态资源不是页面:
-		// 抓回来没有可读的东西, 还会把 ?v=3 这种缓存戳登记成注入点。
-		// 在这里统一拦, a/iframe/内联脚本/data-* 各个来源就不用各挡各的。
-		// 只拦"静态后缀且没有真参数"的: 带真参数的 (/img/photo.jpg?w=100、/files/report.pdf?dl=1)
-		// 背后可能是动态处理器, 改动之前抓、参数也测, 不能丢, 见 inertAssetPath。
+		// A static asset such as a stylesheet, an icon, a font, an image or a pdf/zip is not a page:
+		// fetching it brings back nothing readable, and it would also register a cache buster like ?v=3
+		// as an injection point.
+		// Blocking them all in one place here means the a / iframe / inline-script / data-* sources do
+		// not each have to block their own.
+		// Only those with "a static suffix and no real parameter" are blocked: one with a real parameter
+		// (/img/photo.jpg?w=100, /files/report.pdf?dl=1) may have a dynamic handler behind it, it was
+		// fetched before the change and its parameters were tested too, so it must not be lost, see
+		// inertAssetPath.
 		if inertAssetPath(abs) {
 			return ""
 		}
@@ -464,21 +526,25 @@ func Extract(base *url.URL, body []byte) *PageInfo {
 			info.Links = append(info.Links, abs)
 		}
 	}
-	// 按名字后缀认出来的 data-* 地址 (data-source-url 之类) 先攒着,
-	// 走完全页再统一入账 —— 见 dataURLExtraCap。
+	// The data-* URLs recognised by their name suffix (data-source-url and the like) are gathered first
+	// and booked in together once the whole page has been walked -- see dataURLExtraCap.
 	var extraData []string
-	// 不带 data- 前缀的自定义地址属性 (requesturl、_src ……) 单独攒, 入账时排在 data-* 后面,
-	// 共用同一个名额 dataURLExtraCap: data-* 候选先按原来的口径用名额, 自定义属性只补剩下的 ——
-	// 既没有新的每页上限, 也不会因为文档里自定义属性排在前面就把原来能入账的 data-* 地址挤出去。
+	// Custom URL attributes without the data- prefix (requesturl, _src ...) are gathered separately and
+	// come after the data-* ones when they are booked in, sharing the same slots, dataURLExtraCap: the
+	// data-* candidates take slots by the old rule first and the custom attributes only top up what is
+	// left -- so there is no new per-page cap, and a custom attribute coming earlier in the document
+	// cannot squeeze out a data-* URL that used to be booked in.
 	var extraCustom []string
-	// 页面里 noframes / noembed / iframe 回退内容 / srcdoc 这几种"原始文本里的标记"最多重新解析几段,
-	// 见 maxRawTextDocs。
+	// How many of the page's "markup inside raw text" blocks -- noframes / noembed / iframe fallback
+	// content / srcdoc -- are reparsed at most, see maxRawTextDocs.
 	rawDocs := 0
 
-	// <base href> 会改变整页相对链接的解析基准, 必须先扫一遍再走正文。
+	// <base href> changes the resolution base for every relative link on the page, so it has to be
+	// scanned for in one pass before the body is walked.
 	//
-	// 漏掉它的后果不是少几条链接, 而是整页的相对链接全部算错位置 ——
-	// 那比不抓还糟, 因为算出来的地址看着像模像样, 实际指向不存在的页面。
+	// Missing it does not cost a few links, it puts every relative link on the page at the wrong place --
+	// which is worse than not crawling at all, because the URLs it works out look perfectly respectable
+	// while actually pointing at pages that do not exist.
 	if b := findBase(doc); b != "" {
 		if abs, err := base.Parse(b); err == nil {
 			base = abs
@@ -486,14 +552,15 @@ func Extract(base *url.URL, body []byte) *PageInfo {
 	}
 
 	var own *formOwn
-	// depth 只用来限制 noscript 和注释的嵌套重解析, 正常的 DOM 递归不受它约束。
+	// depth is used only to limit the nested reparsing of noscript and comments; ordinary DOM recursion
+	// is not bound by it.
 	comments := 0
 	var walk func(n *html.Node, depth int)
 	walk = func(n *html.Node, depth int) {
-		// 被注释掉的标记。上线前临时关掉的后台链接、旧版导航、
-		// 条件注释里给老 IE 的脚本 —— 指向的地址往往还活着,
-		// 而页面上再没有第二处提到过。解析器把注释整段当文本,
-		// 不重新解析一个字都看不见。
+		// Commented-out markup. An admin link temporarily switched off before going live, an old
+		// navigation, a script for old IE inside a conditional comment -- the URLs they point at are
+		// often still alive, while nowhere else on the page mentions them a second time. The parser
+		// takes a whole comment as text, and without reparsing not one word of it is visible.
 		if n.Type == html.CommentNode && depth < noscriptDepthCap && comments < commentBudget {
 			if doc, fb, tr := commentDoc(n.Data); doc != nil {
 				comments++
@@ -511,7 +578,8 @@ func Extract(base *url.URL, body []byte) *PageInfo {
 				if v, ok := attr(n, "src"); ok {
 					addLink(v)
 				}
-				// iframe 的回退内容和 srcdoc (整段内嵌的 HTML 文档) 里的链接 / 表单, 见 rawTextDoc。
+				// The links / forms inside an iframe's fallback content and its srcdoc (a whole embedded
+				// HTML document), see rawTextDoc.
 				if strings.EqualFold(n.Data, "iframe") && depth < noscriptDepthCap {
 					if sd, ok := attr(n, "srcdoc"); ok && rawDocs < maxRawTextDocs {
 						if doc, fb, tr := rawTextDoc(sd); doc != nil {
@@ -529,7 +597,8 @@ func Extract(base *url.URL, body []byte) *PageInfo {
 					}
 				}
 			case "noframes", "noembed":
-				// 和 noscript 一样: 解析器把内容当纯文本收着, 里面的链接要重新解析才看得见。
+				// Same as noscript: the parser keeps the content as plain text, and the links inside it
+				// only become visible on reparsing.
 				if depth < noscriptDepthCap && rawDocs < maxRawTextDocs {
 					if doc, fb, tr := rawTextDoc(textOf(n)); doc != nil {
 						rawDocs++
@@ -538,14 +607,17 @@ func Extract(base *url.URL, body []byte) *PageInfo {
 					}
 				}
 			case "link":
-				// <link> 是块被整个漏掉的面。最值钱的是 hreflang:
-				// 实测某零售站首页挂着 85 条, 指向四十多个区域子域
-				// (ae/ar/au/eu/tn/ma/il...), 每个都是一整套应用。
-				// 区域站的版本常常不一致, 落后一个补丁就是机会。
-				// canonical、next/prev 同样值得跟。
-				// 但 stylesheet/icon/字体预加载这类 rel 指向的是资源而不是页面,
-				// 地址也确实是静态文件 (静态后缀、没有真参数) 才不跟, 见 inertLink;
-				// 动态的样式表端点 (css.php?theme=)、hreflang/canonical/next/amphtml/manifest 等一律照旧。
+				// <link> is a whole surface that was being missed. The most valuable part is hreflang:
+				// measured on one retail site's home page there were 85 of them, pointing at more than
+				// forty regional subdomains (ae/ar/au/eu/tn/ma/il...), each one a complete application.
+				// Regional sites are often on inconsistent versions, and being one patch behind is an
+				// opportunity.
+				// canonical and next/prev are just as worth following.
+				// But a rel such as stylesheet/icon/font-preload points at a resource rather than a page,
+				// and it is only not followed when the URL really is a static file (a static suffix, no
+				// real parameter), see inertLink;
+				// a dynamic stylesheet endpoint (css.php?theme=), hreflang/canonical/next/amphtml/manifest
+				// and the rest are all as before.
 				if v, ok := attr(n, "href"); ok && !inertLink(n, v) {
 					addLink(v)
 				}
@@ -558,8 +630,9 @@ func Extract(base *url.URL, body []byte) *PageInfo {
 					addLink(v)
 				}
 			case "meta":
-				// <meta http-equiv=refresh content="0;url=..."> 是跳转目标,
-				// 前端做的跳转在服务端日志里看不到, 爬虫不跟就整条路断掉。
+				// <meta http-equiv=refresh content="0;url=..."> is a redirect target, and a redirect done
+				// by the front end is not visible in the server log, so if the crawler does not follow it
+				// the whole path is cut off.
 				if eq, ok := attr(n, "http-equiv"); ok && strings.EqualFold(eq, "refresh") {
 					if c, ok := attr(n, "content"); ok {
 						if u := refreshURL(c); u != "" {
@@ -569,11 +642,12 @@ func Extract(base *url.URL, body []byte) *PageInfo {
 				}
 			case "form":
 				if own == nil {
-					own = newFormOwn(doc, body) // 页面上有表单才建, 没表单的页面不花这一遍
+					own = newFormOwn(doc, body) // built only when the page has a form; a page with no form does not pay for this pass
 				}
 				extractForm(info, docURL, base, n, own)
 			case "noscript":
-				// noscript 的内容被解析成纯文本了, 里面的链接要重新解析才看得见。
+				// noscript's content has been parsed as plain text, and the links inside it only become
+				// visible on reparsing.
 				if depth >= noscriptDepthCap {
 					break
 				}
@@ -588,8 +662,10 @@ func Extract(base *url.URL, body []byte) *PageInfo {
 					}
 					break
 				}
-				// 内联脚本: 既捞接口地址, 也留着待会儿挖参数名。
-				// SPA 的接口和参数常常只存在于 JS 里, 不从这里捞就会整块漏掉。
+				// An inline script: fish the API URLs out of it, and also keep it to mine parameter names
+				// from in a moment.
+				// An SPA's APIs and parameters often exist only in JS, and not fishing them out here loses
+				// the whole block.
 				body := textOf(n)
 				if strings.TrimSpace(body) != "" {
 					info.Scripts.Inline = append(info.Scripts.Inline, body)
@@ -598,17 +674,20 @@ func Extract(base *url.URL, body []byte) *PageInfo {
 					addLink(m[1])
 				}
 			}
-			// data-* 里的地址。前端驱动的导航普遍把目标写在这儿,
-			// 点击才跳转, 页面上根本没有 a 标签 —— 实测某科研站和
-			// 某零售站首页各有十五六个。
+			// URLs inside data-*. Front-end-driven navigation commonly writes the target here, only a
+			// click jumps, and the page has no a tag at all -- measured on one research site's and one
+			// retail site's home pages, each had fifteen or sixteen of them.
 			//
-			// 那九个老名字 (data-url、data-href、data-src ……) 照旧收, 不管在什么标签上:
-			// img/video 上的 data-src 大多是静态图片, 由 addLink 里的静态后缀过滤挡掉;
-			// 但动态的 (缩略图代理、photo.php?id=) 是有参数的真实端点, 改动之前抓、
-			// 参数也测, 不能因为"它在 img 上"就整类丢掉 —— 那是覆盖面变小。
+			// Those nine old names (data-url, data-href, data-src ...) are still taken, whatever tag they
+			// sit on: data-src on an img/video is mostly a static image and is blocked by the static-suffix
+			// filter inside addLink;
+			// but a dynamic one (a thumbnail proxy, photo.php?id=) is a real endpoint with parameters, it
+			// was fetched before the change and its parameters were tested too, so the whole class must not
+			// be dropped just because "it is on an img" -- that would be coverage getting smaller.
 			//
-			// 新加的"名字后缀"这条来源 (data-*-url) 是改动之前没有的, 才排除媒体标签:
-			// 那里 data-image-url 之类基本是资源, 收进来只会挤占名额。
+			// The newly added "name suffix" source (data-*-url) did not exist before the change, which is
+			// why it alone excludes media tags: there, the likes of data-image-url are basically resources,
+			// and taking them in would only eat into the slots.
 			media := mediaTag(n.Data)
 			for _, a := range n.Attr {
 				if dataURLAttr(a.Key) && looksLikePath(a.Val) {
@@ -616,12 +695,14 @@ func Extract(base *url.URL, body []byte) *PageInfo {
 				} else if !media && len(extraData) < dataURLExtraScanCap && dataURLExtraAttr(a.Key) && looksLikePath(a.Val) {
 					extraData = append(extraData, a.Val)
 				} else if !media && len(extraCustom) < dataURLExtraScanCap && customURLAttr(a.Key) && looksLikePath(a.Val) && !hasStaticSuffix(a.Val) && !customValueHasVerb(a.Val) {
-					// 不带 data- 前缀的自定义地址属性: 某门户首页广告位的 requesturl、懒加载 iframe 的 _src。
-					// 取值是静态文件 (某门户那 58 个 _url=….js 数据源) 的不要, 和 data-* 那一档同样排除媒体标签。
+					// A custom URL attribute without the data- prefix: requesturl on the ad slots of one
+					// portal's home page, _src on a lazily loaded iframe.
+					// One whose value is a static file (that portal's 58 _url=....js data sources) is not
+					// wanted, and media tags are excluded just as in the data-* tier.
 					extraCustom = append(extraCustom, a.Val)
 				}
-				// 内联事件处理器里的跳转目标。前端驱动的导航常常整页
-				// 一个 a 标签都没有, 地址只写在 onclick 里。
+				// Redirect targets inside an inline event handler. With front-end-driven navigation there
+				// is often not a single a tag on the whole page, and the URL is written only in onclick.
 				if eventHandlerAttr(a.Key) {
 					for _, p := range handlerPaths(a.Val) {
 						addLink(p)
@@ -635,11 +716,13 @@ func Extract(base *url.URL, body []byte) *PageInfo {
 	}
 	walk(doc, 0)
 
-	// 名字后缀认出来的 data-* 地址最后入账, 而且只收真正新的那几条:
-	// 页面上别处已经有的端点 (哪怕参数值不同) 不占名额, 名额用完就停。
-	// 按端点签名去重和 collect 的口径一致 —— 同一个端点多一个实例不是新入口。
-	// 自定义属性 (extraCustom) 排在 data-* 后面、共用同一份名额。
-	var sigs map[string]bool // 第一个真正的新候选出现时才建, 埋点副本占多数的页面用不上
+	// The data-* URLs recognised by their name suffix are booked in last, and only the genuinely new ones
+	// are taken: an endpoint already present elsewhere on the page (even with different parameter values)
+	// takes no slot, and it stops once the slots are used up.
+	// Deduplicating by endpoint signature follows the same rule as collect -- one more instance of the
+	// same endpoint is not a new entry point.
+	// The custom attributes (extraCustom) come after the data-* ones and share the same slots.
+	var sigs map[string]bool // built only when the first genuinely new candidate appears; a page where telemetry copies are the majority never needs it
 	added := 0
 	for _, list := range [][]string{extraData, extraCustom} {
 		for _, raw := range list {
@@ -651,7 +734,8 @@ func Extract(base *url.URL, body []byte) *PageInfo {
 				continue
 			}
 			if sigs == nil {
-				// 只拿前 dataURLExtraDedupeLinks 条链接算签名, 超大页面上的开销才有上限。
+				// only the first dataURLExtraDedupeLinks links are used to work out signatures, so the cost
+				// on a huge page has a ceiling.
 				window := info.Links
 				if len(window) > dataURLExtraDedupeLinks {
 					window = window[:dataURLExtraDedupeLinks]
@@ -672,7 +756,7 @@ func Extract(base *url.URL, body []byte) *PageInfo {
 	return info
 }
 
-// findBase 取出 <base href>, 没有就返回空串。
+// findBase takes out <base href>, and returns an empty string if there is none.
 func findBase(doc *html.Node) string {
 	var found string
 	var walk func(*html.Node)
@@ -694,10 +778,10 @@ func findBase(doc *html.Node) string {
 	return found
 }
 
-// refreshRe 从 meta refresh 的 content 里取出地址。
+// refreshRe takes the URL out of a meta refresh's content.
 var refreshRe = regexp.MustCompile(`(?i)url\s*=\s*['"]?([^'";]+)`)
 
-// refreshURL 解析 <meta http-equiv=refresh> 的跳转目标。
+// refreshURL parses the redirect target of <meta http-equiv=refresh>.
 func refreshURL(content string) string {
 	m := refreshRe.FindStringSubmatch(content)
 	if len(m) < 2 {
@@ -706,10 +790,10 @@ func refreshURL(content string) string {
 	return strings.TrimSpace(m[1])
 }
 
-// dataURLAttr 判断这个 data-* 属性名看起来是不是装地址的。
+// dataURLAttr decides whether this data-* attribute name looks like one that holds a URL.
 //
-// 只认几个明确的名字, 不是所有 data-* 都收 —— 页面上 data-id、data-index
-// 这类到处都是, 全收进来会把抓取队列灌满垃圾。
+// Only a few explicit names are recognised, not every data-* is taken -- the likes of data-id and
+// data-index are everywhere on a page, and taking them all in would flood the crawl queue with rubbish.
 func dataURLAttr(key string) bool {
 	k := strings.ToLower(key)
 	if !strings.HasPrefix(k, "data-") {
@@ -722,79 +806,99 @@ func dataURLAttr(key string) bool {
 	return false
 }
 
-// dataURLExtraNames 是名字后缀白名单: data-<任意>-url 这种形状。
+// dataURLExtraNames is the name-suffix whitelist: the shape data-<anything>-url.
 //
-// 真实页面上装地址的 data-* 远不止 dataURLAttr 那九个:
-// gov.uk 的 data-source-url=/api/search/autocomplete.json、
-// data-ga4-search-url=/search/all, 某零售站的 data-cmp-config-cart-url,
-// 都是应用自己的接口, 页面上没有别的地方提到过。
-// 只认"以 -url/-uri/-endpoint/-api/-href 收尾"的名字 (光秃秃的 data-uri、
-// data-api 也算), 不做子串匹配 —— data-userinfourl、data-lightboxsrc
-// 这种拼在一起的名字形态不明, 不收。
-// 后缀之前的名字部分还要过允许名单: 每个词都得是认得的只读/导航词才收 (见 dataURLExtraAttr 和 dataURLNameAllow),
-// 认不出的词 (data-poweroff-url、data-refund-url ……) 整条跳过 —— 这条来源是改动之前没有的一类请求,
-// 不认识的名字宁可不发。
-// 框架属性 (hx-get、ng-href、data-xxx-url-value 之类) 和 {占位符} 模板
-// 不在这条规则里, 后者还会被 looksLikePath 挡掉。
+// On real pages the data-* attributes that hold a URL go far beyond dataURLAttr's nine:
+// gov.uk's data-source-url=/api/search/autocomplete.json and
+// data-ga4-search-url=/search/all, one retail site's data-cmp-config-cart-url,
+// all of them the application's own APIs, mentioned nowhere else on the page.
+// Only names "ending in -url/-uri/-endpoint/-api/-href" are recognised (a bare data-uri or
+// data-api counts too), with no substring matching -- a run-together name like
+// data-userinfourl or data-lightboxsrc is of unclear form and is not taken.
+// The name part before the suffix also has to pass an allow-list: every word has to be a recognised
+// read-only/navigation word for it to be taken (see dataURLExtraAttr and dataURLNameAllow), and an
+// unrecognised word (data-poweroff-url, data-refund-url ...) makes the whole thing skipped -- this
+// source is a class of request that did not exist before the change, and with a name we do not know it
+// is better not to send it.
+// Framework attributes (hx-get, ng-href, the likes of data-xxx-url-value) and {placeholder} templates
+// are not covered by this rule, and the latter are blocked by looksLikePath as well.
 var dataURLExtraNames = []string{"url", "uri", "endpoint", "api", "href"}
 
-// dataURLExtraCap 是单个页面里按名字后缀认出来的 data-* 地址最多新增几条。
+// dataURLExtraCap is how many data-* URLs recognised by their name suffix may be added at most within a
+// single page.
 //
-// 实测 门户 首页 data-nlog-target-url 有 116 个、data-ie-url 有 40 个,
-// 几乎全是 <a href> 的埋点副本, 去重之后一条不剩 —— 但不能指望每个页面
-// 都这么"好心", 所以再加一道硬上限。取 8: 真实页面上有用的这类端点
-// 每页也就 1~3 条, 8 留够余量, 又不至于让一个页面就把抓取队列撑开。
-// 只数"真正新增"的, 页面上别处已有的地址不占名额。
+// Measured on the portal's home page: there were 116 data-nlog-target-url and 40 data-ie-url,
+// almost all of them telemetry copies of an <a href>, and after deduplication not one was left -- but
+// not every page can be counted on to be that "kind", so one more hard cap is added. 8 was chosen:
+// on real pages there are only 1-3 useful endpoints of this kind per page, 8 leaves plenty of room,
+// and it still does not let a single page blow the crawl queue open.
+// Only the "genuinely new" ones are counted; a URL already present elsewhere on the page takes no slot.
 const dataURLExtraCap = 8
 
-// dataURLExtraScanCap 是攒候选时最多留几个。
+// dataURLExtraScanCap is how many candidates are kept at most while they are being gathered.
 //
-// 只用来保护内存: 候选里大半会因为和别处重复而被丢掉, 所以比入账名额宽得多
-// (门户 那 156 个埋点属性也装得下), 但绝不能随页面大小无限涨。
+// It is only there to protect memory: most of the candidates will be discarded for duplicating
+// something elsewhere, so it is much wider than the booking-in slots
+// (the portal's 156 telemetry attributes fit too), but it must never grow without limit along with the
+// page size.
 const dataURLExtraScanCap = 256
 
-// dataURLExtraDedupeLinks 是按端点签名去重时, 最多拿页面上前几条链接来比。
+// dataURLExtraDedupeLinks is how many of the page's leading links are compared against at most when
+// deduplicating by endpoint signature.
 //
-// 端点签名要解析两遍 URL、再排一遍参数名, 逐条链接都算的话, 十几万条链接的页面上
-// 只要冒出一个真正新的候选, Extract 的瞬时分配就翻倍 (实测 12 万条 <a>: 134 MB -> 248 MB)。
-// 埋点副本紧挨着自己的 <a>, 真正的导航链接一页也很少超过几千条, 取 5000 足够;
-// 窗口之外的链接照样参与"完全相同的地址"去重 (seen), 只是不再参与"同端点不同参数值"这一层。
-// 最坏情况是一个超大页面里多放进来几条同端点的候选: 最多 dataURLExtraCap 条,
-// 到了 collect 每个端点还有 maxPagesPerEndpoint 的实例上限兜底, 不会丢任何链接。
+// An endpoint signature parses the URL twice and then sorts the parameter names once, so if it were
+// worked out for every single link, then on a page with a hundred-odd thousand links Extract's peak
+// allocation would double as soon as one genuinely new candidate turned up (measured on 120,000 <a>:
+// 134 MB -> 248 MB).
+// A telemetry copy sits right next to its own <a>, and genuine navigation links rarely exceed a few
+// thousand on one page, so 5000 is enough;
+// links outside the window still take part in the "exactly the same URL" deduplication (seen), they just
+// no longer take part in the "same endpoint, different parameter value" layer.
+// The worst case is a few more candidates of the same endpoint getting in on a huge page: at most
+// dataURLExtraCap of them, and by the time it reaches collect there is still maxPagesPerEndpoint as a
+// per-endpoint instance cap to fall back on, so no link is lost.
 const dataURLExtraDedupeLinks = 5000
 
-// dataURLExtraAttr 判断这个 data-* 属性名是不是"以地址类词收尾"。
-// 已经在 dataURLAttr 里的名字不算, 那批照旧走原路径。
+// dataURLExtraAttr decides whether this data-* attribute name "ends in a URL-ish word".
+// Names already in dataURLAttr do not count; that batch goes down the original path as before.
 //
-// 名字要过两道闸, 见 extractmore.go:
+// A name has two gates to pass, see extractmore.go:
 //
-//	主闸  允许名单 (readOnlyDataName): 名字去掉后缀之后, 每个词都得是认得的只读/导航词
-//	      (search、source、autocomplete、list、detail、cart ……), 有一个陌生词就整条跳过。
-//	      原来的黑名单永远列不完 (data-poweroff-url、data-refund-url、data-rollback-url ……
-//	      改动之前一个 GET 都不发, 名字黑名单版本却全发了), 所以改成"认得才收"。
-//	次闸  原来的破坏性/动作/资源类判定 (skippedDataName): data-logoff-url、data-remove-url、
-//	      data-image-url、data-cdn-url 这类, 留作补充。
+//	primary gate    the allow-list (readOnlyDataName): once the suffix is taken off the name, every word
+//	                has to be a recognised read-only/navigation word
+//	                (search, source, autocomplete, list, detail, cart ...), and one unfamiliar word makes
+//	                the whole thing skipped.
+//	                The old blacklist could never be finished (data-poweroff-url, data-refund-url,
+//	                data-rollback-url ... sent not one GET before the change, while the name-blacklist
+//	                version sent them all), so it was changed to "taken only if recognised".
+//	secondary gate  the old destructive/action/resource verdict (skippedDataName): the likes of
+//	                data-logoff-url, data-remove-url,
+//	                data-image-url and data-cdn-url, kept as a supplement.
 //
-// 这道闸在攒候选之前, 被挡的属性既不占入账名额, 也不占攒候选的位置。
+// This gate sits before the candidates are gathered, so a blocked attribute takes neither a booking-in
+// slot nor a place among the candidates.
 func dataURLExtraAttr(key string) bool {
 	return dataURLExtraAttrWith(key, readOnlyDataName)
 }
 
-// dataURLExtraAttrWith 是 dataURLExtraAttr 的本体, 主闸 (名字词表判定) 由调用方给。
-// 生产代码永远传 readOnlyDataName; 测试传一个"什么都放行"的假主闸, 用来验证次闸自己还拦得住,
-// 不用去改全局的允许名单。
+// dataURLExtraAttrWith is the body of dataURLExtraAttr, with the primary gate (the name word-list
+// verdict) supplied by the caller.
+// Production code always passes readOnlyDataName; a test passes a fake primary gate that "lets
+// everything through", to verify that the secondary gate still blocks on its own,
+// without having to change the global allow-list.
 func dataURLExtraAttrWith(key string, stemAllowed func(stem string) bool) bool {
 	k := strings.ToLower(key)
 	if !strings.HasPrefix(k, "data-") || dataURLAttr(k) {
 		return false
 	}
 	name := strings.TrimPrefix(k, "data-")
-	// 先看后缀, 命中了才过名字闸: 绝大多数 data-* (data-id、data-index、data-testid ...)
-	// 根本不可能是地址, 没必要为它们每个都拆一遍词 —— 次闸每次都要分配一个切片,
-	// 放在前面会让每个页面的每个 data-* 属性白白多付一份开销。
+	// Look at the suffix first and only go through the name gate on a match: the vast majority of data-*
+	// (data-id, data-index, data-testid ...) could not possibly be a URL, and there is no need to split
+	// each one of them into words -- the secondary gate allocates a slice every time, and putting it
+	// first would make every data-* attribute on every page pay that cost for nothing.
 	for _, w := range dataURLExtraNames {
 		if name == w {
-			return !skippedDataName(k) // 光秃秃的 data-uri / data-api: 名字里没有词可挑
+			return !skippedDataName(k) // a bare data-uri / data-api: there is no word in the name to pick
 		}
 		if strings.HasSuffix(name, "-"+w) {
 			return stemAllowed(name[:len(name)-len(w)-1]) && !skippedDataName(k)
@@ -803,21 +907,22 @@ func dataURLExtraAttrWith(key string, stemAllowed func(stem string) bool) bool {
 	return false
 }
 
-// linkSignature 是一个链接的端点签名, 口径和 collect 里去重用的那个一样。
+// linkSignature is one link's endpoint signature, by the same rule as the one collect uses to
+// deduplicate.
 func linkSignature(abs string) string {
 	return endpointSignature("GET", abs, queryNamesOf(abs))
 }
 
-// looksLikePath 粗筛一下取值, 免得把 JSON、模板占位符当成地址。
+// looksLikePath sieves the value roughly, so JSON and template placeholders are not taken for URLs.
 //
-// data-* 里什么都可能塞: JSON 串、模板变量、纯文本。
-// 不筛的话抓取队列会被垃圾灌满, 真正的链接反而挤不进去。
+// Anything at all can be stuffed into a data-*: a JSON string, a template variable, plain text.
+// Without the sieve the crawl queue is flooded with rubbish and the genuine links cannot get in.
 func looksLikePath(v string) bool {
 	v = strings.TrimSpace(v)
 	if v == "" || len(v) > 512 {
 		return false
 	}
-	// 模板占位符和 JSON 一律不要
+	// template placeholders and JSON are never wanted
 	if strings.ContainsAny(v, "{}<>\n\t ") || strings.HasPrefix(v, "[") {
 		return false
 	}

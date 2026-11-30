@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-// mkSigs 造一批签名, 前 weak 个属于低分档。
+// mkSigs builds a batch of signatures; the first weak of them belong to the low-scoring tier.
 func mkSigs(scored, weak int) ([]string, func(string) bool) {
 	var out []string
 	for i := 0; i < scored; i++ {
@@ -28,122 +28,129 @@ func countWeak(sigs []string) int {
 	return n
 }
 
-// 核心那条: 高分端点再多, 低分档也不能一个都拿不到。
+// The core rule: however many high-scoring endpoints there are, the low-scoring
+// tier must not come away with none at all.
 //
-// 这正是 example.com 上发生的事 —— 25927 个端点、配额 914,
-// 低分档零名额, 而真实出货的 8 条里有 7 条在那一档。
+// This is exactly what happened on example.com -- 25927 endpoints, quota 914,
+// zero slots for the low-scoring tier, while 7 of the 8 findings that really
+// yielded were in that tier.
 func TestWeakTierIsNeverStarved(t *testing.T) {
 	sigs, isWeak := mkSigs(20000, 5000)
 	got := takeByTier(sigs, 914, isWeak)
 
 	if len(got) != 914 {
-		t.Fatalf("取了 %d 个, 配额是 914", len(got))
+		t.Fatalf("took %d, the quota is 914", len(got))
 	}
 	w := countWeak(got)
 	if w == 0 {
-		t.Fatal("低分档一个都没取到 —— 这就是漏报的来源")
+		t.Fatal("not one entry from the low-scoring tier was taken -- this is where the missed findings come from")
 	}
 	want := 914 * weakReservePercent / 100
 	if w != want {
-		t.Errorf("低分档拿到 %d 个, 保底应该是 %d 个", w, want)
+		t.Errorf("the low-scoring tier got %d, the reserve should be %d", w, want)
 	}
 }
 
-// 高分档也不能被反过来饿死。
+// The high-scoring tier must not be starved the other way round either.
 func TestScoredTierKeepsItsShare(t *testing.T) {
 	sigs, isWeak := mkSigs(5000, 20000)
 	got := takeByTier(sigs, 1000, isWeak)
 
 	scored := len(got) - countWeak(got)
 	if scored == 0 {
-		t.Fatal("高分档一个都没取到")
+		t.Fatal("not one entry from the high-scoring tier was taken")
 	}
 	if scored < 1000*(100-weakReservePercent)/100 {
-		t.Errorf("高分档只拿到 %d 个, 少于应得的 %d 个",
+		t.Errorf("the high-scoring tier got only %d, less than the %d it is due",
 			scored, 1000*(100-weakReservePercent)/100)
 	}
 }
 
-// 一方用不完, 名额要还给另一方, 不能浪费。
+// If one side does not use its slots up they must go back to the other side,
+// never be wasted.
 func TestUnusedReserveGoesToTheOtherTier(t *testing.T) {
-	// 低分档只有 10 个, 保底给它 500 用不完
+	// only 10 in the low-scoring tier, so the 500 reserved for it cannot be used up
 	sigs, isWeak := mkSigs(20000, 10)
 	got := takeByTier(sigs, 1000, isWeak)
 
 	if len(got) != 1000 {
-		t.Fatalf("配额 1000 却只取了 %d 个, 名额被浪费了", len(got))
+		t.Fatalf("quota 1000 but only %d taken, slots were wasted", len(got))
 	}
 	if countWeak(got) != 10 {
-		t.Errorf("低分档一共才 10 个, 应该全取, 实际 %d", countWeak(got))
+		t.Errorf("the low-scoring tier has only 10 in all, all should be taken, got %d", countWeak(got))
 	}
 }
 
-// 反过来也一样: 高分档不够时, 剩额归低分档。
+// The same the other way round: when the high-scoring tier falls short, the
+// remainder goes to the low-scoring tier.
 func TestUnusedScoredShareGoesToWeak(t *testing.T) {
 	sigs, isWeak := mkSigs(10, 20000)
 	got := takeByTier(sigs, 1000, isWeak)
 
 	if len(got) != 1000 {
-		t.Fatalf("配额 1000 却只取了 %d 个", len(got))
+		t.Fatalf("quota 1000 but only %d taken", len(got))
 	}
 	if scored := len(got) - countWeak(got); scored != 10 {
-		t.Errorf("高分档一共才 10 个, 应该全取, 实际 %d", scored)
+		t.Errorf("the high-scoring tier has only 10 in all, all should be taken, got %d", scored)
 	}
 }
 
-// 总数没超过配额时原样返回, 一个都不能少。
+// When the total does not exceed the quota, return it unchanged, not one may go
+// missing.
 func TestUnderQuotaKeepsEverything(t *testing.T) {
 	sigs, isWeak := mkSigs(100, 200)
 	got := takeByTier(sigs, 1000, isWeak)
 	if len(got) != 300 {
-		t.Errorf("没超配额却只留了 %d 个, 应该是 300 个", len(got))
+		t.Errorf("the quota was not exceeded yet only %d were kept, should be 300", len(got))
 	}
 }
 
-// 结果必须保持输入的相对顺序 —— 同样的输入永远得到同样的输出。
-// 扫描结果可复现这一条不能因为换了取法就丢掉。
+// The result must keep the relative order of the input -- the same input always
+// yields the same output.
+// Reproducible scan results must not be lost just because the way of taking them
+// changed.
 func TestOrderIsPreservedAndStable(t *testing.T) {
 	sigs, isWeak := mkSigs(50, 50)
 	a := takeByTier(sigs, 40, isWeak)
 	b := takeByTier(sigs, 40, isWeak)
 
 	if len(a) != len(b) {
-		t.Fatalf("两次取的个数不同: %d vs %d", len(a), len(b))
+		t.Fatalf("the two runs took different counts: %d vs %d", len(a), len(b))
 	}
 	for i := range a {
 		if a[i] != b[i] {
-			t.Fatalf("第 %d 个不一致: %s vs %s", i, a[i], b[i])
+			t.Fatalf("entry %d is not identical: %s vs %s", i, a[i], b[i])
 		}
 	}
-	// 相对顺序跟原列表一致
+	// the relative order is identical to the original list
 	pos := map[string]int{}
 	for i, s := range sigs {
 		pos[s] = i
 	}
 	for i := 1; i < len(a); i++ {
 		if pos[a[i-1]] >= pos[a[i]] {
-			t.Fatalf("顺序乱了: %s 排在了 %s 前面", a[i-1], a[i])
+			t.Fatalf("the order is scrambled: %s is ranked ahead of %s", a[i-1], a[i])
 		}
 	}
 }
 
-// 边界: 配额为零、列表为空都不能崩。
+// Edge cases: neither a quota of zero nor an empty list may crash.
 func TestQuotaEdgeCases(t *testing.T) {
 	sigs, isWeak := mkSigs(10, 10)
 	if got := takeByTier(sigs, 0, isWeak); len(got) != 20 {
-		// limit <= 0 表示不限, 原样返回
-		t.Errorf("配额 0 应原样返回 20 个, 实际 %d", len(got))
+		// limit <= 0 means unlimited, return unchanged
+		t.Errorf("a quota of 0 should return the 20 unchanged, got %d", len(got))
 	}
 	if got := takeByTier(nil, 10, isWeak); len(got) != 0 {
-		t.Errorf("空列表应返回空, 实际 %d", len(got))
+		t.Errorf("an empty list should return empty, got %d", len(got))
 	}
 	s, w := splitQuota(0, 100, 100)
 	if s != 0 || w != 0 {
-		t.Errorf("配额 0 时两边都该是 0, 实际 %d/%d", s, w)
+		t.Errorf("with a quota of 0 both sides should be 0, got %d/%d", s, w)
 	}
 }
 
-// 分配出来的两份加起来不能超过配额。
+// The two parts handed out must not add up to more than the quota.
 func TestSplitNeverExceedsQuota(t *testing.T) {
 	cases := [][3]int{
 		{914, 20000, 5000}, {1000, 10, 20000}, {1000, 20000, 10},
@@ -153,15 +160,15 @@ func TestSplitNeverExceedsQuota(t *testing.T) {
 		limit, sc, wk := c[0], c[1], c[2]
 		s, w := splitQuota(limit, sc, wk)
 		if s+w > limit {
-			t.Errorf("配额 %d (高分存量 %d, 低分存量 %d): 分出 %d+%d 超了",
+			t.Errorf("quota %d (high-scoring stock %d, low-scoring stock %d): handing out %d+%d is over",
 				limit, sc, wk, s, w)
 		}
 		if s > sc || w > wk {
-			t.Errorf("配额 %d: 分出的 %d/%d 超过了存量 %d/%d", limit, s, w, sc, wk)
+			t.Errorf("quota %d: the %d/%d handed out exceeds the stock %d/%d", limit, s, w, sc, wk)
 		}
-		// 两边存量够的话不该有名额闲置
+		// if both sides have enough stock, no slot should sit idle
 		if sc+wk >= limit && s+w != limit {
-			t.Errorf("配额 %d 存量充足 (%d+%d) 却只分出 %d+%d, 名额被浪费",
+			t.Errorf("quota %d has ample stock (%d+%d) yet only %d+%d was handed out, slots were wasted",
 				limit, sc, wk, s, w)
 		}
 	}

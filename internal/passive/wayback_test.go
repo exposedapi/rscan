@@ -4,98 +4,110 @@ import (
 	"testing"
 )
 
-// 抽样必须铺满整个键空间, 这是这次改动的全部意义所在。
+// The sampling must cover the whole keyspace; that is the entire point of this change.
 //
-// 背景是一次实测失败: 扫 example.com 时 Wayback 的 limit=60000 查询稳定返回 504,
-// 那个源一条都没拿回来; 而它是历史地址的主力来源。退一步说, 即便那条查询成功了,
-// CDX 也是按 urlkey 字母序返回的, 取前 N 条等于把样本全押在字母表开头 ——
-// 实测 blog.example.com 取前两万条, 全部卡在 %22 开头的韩文标题上,
-// 连 /mapview/ 这种真实功能目录都没轮到。
+// The background is a failure that was measured: when scanning example.com, Wayback's limit=60000
+// query returned 504 consistently and that source did not get a single record back; and it is the
+// mainstay source of historical URLs. Taking a step back, even if that query had succeeded, CDX
+// returns results in urlkey alphabetical order, so taking the first N records amounts to betting
+// the whole sample on the beginning of the alphabet -- measured on blog.example.com, the first
+// twenty thousand records were all stuck on Korean titles beginning with %22, and even real
+// functional directories such as /mapview/ never got their turn.
 //
-// 所以这里要守的不是"取到了多少页", 而是"取到的页是不是铺开的"。
+// So what has to be held here is not "how many pages were fetched" but "whether the pages fetched
+// are spread out".
 func TestSamplePagesSpansWholeKeyspace(t *testing.T) {
-	const pages = 40472 // 实测 *.example.com/* 的页数
+	const pages = 40472 // the page count measured for *.example.com/*
 	got := samplePages(pages, waybackPageSamples)
 
 	if len(got) != waybackPageSamples {
-		t.Fatalf("应当抽 %d 页, 实际 %d 页", waybackPageSamples, len(got))
+		t.Fatalf("%d pages should be sampled, got %d", waybackPageSamples, len(got))
 	}
 	if got[0] != 0 {
-		t.Errorf("第一页应当从 0 开始, 实际 %d", got[0])
+		t.Errorf("the first page should start at 0, got %d", got[0])
 	}
 
-	// 最后一个样本要落在键空间的尾部区域。这条直接对着老行为:
-	// 按字母序截断时, 样本永远到不了后半段。
+	// The last sample has to land in the tail region of the keyspace. This one aims squarely at
+	// the old behaviour: when truncating in alphabetical order, the sample never reaches the
+	// second half.
 	last := got[len(got)-1]
 	if last < pages*3/4 {
-		t.Errorf("最后一个样本 %d 落在 %d 页的前四分之三里, 没有覆盖到尾部", last, pages)
+		t.Errorf("the last sample %d lands in the first three quarters of %d pages, the tail was not covered", last, pages)
 	}
 
-	// 样本要单调递增且互不重复, 否则等于白抽。
+	// The samples have to increase monotonically and not repeat each other, otherwise the sampling
+	// is for nothing.
 	for i := 1; i < len(got); i++ {
 		if got[i] <= got[i-1] {
-			t.Fatalf("样本没有严格递增: 第 %d 个是 %d, 前一个是 %d", i, got[i], got[i-1])
+			t.Fatalf("the samples do not increase strictly: number %d is %d, the previous one is %d", i, got[i], got[i-1])
 		}
 	}
 	for _, p := range got {
 		if p < 0 || p >= pages {
-			t.Errorf("样本 %d 越出了 [0, %d) 的范围", p, pages)
+			t.Errorf("sample %d falls outside the range [0, %d)", p, pages)
 		}
 	}
 }
 
-// 页数不多时要全取, 不能因为抽样反而比原来拿得少。
+// When there are not many pages it has to take them all; sampling must not end up obtaining less
+// than before.
 func TestSamplePagesTakesAllWhenFew(t *testing.T) {
 	for _, pages := range []int{1, 5, waybackPageSamples} {
 		got := samplePages(pages, waybackPageSamples)
 		if len(got) != pages {
-			t.Errorf("%d 页时应当全取, 实际取了 %d 页", pages, len(got))
+			t.Errorf("with %d pages all of them should be taken, got %d", pages, len(got))
 		}
 		for i, p := range got {
 			if p != i {
-				t.Errorf("%d 页全取时第 %d 个应当是 %d, 实际 %d", pages, i, i, p)
+				t.Errorf("when all %d pages are taken, number %d should be %d, got %d", pages, i, i, p)
 			}
 		}
 	}
 }
 
-// 退化输入不能让抽样算出越界页号或者陷进死循环。
+// Degenerate input must not let the sampling compute an out-of-range page number or fall into an
+// infinite loop.
 func TestSamplePagesHandlesDegenerateInput(t *testing.T) {
 	cases := []struct{ pages, want int }{
 		{0, 24}, {-1, 24}, {100, 0}, {100, -3}, {0, 0},
 	}
 	for _, c := range cases {
 		if got := samplePages(c.pages, c.want); len(got) != 0 {
-			t.Errorf("pages=%d want=%d 应当返回空, 实际 %v", c.pages, c.want, got)
+			t.Errorf("pages=%d want=%d should return empty, got %v", c.pages, c.want, got)
 		}
 	}
 }
 
-// 步长不能因为整数除法退化成 0 —— 那会让所有样本挤在第 0 页,
-// 表面上抽了 24 页, 实际只看了一页。
+// The step must not degenerate to 0 because of integer division -- that would crowd every sample
+// onto page 0, so that on the face of it 24 pages were sampled while in fact only one page was
+// looked at.
 func TestSamplePagesNeverCollapsesToOnePage(t *testing.T) {
-	// 页数只比抽样数多一点点的时候最容易踩到这个坑
+	// The trap is easiest to fall into when the page count is only a little larger than the sample count
 	for pages := waybackPageSamples + 1; pages < waybackPageSamples*3; pages++ {
 		got := samplePages(pages, waybackPageSamples)
 		if len(got) < 2 {
-			t.Fatalf("%d 页时只抽出了 %d 个样本", pages, len(got))
+			t.Fatalf("with %d pages only %d samples were produced", pages, len(got))
 		}
 		distinct := map[int]bool{}
 		for _, p := range got {
 			distinct[p] = true
 		}
 		if len(distinct) != len(got) {
-			t.Errorf("%d 页时抽出了重复页号: %v", pages, got)
+			t.Errorf("with %d pages duplicate page numbers were produced: %v", pages, got)
 		}
 	}
 }
 
-// 取页地址必须带上分页参数, 并且只取这一页里的一小段。
+// The page URL must carry the paging parameters, and must take only a small stretch out of that
+// one page.
 //
-// limit 在这里的含义和改动之前完全不同, 别把两者搞混: 原来是"整个源只发一次查询,
-// 取前 N 条", 那是按字母序截断, 样本全压在键空间开头; 现在是"每一页只取前 M 条",
-// 页号本身已经铺开了, 每页少取正是为了把行数预算摊到更多页上。
-// 所以这里要守的是 limit 等于每页配额, 而不是等于整个源的配额。
+// The meaning of limit here is completely different from what it was before the change; do not
+// confuse the two. It used to be "the whole source sends one query only and takes the first N
+// records", which truncates in alphabetical order and presses the whole sample onto the beginning
+// of the keyspace; now it is "each page takes only the first M records", the page numbers
+// themselves are already spread out, and taking fewer per page is exactly how the row budget is
+// spread over more pages. So what has to be held here is that limit equals the per-page quota,
+// and not the quota of the whole source.
 func TestWaybackPageURLShape(t *testing.T) {
 	u := waybackPageURL("*.example.com/*", 17)
 	for _, must := range []string{
@@ -103,32 +115,34 @@ func TestWaybackPageURLShape(t *testing.T) {
 		"limit=" + itoa(waybackRowsPerPage),
 	} {
 		if !contains(u, must) {
-			t.Errorf("取页地址缺少 %q: %s", must, u)
+			t.Errorf("the page URL is missing %q: %s", must, u)
 		}
 	}
 	if contains(u, "limit="+itoa(maxPerSource)) {
-		t.Errorf("每页不该按整个源的配额取, 那会让抽样退回字母序截断: %s", u)
+		t.Errorf("a page should not be taken with the quota of the whole source, that would make the sampling fall back to alphabetical truncation: %s", u)
 	}
-	// 范围里的 * 和 / 必须转义, 否则会被当成查询串的一部分截断
+	// The * and / in the range must be escaped, otherwise they are truncated as part of the query string
 	if contains(u, "url=*.example.com/*") {
-		t.Errorf("范围参数没有转义: %s", u)
+		t.Errorf("the range parameter was not escaped: %s", u)
 	}
 }
 
-// 每页配额乘以页数不能超过单源上限, 否则抽样会被行数上限提前掐断,
-// 后面几页白取 —— 那等于又退回只看键空间前半段。
+// The per-page quota times the page count must not exceed the single-source cap, otherwise the
+// sampling gets cut off early by the row cap and the last few pages are taken for nothing -- which
+// amounts to falling back again to looking only at the first half of the keyspace.
 func TestPageQuotaFillsButDoesNotOverrunSourceCap(t *testing.T) {
 	total := waybackRowsPerPage * waybackPageSamples
 	if total > maxPerSource {
-		t.Errorf("%d 页 x 每页 %d 行 = %d, 超过单源上限 %d",
+		t.Errorf("%d pages x %d rows per page = %d, exceeding the single-source cap %d",
 			waybackPageSamples, waybackRowsPerPage, total, maxPerSource)
 	}
 	if waybackRowsPerPage <= 0 {
-		t.Fatalf("每页配额必须为正, 实际 %d", waybackRowsPerPage)
+		t.Fatalf("the per-page quota must be positive, got %d", waybackRowsPerPage)
 	}
-	// 配额太小的话一页取不到几条, 抽样就变成了只看每页的开头
+	// If the quota is too small, a page yields barely any records and the sampling turns into
+	// looking only at the beginning of each page
 	if waybackRowsPerPage < 100 {
-		t.Errorf("每页配额 %d 太小, 抽样会退化成只看各页开头", waybackRowsPerPage)
+		t.Errorf("the per-page quota %d is too small, the sampling would degenerate into looking only at the beginning of each page", waybackRowsPerPage)
 	}
 }
 

@@ -14,11 +14,13 @@ func slotsFor(t *testing.T, target DOMTarget) []slot {
 	return buildSlots(target, "xqtest01", maxDOMParamsPerPage)
 }
 
-// TestFragmentProbeNeverTouchesQuery 是这一层最重要的一条。
+// TestFragmentProbeNeverTouchesQuery is the single most important one at this layer.
 //
-// 片段探测之所以能穿过 WAF, 就是因为片段根本不会随 HTTP 请求发出去。
-// 一旦有参数漏进了查询串, 这个性质立刻失效: 实测往 URL 里塞十几个
-// 陌生参数会被 Akamai 直接返回拦截页, 而同一个页面只放片段完全正常。
+// The reason a fragment probe can pass through a WAF is precisely that the fragment is never
+// sent out with the HTTP request at all. The moment one parameter leaks into the query string
+// that property is void: measurement shows that packing a dozen-odd unfamiliar parameters into
+// the URL makes Akamai return a block page outright, while the very same page is completely
+// normal when only the fragment is used.
 func TestFragmentProbeNeverTouchesQuery(t *testing.T) {
 	target := DOMTarget{
 		URL:    "https://a.example.com/recherche",
@@ -28,22 +30,22 @@ func TestFragmentProbeNeverTouchesQuery(t *testing.T) {
 
 	hash := strings.Index(u, "#")
 	if hash < 0 {
-		t.Fatalf("探测 URL 应当带片段: %s", u)
+		t.Fatalf("the probe URL should carry a fragment: %s", u)
 	}
 	if strings.Contains(u[:hash], "?") {
-		t.Errorf("片段探测绝不能往查询串里写任何东西, 实际 %s", u[:hash])
+		t.Errorf("a fragment probe must never write anything into the query string, got %s", u[:hash])
 	}
 	if !strings.HasPrefix(u[hash:], "#?") {
-		t.Errorf("片段应当拼成查询串形式, 实际 %s", u[hash:])
+		t.Errorf("the fragment should be built in the query string form, got %s", u[hash:])
 	}
 	for _, p := range target.Params {
 		if !strings.Contains(u[hash:], p+"=") {
-			t.Errorf("片段里缺少参数 %s: %s", p, u[hash:])
+			t.Errorf("parameter %s missing from the fragment: %s", p, u[hash:])
 		}
 	}
 }
 
-// TestFragmentProbeCoversBothReadingStyles 验证一份片段同时覆盖两类读法。
+// TestFragmentProbeCoversBothReadingStyles verifies that one fragment covers both styles of reading at once.
 func TestFragmentProbeCoversBothReadingStyles(t *testing.T) {
 	target := DOMTarget{URL: "https://a.example.com/p", Params: []string{"q"}}
 	slots := slotsFor(t, target)
@@ -61,18 +63,18 @@ func TestFragmentProbeCoversBothReadingStyles(t *testing.T) {
 			}
 		}
 	}
-	// 解析片段的脚本会拿到单个参数的污点
+	// A script that parses the fragment gets the taint of a single parameter
 	if !strings.Contains(frag, "q="+perParam) {
-		t.Errorf("片段里应有按参数区分的污点: %s", frag)
+		t.Errorf("the fragment should carry a taint distinguished per parameter: %s", frag)
 	}
-	// 读取整个片段的脚本会拿到整串, 里面同样含有污点
+	// A script that reads the whole fragment gets the entire string, which contains the taint too
 	if !strings.Contains(frag, whole) {
-		t.Errorf("片段里应有代表整段读法的污点: %s", frag)
+		t.Errorf("the fragment should carry the taint standing for the whole-fragment reading: %s", frag)
 	}
 }
 
-// TestQueryProbeIsBatched 验证查询串探测被切成小批。
-// 一次塞太多陌生参数正是触发防护的原因。
+// TestQueryProbeIsBatched verifies that the query string probe is cut into small batches.
+// Packing too many unfamiliar parameters in at once is exactly what triggers the WAF.
 func TestQueryProbeIsBatched(t *testing.T) {
 	target := DOMTarget{
 		URL:    "https://a.example.com/s",
@@ -80,35 +82,36 @@ func TestQueryProbeIsBatched(t *testing.T) {
 	}
 	urls := QueryProbeURL(target.URL, QuerySlots(slotsFor(t, target)))
 	if len(urls) < 2 {
-		t.Fatalf("参数较多时应当分批, 实际只有 %d 个 URL", len(urls))
+		t.Fatalf("it should be split into batches when there are more parameters, got only %d URLs", len(urls))
 	}
 	for _, u := range urls {
 		n := strings.Count(u, "=")
 		if n > maxQueryProbeParams {
-			t.Errorf("单批参数数量超过上限 %d: %s", maxQueryProbeParams, u)
+			t.Errorf("the number of parameters in one batch exceeds the cap %d: %s", maxQueryProbeParams, u)
 		}
 		if strings.Contains(u, "#") {
-			t.Errorf("查询串探测不应带片段: %s", u)
+			t.Errorf("a query string probe should not carry a fragment: %s", u)
 		}
 	}
 }
 
-// TestQueryProbeSkipsBracketParams 验证带方括号的参数不进查询串。
-// Drupal 的 f[0] 这类 facet 参数放进查询串极易被判成攻击特征, 且几乎不可能是 XSS 入口。
+// TestQueryProbeSkipsBracketParams verifies that parameters with square brackets never enter the query string.
+// Drupal facet parameters such as f[0] are very easily read as an attack signature once put in
+// the query string, and they are almost never an XSS entry point.
 func TestQueryProbeSkipsBracketParams(t *testing.T) {
 	target := DOMTarget{URL: "https://a.example.com/s", Params: []string{"f[0]", "q"}}
 	urls := QueryProbeURL(target.URL, QuerySlots(slotsFor(t, target)))
 	for _, u := range urls {
 		if strings.Contains(u, "f%5B0%5D") || strings.Contains(u, "f[0]") {
-			t.Errorf("带方括号的参数不应进入查询串探测: %s", u)
+			t.Errorf("a parameter with square brackets should not enter the query string probe: %s", u)
 		}
 	}
 	if !safeParamName("search_api_fulltext") {
-		t.Error("普通参数名应当被接受")
+		t.Error("an ordinary parameter name should be accepted")
 	}
 	for _, bad := range []string{"f[0]", "a b", "x<y", "", strings.Repeat("a", 65)} {
 		if safeParamName(bad) {
-			t.Errorf("%q 不应被接受", bad)
+			t.Errorf("%q should not be accepted", bad)
 		}
 	}
 }
@@ -123,29 +126,29 @@ func TestPayloadURLPerSlotKind(t *testing.T) {
 		check func(string) bool
 		want  string
 	}{
-		{"整段片段", slot{kind: slotFragmentWhole},
-			func(u string) bool { return strings.Contains(u, "#%3Csvg") }, "片段直接是编码后的 payload"},
-		{"片段查询串", slot{kind: slotFragmentQuery, param: "q"},
-			func(u string) bool { return strings.Contains(u, "#?q=%3Csvg") }, "片段里是 ?q=payload"},
-		{"片段裸键值", slot{kind: slotFragmentBare, param: "q"},
-			func(u string) bool { return strings.Contains(u, "#q=%3Csvg") }, "片段里是 q=payload"},
-		{"查询串", slot{kind: slotQuery, param: "q"},
-			func(u string) bool { return strings.Contains(u, "q=%3Csvg") && !strings.Contains(u, "#") }, "写进查询串且无片段"},
+		{"whole fragment", slot{kind: slotFragmentWhole},
+			func(u string) bool { return strings.Contains(u, "#%3Csvg") }, "the fragment is the encoded payload directly"},
+		{"fragment query string", slot{kind: slotFragmentQuery, param: "q"},
+			func(u string) bool { return strings.Contains(u, "#?q=%3Csvg") }, "the fragment holds ?q=payload"},
+		{"fragment bare key-value", slot{kind: slotFragmentBare, param: "q"},
+			func(u string) bool { return strings.Contains(u, "#q=%3Csvg") }, "the fragment holds q=payload"},
+		{"query string", slot{kind: slotQuery, param: "q"},
+			func(u string) bool { return strings.Contains(u, "q=%3Csvg") && !strings.Contains(u, "#") }, "written into the query string with no fragment"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			u := PayloadURL(base, c.s, payload)
 			if !c.check(u) {
-				t.Errorf("%s, 实际 %s", c.want, u)
+				t.Errorf("%s, got %s", c.want, u)
 			}
 			if !strings.Contains(u, "keep=1") {
-				t.Errorf("原有查询参数应当保留: %s", u)
+				t.Errorf("the existing query parameter should be preserved: %s", u)
 			}
 		})
 	}
 }
 
-// TestAttributeSingleTaint 验证单个污点能准确归因到具体参数。
+// TestAttributeSingleTaint verifies that a single taint is attributed accurately to the parameter it came from.
 func TestAttributeSingleTaint(t *testing.T) {
 	target := DOMTarget{URL: "https://a.example.com/p", Params: []string{"q", "name"}}
 	slots := slotsFor(t, target)
@@ -158,18 +161,19 @@ func TestAttributeSingleTaint(t *testing.T) {
 	}
 	got, ok := attribute(slots, "<div>"+want.taint+"</div>")
 	if !ok {
-		t.Fatal("应当归因成功")
+		t.Fatal("attribution should succeed")
 	}
 	if got.param != "name" || got.kind != slotFragmentQuery {
-		t.Errorf("归因错误: 得到 %s", got.Label())
+		t.Errorf("attribution wrong: got %s", got.Label())
 	}
 }
 
-// TestAttributeMultipleTaintsMeansWholeFragment 验证读取整段片段的情形。
+// TestAttributeMultipleTaintsMeansWholeFragment verifies the case of reading the whole fragment.
 //
-// 一次探测往片段里放了多个污点。如果 sink 取值里同时出现好几个,
-// 说明脚本读的是整个片段而不是某个参数, 归到"整段"上只报一条,
-// 否则同一个问题会被重复报成十几条。
+// One probe puts several taints into the fragment. If several of them appear in the sink's
+// value at the same time, it means the script reads the whole fragment rather than one
+// parameter, so it is attributed to "the whole fragment" and reported once only; otherwise the
+// same single problem would be reported over and over as a dozen-odd items.
 func TestAttributeMultipleTaintsMeansWholeFragment(t *testing.T) {
 	target := DOMTarget{URL: "https://a.example.com/p", Params: []string{"q", "name", "id"}}
 	slots := slotsFor(t, target)
@@ -182,22 +186,23 @@ func TestAttributeMultipleTaintsMeansWholeFragment(t *testing.T) {
 	}
 	got, ok := attribute(slots, "<div>"+strings.Join(all, "&")+"</div>")
 	if !ok {
-		t.Fatal("应当归因成功")
+		t.Fatal("attribution should succeed")
 	}
 	if got.kind != slotFragmentWhole {
-		t.Errorf("多个污点同时出现应归为整段片段, 实际 %s", got.Label())
+		t.Errorf("several taints appearing at once should be attributed to the whole fragment, got %s", got.Label())
 	}
 }
 
 func TestAttributeNoMatch(t *testing.T) {
 	slots := slotsFor(t, DOMTarget{URL: "https://a.example.com/p", Params: []string{"q"}})
-	if _, ok := attribute(slots, "<div>页面自身的内容</div>"); ok {
-		t.Error("不含任何污点时不应归因")
+	if _, ok := attribute(slots, "<div>the page's own content</div>"); ok {
+		t.Error("nothing should be attributed when no taint is present")
 	}
 }
 
-// TestBuildDOMTargetsIncludesFormActions 验证只被表单指向、没有任何链接指过去的页面
-// 同样会成为检测目标。真实案例里那个搜索页就是这么找到的。
+// TestBuildDOMTargetsIncludesFormActions verifies that a page which is only pointed at by a
+// form, with no link pointing to it at all, still becomes a detection target. That is exactly
+// how the search page in the real case was found.
 func TestBuildDOMTargetsIncludesFormActions(t *testing.T) {
 	pages := []string{"https://a.example.com/"}
 	points := []*model.InjectionPoint{
@@ -218,7 +223,7 @@ func TestBuildDOMTargetsIncludesFormActions(t *testing.T) {
 		}
 	}
 	if found == nil {
-		t.Fatalf("表单的提交地址应当成为检测目标, 实际 %+v", targets)
+		t.Fatalf("a form's submit URL should become a detection target, got %+v", targets)
 	}
 	hit := false
 	for _, p := range found.Params {
@@ -227,36 +232,37 @@ func TestBuildDOMTargetsIncludesFormActions(t *testing.T) {
 		}
 	}
 	if !hit {
-		t.Errorf("表单字段名应当成为该页面的候选参数, 实际 %v", found.Params)
+		t.Errorf("a form field name should become a candidate parameter of that page, got %v", found.Params)
 	}
 }
 
-// TestDedupeNamesPrefersPageOwnParams 验证页面自身的参数排在通用参数之前。
+// TestDedupeNamesPrefersPageOwnParams verifies that the page's own parameters are ordered before the generic ones.
 func TestDedupeNamesPrefersPageOwnParams(t *testing.T) {
 	names := dedupeNames("https://a.example.com/p?zzz_own=1", []string{"from_form"}, 5)
 	if len(names) != 5 {
-		t.Fatalf("应当取满 5 个, 实际 %d", len(names))
+		t.Fatalf("it should be filled up to 5, got %d", len(names))
 	}
 	if names[0] != "zzz_own" {
-		t.Errorf("页面自身的参数应排第一, 实际 %v", names)
+		t.Errorf("the page's own parameter should be ordered first, got %v", names)
 	}
 	if names[1] != "from_form" {
-		t.Errorf("表单来源的参数应排第二, 实际 %v", names)
+		t.Errorf("the parameter coming from the form should be ordered second, got %v", names)
 	}
 }
 
-// TestTaintSuffixNoPrefixCollision 覆盖一次真实踩到的归因错误。
+// TestTaintSuffixNoPrefixCollision covers an attribution error that was really hit once.
 //
-// 归因用的是子串匹配。后缀不定长时, 前缀+"a" 会成为 前缀+"aa" 的前缀,
-// 第 27 个槽位一出现, 前面的槽位就开始互相串 —— 实测表现为
-// localStorage 的命中被归因成了 location.hash 的某个参数。
+// Attribution works by substring matching. When the suffix is not of a fixed length,
+// prefix+"a" becomes prefix+"aa"'s prefix, and the moment the 27th slot appears the slots
+// before it start getting mixed up with one another -- measurement showed it as a localStorage
+// match being attributed to some parameter of location.hash.
 func TestTaintSuffixNoPrefixCollision(t *testing.T) {
 	seen := map[string]bool{}
 	var all []string
 	for i := 0; i < 200; i++ {
 		s := taintSuffix(i)
 		if seen[s] {
-			t.Fatalf("第 %d 个后缀重复: %q", i, s)
+			t.Fatalf("suffix number %d is a duplicate: %q", i, s)
 		}
 		seen[s] = true
 		all = append(all, s)
@@ -264,35 +270,35 @@ func TestTaintSuffixNoPrefixCollision(t *testing.T) {
 	for i, a := range all {
 		for j, b := range all {
 			if i != j && strings.HasPrefix(b, a) {
-				t.Fatalf("后缀 %q 是 %q 的前缀, 子串匹配会串号", a, b)
+				t.Fatalf("suffix %q is %q's prefix, substring matching will mix up the numbering", a, b)
 			}
 		}
 	}
 }
 
-// TestAttributeWithManySlots 验证槽位很多时归因依然准确。
+// TestAttributeWithManySlots verifies that attribution stays accurate when there are many slots.
 func TestAttributeWithManySlots(t *testing.T) {
 	target := DOMTarget{URL: "https://a.example.com/p", Params: []string{
 		"a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l",
 	}}
 	slots := buildSlots(target, "xqtest01", maxDOMParamsPerPage)
 	if len(slots) < 27 {
-		t.Fatalf("这条用例需要超过 26 个槽位才有意义, 实际 %d", len(slots))
+		t.Fatalf("this case only means something with more than 26 slots, got %d", len(slots))
 	}
 
 	for i := range slots {
 		want := slots[i]
 		got, ok := attribute(slots, "<div>"+want.taint+"</div>")
 		if !ok {
-			t.Fatalf("槽位 %d 归因失败", i)
+			t.Fatalf("attribution failed for slot %d", i)
 		}
 		if got.taint != want.taint {
-			t.Errorf("槽位 %d 归因错误: 期望 %s, 得到 %s", i, want.Label(), got.Label())
+			t.Errorf("attribution wrong for slot %d: want %s, got %s", i, want.Label(), got.Label())
 		}
 	}
 }
 
-// TestNonURLSourcesPresent 验证非 URL 的输入源都在槽位里。
+// TestNonURLSourcesPresent verifies that every non-URL input source is among the slots.
 func TestNonURLSourcesPresent(t *testing.T) {
 	slots := buildSlots(DOMTarget{URL: "https://a.example.com/p"}, "xqtest01", 4)
 	want := map[string]bool{
@@ -304,32 +310,34 @@ func TestNonURLSourcesPresent(t *testing.T) {
 			want[s.Label()] = true
 		}
 		if s.IsURL() {
-			t.Errorf("%s 不应被当作 URL 位置", s.Label())
+			t.Errorf("%s should not be treated as a URL position", s.Label())
 		}
 	}
 	for k, hit := range want {
 		if !hit {
-			t.Errorf("缺少输入源 %s", k)
+			t.Errorf("input source %s missing", k)
 		}
 	}
 
 	st := SourceTaintsFor(NonURLSlots(slots))
 	if st.Name == "" || st.Referrer == "" || st.Message == "" || st.Storage == "" || st.Cookie == "" {
-		t.Errorf("布置指令不完整: %+v", st)
+		t.Errorf("the setup instructions are incomplete: %+v", st)
 	}
 	if st.Name == st.Referrer {
-		t.Error("不同输入源必须用不同的污点, 否则无法归因")
+		t.Error("different input sources must use different taints, otherwise attribution is impossible")
 	}
 }
 
-// TestURLSinkRequiresTaintAtStart 覆盖一次系统性误报。
+// TestURLSinkRequiresTaintAtStart covers one systematic false positive.
 //
-// 很多站点会把当前页面的 URL 拼回到某个链接里 (语言切换、分享按钮、canonical),
-// 于是往地址里加任何一个参数, 它都会出现在某个 a.href 里。
-// 实测一个站点因此在几十个页面上报出两百多条"任意参数流入 a.href", 全是噪声。
+// Many sites splice the current page's URL back into some link (language switcher, share
+// button, canonical), so adding any parameter at all to the URL makes it appear in some
+// a.href. Measurement on one site produced over two hundred "any parameter flows into a.href"
+// items across dozens of pages because of this, all of it noise.
 //
-// 判据和反射型那边一致: javascript: 伪协议必须占满整个 URL 才生效,
-// 落在 /page?x=<污点> 中间就只是一段普通文本。
+// The criterion is identical to the one on the reflected side: the javascript: pseudo-protocol
+// only takes effect when it fills the whole URL, and landing in the middle of
+// /page?x=<taint> makes it just a piece of ordinary text.
 func TestURLSinkRequiresTaintAtStart(t *testing.T) {
 	const taint = "xqabc12aa"
 
@@ -341,7 +349,7 @@ func TestURLSinkRequiresTaintAtStart(t *testing.T) {
 	}
 	for _, v := range exploitable {
 		if !controlsURLStart(v, taint) {
-			t.Errorf("污点占据了开头, 应当判为可控: %q", v)
+			t.Errorf("the taint occupies the start, it should be judged controllable: %q", v)
 		}
 	}
 
@@ -354,13 +362,13 @@ func TestURLSinkRequiresTaintAtStart(t *testing.T) {
 	}
 	for _, v := range notExploitable {
 		if controlsURLStart(v, taint) {
-			t.Errorf("污点落在 URL 中间, 不应判为可控: %q", v)
+			t.Errorf("the taint lands in the middle of the URL, it should not be judged controllable: %q", v)
 		}
 	}
 }
 
-// TestURLSinksListed 验证所有接收 URL 的 sink 都登记在册。
-// 漏掉一个, 那个 sink 上就会重新出现成片的误报。
+// TestURLSinksListed verifies that every sink which receives a URL is on the register.
+// Miss one, and whole swathes of false positives reappear on that sink.
 func TestURLSinksListed(t *testing.T) {
 	for _, s := range []string{
 		"a.href", "script.src", "iframe.src", "img.src", "form.action",
@@ -368,18 +376,18 @@ func TestURLSinksListed(t *testing.T) {
 		"window.open", "setAttribute:href", "setAttribute:src",
 	} {
 		if !urlSinks[s] {
-			t.Errorf("%s 接收的是 URL, 必须登记进 urlSinks", s)
+			t.Errorf("%s receives a URL, it must be registered in urlSinks", s)
 		}
 	}
-	// HTML 与代码类 sink 不受这条规则约束: 污点落在中间照样能注入
+	// HTML and code sinks are not bound by this rule: a taint landing in the middle can inject all the same
 	for _, s := range []string{"innerHTML", "document.write", "eval", "Function", "setAttribute:onerror"} {
 		if urlSinks[s] {
-			t.Errorf("%s 不是 URL 类 sink, 不该受起点约束", s)
+			t.Errorf("%s is not a URL sink, it should not be bound by the start-of-string rule", s)
 		}
 	}
 }
 
-// TestDOMPatternCapping 验证同一种数据流模式不会刷屏。
+// TestDOMPatternCapping verifies that one single data-flow pattern cannot flood the screen.
 func TestDOMPatternCapping(t *testing.T) {
 	cfg := config.Default()
 	cfg.Targets = []string{"https://a.example.com/"}
@@ -390,23 +398,23 @@ func TestDOMPatternCapping(t *testing.T) {
 
 	kept := 0
 	for i := 0; i < 30; i++ {
-		// 参数名不同, 但背后是同一段代码, 应当归并计数
+		// Different parameter names, but the same piece of code behind them, so they should be counted together
 		src := "location.search:param" + string(rune('a'+i%26))
 		if ok, _ := sc.takeDOMPattern(src, "innerHTML"); ok {
 			kept++
 		}
 	}
 	if kept != maxPerDOMPattern {
-		t.Errorf("同一种模式最多保留 %d 条, 实际 %d", maxPerDOMPattern, kept)
+		t.Errorf("at most %d items are kept per pattern, got %d", maxPerDOMPattern, kept)
 	}
 
-	// 不同的 sink 各自计数
+	// Different sinks are counted separately
 	if ok, _ := sc.takeDOMPattern("location.search:x", "eval"); !ok {
-		t.Error("不同 sink 应当独立计数")
+		t.Error("a different sink should be counted independently")
 	}
 
 	folded := sc.DOMPatternSummary()
 	if folded["location.search -> innerHTML"] != 30 {
-		t.Errorf("折叠统计应当记下完整次数, 实际 %v", folded)
+		t.Errorf("the fold statistics should record the full count, got %v", folded)
 	}
 }

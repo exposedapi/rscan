@@ -14,18 +14,21 @@ import (
 	"github.com/r1s1226/rscan/internal/verify"
 )
 
-// collectPassive 从历史归档与被动情报源收集地址, 并作为抓取起点喂给爬虫。
+// collectPassive collects URLs from the historical archives and the passive intelligence sources,
+// and feeds them to the crawler as crawl starting points.
 //
-// 这一步不向目标发任何请求, 目标侧完全无感。收集到的地址是真实被访问并归档过的,
-// 里面常有已下线但服务端仍然可达的老接口, 每条地址还带着真实的参数名 ——
-// 参数名恰恰是主动爬虫最难拿全的东西。
+// This step sends no request at all to the target, so the target side notices nothing whatsoever.
+// The URLs collected were really visited and really archived, and among them there are often old
+// endpoints that have been taken offline but are still reachable on the server; every URL also
+// carries real parameter names -- and parameter names are exactly the thing an active crawler
+// finds hardest to collect in full.
 func collectPassive(ctx context.Context, cfg *config.Config, cw *crawler.Crawler, opts Options, logf func(string, ...any)) {
 	host := ""
 	if u, err := url.Parse(cfg.Targets[0]); err == nil {
 		host = u.Hostname()
 	}
 	if !passive.IsPublicDomain(host) {
-		logf("目标不是公网域名, 跳过被动情报源")
+		logf("the target is not a public domain, skipping the passive intelligence sources")
 		logf("")
 		return
 	}
@@ -33,19 +36,21 @@ func collectPassive(ctx context.Context, cfg *config.Config, cw *crawler.Crawler
 	urlScope := PassiveURLScope(cfg, host)
 
 	if urlScope == domain {
-		logf("正在查询被动情报源 (目标侧无感知): %s", urlScope)
+		logf("querying the passive intelligence sources (the target side notices nothing): %s", urlScope)
 	} else {
-		logf("正在查询被动情报源 (目标侧无感知): 地址查 %s, 子域查 %s", urlScope, domain)
+		logf("querying the passive intelligence sources (the target side notices nothing): URLs under %s, subdomains under %s", urlScope, domain)
 	}
 	pc := newPassive(opts.passiveRL)
 	pc.Log = logf
 
-	// 十分钟。原来是四分钟, 加了逐主机查询之后不够用了:
-	// 实测九个主机就要七十六秒, 六十个主机约六分钟。
+	// Ten minutes. It used to be four minutes, which stopped being enough once the per-host query
+	// was added: measured, nine hosts already take seventy-six seconds, and sixty hosts about six
+	// minutes.
 	//
-	// 放长不会拖慢扫描 —— 这一整块是跟抓取并行跑的, 归档回来的地址
-	// 随后插进抓取队列。只有抓取队列先空了才会等它, 而那种情况下
-	// 与其空等不如让归档把地址查全。
+	// Making it longer does not slow the scan down -- this whole block runs in parallel with the
+	// crawl, and the URLs that come back from the archives are then inserted into the crawl queue.
+	// Only if the crawl queue runs empty first does anything wait on it, and in that case waiting
+	// idly is worse than letting the archives query every URL in full.
 	pctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
 	res := pc.Collect(pctx, passive.Query{
@@ -56,29 +61,33 @@ func collectPassive(ctx context.Context, cfg *config.Config, cw *crawler.Crawler
 
 	if len(res.Subdomains) > 0 {
 		seeds, dropped := cw.PassiveSubdomains(res.Subdomains)
-		logf("子域: 发现 %d 个, 作用域内 %d 个, 超出范围丢弃 %d 个",
+		logf("subdomains: %d found, %d in scope, %d dropped for being out of scope",
 			len(res.Subdomains), len(seeds), dropped)
 		if dropped > 0 {
-			logf("      如需覆盖被丢弃的子域, 请把目标改为主域名, 或加 --scope \"*.%s\"", domain)
+			logf("      to cover the dropped subdomains, change the target to the apex domain, or add --scope \"*.%s\"", domain)
 		}
 		cw.AddSeeds(seeds)
 	}
 
-	// 逐个主机再查一遍归档。
+	// Query the archives once more, host by host.
 	//
-	// 域级那一次查询是按"主机倒写 + 路径"排序后抽样的, 而各主机占的区间
-	// 大小差几千倍: 实测 *.example.com 共 40472 页, blog 一家就占 5563 页,
-	// 前三大主机占掉 97%。二十四个抽样点几乎必然全落进巨站内部,
-	// 小主机根本没有被抽中的机会 —— 那不是运气不好, 是结构性的。
+	// That domain-level query is sampled after sorting by "hostname reversed + path", and the
+	// intervals the individual hosts occupy differ in size by a factor of thousands: measured,
+	// *.example.com has 40472 pages in total, blog alone accounts for 5563 pages, and the top
+	// three hosts take up 97%. Twenty-four sampling points almost inevitably all land inside the
+	// huge sites, and the small hosts have no chance at all of being sampled -- that is not bad
+	// luck, it is structural.
 	//
-	// 而小主机才是值钱的那批: admin.pay、api-guestbook、apis.fleamarket
-	// 这些各自只有一两页, 防护比主站弱, 也少有人扫。本项目拿到过的
-	// 反射型漏洞, 全部出自这种一页量级的主机。
+	// And the small hosts are the valuable batch: admin.pay, api-guestbook, apis.fleamarket have
+	// only one or two pages each, their protection is weaker than the main site's, and few people
+	// scan them. Every reflected vulnerability this project has ever landed came out of a host of
+	// that one-page scale.
 	//
-	// 分开查之后它们可以一条不漏地全取回来。
-	// 单独给它一道时限。它排在域级查询之后, 不该把剩下的窗口全吃掉 ——
-	// 超时就用已经拿到的那部分, 小主机是一个一个独立完成的,
-	// 中途停下损失的只是还没轮到的那几个。
+	// Querying them separately brings every single one of them back.
+	// Give it a time limit of its own. It comes after the domain-level query and should not eat
+	// up the whole remaining window -- on timeout the part already obtained is used, the small
+	// hosts are completed one at a time independently, and stopping half way loses only the few
+	// that never got their turn.
 	hctx, hcancel := context.WithTimeout(pctx, 6*time.Minute)
 	perHostURLs := collectPerHost(hctx, cfg, res.Subdomains, host, logf, opts.passiveRL)
 	hcancel()
@@ -86,17 +95,18 @@ func collectPassive(ctx context.Context, cfg *config.Config, cw *crawler.Crawler
 		res.URLs = append(res.URLs, perHostURLs...)
 	}
 
-	// 有源掉队就直说。覆盖面打了折而使用者不知道, 比覆盖面小本身更糟:
-	// 他会把这次扫描的结果当成这个资产的全貌。
+	// Say it plainly when a source falls behind. A coverage that has been cut down while the user
+	// does not know it is worse than small coverage itself: they will take the result of this scan
+	// as the full picture of the asset.
 	if res.URL.Degraded() {
-		logf("      注意: %d 个地址源里有 %d 个没查成, 这次的归档覆盖面是打了折的",
+		logf("      Caution: %d of %d URL sources failed, the archive coverage this time is reduced",
 			res.URL.Tried, res.URL.Failed)
 		for _, r := range res.URL.Reasons() {
 			logf("            %s", r)
 		}
 	}
 	if res.Sub.Degraded() {
-		logf("      注意: %d 个子域源里有 %d 个没查成, 子域可能没发现全",
+		logf("      Caution: %d of %d subdomain sources failed, subdomains may not all have been found",
 			res.Sub.Tried, res.Sub.Failed)
 		for _, r := range res.Sub.Reasons() {
 			logf("            %s", r)
@@ -104,63 +114,68 @@ func collectPassive(ctx context.Context, cfg *config.Config, cw *crawler.Crawler
 	}
 
 	if len(res.URLs) == 0 {
-		// 先分清是"查不到"还是"没查到"。
+		// First tell "it cannot be found" apart from "we did not find it".
 		//
-		// 这两句话对使用者的意义完全相反: 一句是"这个站没什么好挖的, 换目标吧",
-		// 另一句是"侦察根本没跑起来, 重试或换网络"。原来的代码不分青红皂白
-		// 一律报前者 —— 而实测同一时刻四个地址源里有两个是连不上的
-		// (明文 http 被重置、某索引服务超时), 也就是说这句错话是会真的说出口的。
+		// The two sentences mean the exact opposite to the user: one says "there is nothing worth
+		// mining on this site, pick another target", the other says "reconnaissance never ran at
+		// all, retry or change network". The original code reported the former indiscriminately --
+		// and measured, at one and the same moment two of the four URL sources could not be
+		// connected to (plaintext http reset, one index service timed out), which means this wrong
+		// sentence really does get said out loud.
 		//
-		// 这跟 Wayback 内部"全部分页失败却返回空切片"是同一个毛病,
-		// 那次修在源内部, 这次修在源之间。
+		// This is the same flaw as "every page failed yet an empty slice was returned" inside
+		// Wayback; that time the fix was inside a source, this time it is between the sources.
 		if res.URL.AllFailed() {
-			logf("被动情报源全部查询失败, 这次扫描没有归档地址可用")
-			logf("      %d 个地址源一个都没连上, 这不等于 %s 没有归档足迹 ——", res.URL.Tried, urlScope)
-			logf("      是我们没查到, 不是查不到。失败原因:")
+			logf("every query to the passive intelligence sources failed, this scan has no archive URL to use")
+			logf("      %d URL sources could not be reached at all, which does not mean %s has no archive footprint --", res.URL.Tried, urlScope)
+			logf("      we did not find it, it is not that it cannot be found. Reasons for the failures:")
 			for _, r := range res.URL.Reasons() {
 				logf("            %s", r)
 			}
-			logf("      建议: 确认本机到归档服务的网络是否通畅 (明文 http 常被中间设备重置),")
-			logf("      或用 --url-file 直接喂入已知地址。")
+			logf("      Suggestion: check whether the network from this machine to the archive services is clear (plaintext http is often reset by middleboxes),")
+			logf("      or use --url-file to feed known URLs in directly.")
 			logf("")
 			return
 		}
-		logf("被动情报源没有返回可用地址")
-		// 归档是按访问量沉淀的。纯接口主机、内部系统、新上线的站点
-		// 在归档里天然没有足迹, 这跟"查询失败"完全是两回事, 要说清楚。
-		logf("      %s 在各大归档里没有留下足迹。", urlScope)
+		logf("the passive intelligence sources returned no usable URL")
+		// Archives settle out by traffic volume. An API-only host, an internal system or a site
+		// that has only just gone live naturally leaves no footprint in the archives, which is a
+		// completely different matter from "the query failed", and that has to be said clearly.
+		logf("      %s left no footprint in the major archives.", urlScope)
 		if urlScope != domain {
-			logf("      可加 --scope \"*.%s\" 把兄弟子域一并纳入, 它们的前端脚本里", domain)
-			logf("      常常写着本主机的接口地址; 或用 --url-file 直接喂入已知地址。")
+			logf("      --scope \"*.%s\" can be added to take the sibling subdomains in as well; their front-end scripts", domain)
+			logf("      often carry the endpoint URLs of this host; or use --url-file to feed known URLs in directly.")
 		} else {
-			logf("      可用 --url-file 直接喂入已知地址。")
+			logf("      --url-file can be used to feed known URLs in directly.")
 		}
 		logf("")
 		return
 	}
 
 	seeds, st := cw.AbsorbPassive(res.URLs)
-	logf("归档地址: 原始 %d 条 → 归并出 %d 个不同端点, 采纳 %d 个 (带参数的优先), %d 条种子, 新增 %d 个注入点",
+	logf("archive URLs: %d raw -> merged into %d distinct endpoints, adopted %d (those with parameters first), %d seeds, %d new injection points",
 		st.Raw, st.Distinct, st.Endpoints, st.Seeds, st.Points)
 	if st.OutOfScope > 0 || st.Static > 0 {
-		logf("          丢弃: 超出范围 %d, 静态资源 %d, 破坏性 %d",
+		logf("          dropped: out of scope %d, static resource %d, destructive %d",
 			st.OutOfScope, st.Static, st.Dangerous)
 	}
-	// 绝大多数归档地址被范围挡掉时给出提示。
-	// 归档是按主域组织的, 而扫描目标常常只是其中一个子域,
-	// 不说明的话使用者会以为"归档里没东西", 实际是自己把门关小了。
+	// Give a hint when the scope blocks the vast majority of the archive URLs.
+	// The archives are organised by apex domain, while the scan target is often only one of its
+	// subdomains; without an explanation the user will think "there is nothing in the archives",
+	// when in fact they narrowed the door themselves.
 	if st.OutOfScope > st.Seeds*4 && st.OutOfScope > 100 {
-		logf("          归档里 %d 条地址属于 %s 的其他子域, 已按作用域丢弃。",
+		logf("          %d URLs in the archives belong to other subdomains of %s and were dropped by the scope.",
 			st.OutOfScope, domain)
-		logf("          确认这些资产也在授权范围内的话, 可加 --scope \"*.%s\" 一并覆盖。", domain)
+		logf("          if these assets are confirmed to be inside the authorised range too, --scope \"*.%s\" can be added to cover them as well.", domain)
 	}
-	// 直接塞进抓取队列, 而不是写 cfg.SeedURLs ——
-	// 后者在抓取开始时只读一遍, 并行跑的时候已经来不及了。
+	// Push them straight into the crawl queue instead of writing cfg.SeedURLs --
+	// the latter is read only once when the crawl starts, which is already too late when running
+	// in parallel.
 	cw.AddSeeds(seeds)
 	logf("")
 }
 
-// hostOfSeed 从种子地址里取出主机名。
+// hostOfSeed takes the hostname out of a seed URL.
 func hostOfSeed(raw string) string {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil {
@@ -169,7 +184,8 @@ func hostOfSeed(raw string) string {
 	return u.Hostname()
 }
 
-// newPassive 构造被动情报收集器; rl 非空时顺带数一数它的查询被限速了几次 (只数, 行为不变)。
+// newPassive builds the passive intelligence collector; when rl is not nil it also counts how many
+// times its queries were rate limited (counting only, behaviour unchanged).
 func newPassive(rl *passive.RateTally) *passive.Collector {
 	pc := passive.New()
 	if rl != nil {
@@ -178,10 +194,11 @@ func newPassive(rl *passive.RateTally) *passive.Collector {
 	return pc
 }
 
-// collectPerHost 对作用域内的每个主机单独查一遍归档。
+// collectPerHost queries the archives separately for every host inside the scope.
 //
-// 只查作用域内的主机 —— 证书透明度里查出来的域名不等于有权扫描它,
-// 这条边界在任何一条侦察路径上都不能松。
+// Only hosts inside the scope are queried -- a domain turned up by certificate transparency does
+// not mean there is any right to scan it, and that boundary must not be loosened on any
+// reconnaissance path.
 func collectPerHost(ctx context.Context, cfg *config.Config, subdomains []string,
 	target string, logf func(string, ...any), rl *passive.RateTally) []string {
 
@@ -189,24 +206,25 @@ func collectPerHost(ctx context.Context, cfg *config.Config, subdomains []string
 	if len(hosts) == 0 {
 		return nil
 	}
-	logf("正在逐个主机查归档 (共 %d 个, 小主机可以一条不漏)...", len(hosts))
+	logf("querying the archives host by host (%d in total, the small hosts can be covered without missing a single one)...", len(hosts))
 
 	pc := newPassive(rl)
 	urls, st := passive.Summarize(passive.FetchPerHost(ctx, pc.Client(), hosts))
 
-	logf("逐主机归档: 查了 %d 个, 完整取回 %d 个, 太大只能抽样 %d 个, 失败 %d 个, 新增 %d 条地址",
+	logf("per-host archives: %d queried, %d fetched in full, %d too big to do more than sample, %d failed, %d new URLs",
 		st.Queried, st.Complete, st.TooBig, st.Failed, st.URLs)
 	if st.TooBig > 0 {
-		logf("      太大的那几个主机交给域级抽样覆盖 —— 它们的归档以内容页为主,")
-		logf("      接口面反而不大, 拿不全也不影响端点覆盖。")
+		logf("      the few hosts that are too big are left to the domain-level sampling to cover -- their archives are mostly content pages,")
+		logf("      while their endpoint surface is not large, so not getting all of it does not affect endpoint coverage.")
 	}
 	return urls
 }
 
-// inScopeHosts 挑出值得单独查的主机, 去重并排序。
+// inScopeHosts picks out the hosts worth querying separately, deduplicating and sorting them.
 //
-// 排序是为了结果可复现: 情报源返回的顺序每次都不一样,
-// 不排的话同一个目标两次扫描单独查的会是不同的主机子集。
+// The sort is there so that the result is reproducible: the order the intelligence sources return
+// is different every time, and without the sort two scans of the same target would query a
+// different subset of hosts separately.
 func inScopeHosts(cfg *config.Config, subdomains []string, target string) []string {
 	seen := map[string]bool{}
 	var out []string
@@ -221,17 +239,19 @@ func inScopeHosts(cfg *config.Config, subdomains []string, target string) []stri
 		seen[h] = true
 		out = append(out, h)
 	}
-	// 目标主机自己排第一位 —— 它一定是要查的
+	// The target host itself comes first -- it is certainly going to be queried
 	add(target)
 
-	// 通配符扫描发现的主机在 cfg.SeedURLs 里, 不在 subdomains 里。
+	// The hosts a wildcard scan discovers are in cfg.SeedURLs, not in subdomains.
 	//
-	// 这一段是补回来的。第一版只看 subdomains, 而那个列表要开
-	// --passive-subdomains 才有值; 通配符扫描走的是另一条路 ——
-	// discoverHosts 先把子域查齐、探活、按内容归并, 结果写进 cfg.SeedURLs。
-	// 结果就是逐主机查询在通配符扫描上一次都没跑起来, 而那恰恰是它
-	// 唯一真正有用的场景: 单主机扫描的域级查询本来就只查那一个主机,
-	// 分不分开没区别; 几十个主机挤在一次域级抽样里, 才会被巨站吃光额度。
+	// This stretch was added back in. The first version only looked at subdomains, and that list
+	// has a value only when --passive-subdomains is on; a wildcard scan takes another path --
+	// discoverHosts first gathers the subdomains, probes them for liveness and merges them by
+	// content, and writes the result into cfg.SeedURLs. The result was that the per-host query
+	// never ran once on a wildcard scan, and that is exactly its one genuinely useful case: the
+	// domain-level query of a single-host scan only queries that one host anyway, so splitting it
+	// or not makes no difference; it is dozens of hosts crammed into one domain-level sample that
+	// get their quota eaten up by the huge sites.
 	for _, u := range cfg.SeedURLs {
 		add(hostOfSeed(u))
 	}
@@ -246,10 +266,11 @@ func inScopeHosts(cfg *config.Config, subdomains []string, target string) []stri
 	return out
 }
 
-// PassiveURLScope 选出查历史地址时该用的范围。
+// PassiveURLScope picks the range to use when querying historical URLs.
 //
-// 规则是"取作用域真正覆盖得到的最宽主机后缀"。归档接口按 URL 排序后截断返回,
-// 查得比作用域宽, 配额就会被扫不到的兄弟子域吃掉, 等于白查一遍。
+// The rule is "take the widest host suffix the scope really covers". The archive APIs sort by URL
+// and return a truncated result, so querying wider than the scope lets sibling subdomains that
+// cannot be scanned eat the quota, which amounts to querying for nothing.
 func PassiveURLScope(cfg *config.Config, host string) string {
 	widest := host
 	for _, a := range cfg.AllowHosts {
@@ -258,7 +279,7 @@ func PassiveURLScope(cfg *config.Config, host string) string {
 			continue
 		}
 		if host != suffix && !strings.HasSuffix(host, "."+suffix) {
-			continue // 这条通配符盖不住目标主机
+			continue // this wildcard does not cover the target host
 		}
 		if len(suffix) < len(widest) {
 			widest = suffix
@@ -267,19 +288,22 @@ func PassiveURLScope(cfg *config.Config, host string) string {
 	return widest
 }
 
-// discoverHosts 把通配符域名展开成一组具体的、值得扫的主机。
+// discoverHosts expands a wildcard domain into a set of concrete hosts that are worth scanning.
 //
-// 分三步: 先从证书透明度和被动 DNS 把子域名收集齐, 再逐个探测存活,
-// 最后按内容归并。三步缺一不可 —— 子域发现能一次交出几百个名字,
-// 但其中能用的往往只有一小部分: 有的不解析, 有的指向内网从外面够不着,
-// 更多的是几十个域名共用同一个停放页或者一起跳到 www。
-// 不筛就开扫, 预算会全花在重复和无效的目标上。
+// Three steps: first gather the subdomain names in full from certificate transparency and passive
+// DNS, then probe them one by one for liveness, and finally merge them by content. None of the
+// three can be left out -- subdomain discovery can hand over hundreds of names at once, but
+// usually only a small part of them is usable: some do not resolve, some point at an internal
+// network and cannot be reached from outside, and more of them are dozens of domains sharing one
+// parking page or all redirecting to www. Start scanning without filtering and the budget is spent
+// entirely on duplicate and invalid targets.
 //
-// 返回因 MaxHosts 上限整个没扫的主机名, 没有被截断时为 nil。
-// 保留哪些主机 (探活结果的原有顺序取前 MaxHosts 个) 一个字节都没变, 这里只是点名。
+// It returns the names of the hosts that went entirely unscanned because of the MaxHosts cap, and
+// nil when nothing was truncated. Which hosts are kept (the first MaxHosts of the liveness results
+// in their original order) has not changed by a single byte; this only names them.
 func discoverHosts(ctx context.Context, cfg *config.Config, opts Options, logf func(string, ...any)) (dropped []string) {
 	domain := opts.Wildcards[0]
-	logf("通配符模式: 正在发现 %s 下的主机", domain)
+	logf("wildcard mode: discovering hosts under %s", domain)
 
 	pc := newPassive(opts.passiveRL)
 	pc.Log = func(format string, a ...any) { logf("  "+format, a...) }
@@ -296,18 +320,18 @@ func discoverHosts(ctx context.Context, cfg *config.Config, opts Options, logf f
 				names = append(names, h)
 			}
 		}
-		// 归档地址一并收下, 后面 collectPassive 还会再用一次
+		// Take the archive URLs in as well; collectPassive will use them once more later
 		if !seen[d] {
 			seen[d] = true
 			names = append(names, d)
 		}
 	}
 	if len(names) == 0 {
-		logf("  没有发现任何子域, 只扫主域")
+		logf("  no subdomain was found, scanning the apex only")
 		logf("")
 		return
 	}
-	logf("  子域发现 %d 个, 开始探测存活", len(names))
+	logf("  %d subdomains found, starting the liveness probe", len(names))
 
 	p := hosts.New()
 	p.Concurrency = cfg.Concurrency * 2
@@ -319,17 +343,17 @@ func discoverHosts(ctx context.Context, cfg *config.Config, opts Options, logf f
 
 	all := p.Probe(ctx, names)
 	alive, dup, dead, private, blocked := hosts.Summary(all)
-	logf("  探测结果: 可扫 %d, 内容重复 %d, 被防护拦截 %d, 内网地址 %d, 不可达 %d",
+	logf("  probe result: scannable %d, duplicate content %d, blocked by the WAF %d, internal address %d, unreachable %d",
 		alive, dup, blocked, private, dead)
 
 	live := hosts.Scannable(all)
 	if opts.MaxHosts > 0 && len(live) > opts.MaxHosts {
-		logf("  超出 --max-hosts %d, 只取前 %d 个", opts.MaxHosts, opts.MaxHosts)
+		logf("  over --max-hosts %d, taking only the first %d", opts.MaxHosts, opts.MaxHosts)
 		live, dropped = splitHostsByMax(live, opts.MaxHosts)
 		logDroppedHosts(logf, dropped)
 	}
 	if len(live) == 0 {
-		logf("  没有可扫的主机")
+		logf("  no host to scan")
 		logf("")
 		return
 	}
@@ -339,21 +363,24 @@ func discoverHosts(ctx context.Context, cfg *config.Config, opts Options, logf f
 		logf("    %-3d %-46s %s", h.Status, h.Name, truncate(h.Title, 34))
 	}
 	if opts.PagesPerHost > 0 {
-		logf("  每个主机最多抓 %d 页", opts.PagesPerHost)
+		logf("  at most %d pages are fetched per host", opts.PagesPerHost)
 	}
 	logf("")
 	return dropped
 }
 
-// maxHostsDroppedLogged 是日志里最多点名几个被丢掉的主机。
-// 一屏放得下, 又足够让使用者看出丢的是哪一类; 更多的只报个数, 完整名单在报告里。
+// maxHostsDroppedLogged is how many of the dropped hosts the log names at most.
+// It fits on one screen and is still enough for the user to see which kind was dropped; beyond
+// that only the count is reported, and the complete list is in the report.
 const maxHostsDroppedLogged = 30
 
-// splitHostsByMax 按 --max-hosts 切分探活成功的主机: 保留前 max 个 (原有顺序, 不排序、
-// 不打分), 其余的只取名字。max <= 0 或没超上限时什么都不丢。
+// splitHostsByMax splits the hosts that came back alive by --max-hosts: it keeps the first max of
+// them (in their original order, without sorting and without scoring) and takes only the names of
+// the rest. Nothing is dropped when max <= 0 or the cap was not exceeded.
 //
-// 只点名不挑选是有意的。实测一次 门户 扫描里 37% 的抓取事件来自没被选中的那 40 个之外的
-// 小主机, 按标题或状态码给主机打分, 会把出货最多的那批无标题小主机排到后面。
+// Naming without selecting is deliberate. Measured, in one portal scan 37% of the crawl events
+// came from the small hosts outside the 40 that were selected, and scoring hosts by title or by
+// status code pushes the batch of untitled small hosts that deliver the most to the back.
 func splitHostsByMax(live []hosts.Host, max int) (keep []hosts.Host, dropped []string) {
 	if max <= 0 || len(live) <= max {
 		return live, nil
@@ -365,8 +392,9 @@ func splitHostsByMax(live []hosts.Host, max int) (keep []hosts.Host, dropped []s
 	return live[:max], dropped
 }
 
-// logDroppedHosts 把因主机数上限没扫的主机名说出来, 最多点名 maxHostsDroppedLogged 个,
-// 并说清还有多少没列出。
+// logDroppedHosts says out loud the names of the hosts that went unscanned because of the host
+// count cap, naming at most maxHostsDroppedLogged of them, and states clearly how many more were
+// not listed.
 func logDroppedHosts(logf func(string, ...any), dropped []string) {
 	if len(dropped) == 0 {
 		return
@@ -375,14 +403,14 @@ func logDroppedHosts(logf func(string, ...any), dropped []string) {
 	if len(shown) > maxHostsDroppedLogged {
 		shown = shown[:maxHostsDroppedLogged]
 	}
-	logf("  未纳入扫描的主机 (共 %d 个): %s", len(dropped), strings.Join(shown, ", "))
+	logf("  hosts not taken into the scan (%d in total): %s", len(dropped), strings.Join(shown, ", "))
 	if more := len(dropped) - len(shown); more > 0 {
-		logf("  ...另有 %d 个没在这里列出, 报告 coverage.hosts_dropped_names 里有名单 (最多 %d 个)",
+		logf("  ...%d more are not listed here, the report coverage.hosts_dropped_names holds the list (at most %d)",
 			more, maxHostsDroppedKept)
 	}
 }
 
-// truncate 截短字符串用于单行显示。
+// truncate shortens a string for display on a single line.
 func truncate(s string, n int) string {
 	r := []rune(s)
 	if len(r) <= n {
@@ -391,10 +419,11 @@ func truncate(s string, n int) string {
 	return string(r[:n]) + "..."
 }
 
-// browserRenderer 把无头浏览器适配成爬虫需要的渲染器。
+// browserRenderer adapts the headless browser into the renderer the crawler needs.
 //
-// 放在这一层做转换, 是为了让 crawler 不必依赖 verify 包:
-// 爬虫只关心"给我链接和运行期请求", 至于这些东西从哪来它不需要知道。
+// The conversion is done at this layer so that crawler does not have to depend on the verify
+// package: the crawler only cares about "give me the links and the runtime requests", and it does
+// not need to know where those come from.
 type browserRenderer struct{ br *verify.Browser }
 
 func (r browserRenderer) Render(ctx context.Context, rawURL string) (crawler.RenderResult, error) {

@@ -14,11 +14,12 @@ func has(names []string, want string) bool {
 	return false
 }
 
-// TestMinesRealWorldPattern 覆盖真实案例里的写法。
+// TestMinesRealWorldPattern covers the form found in the real-world case.
 //
-// 这段代码来自一个真实站点: 它从完整的 location.href 里解析参数,
-// 所以写在片段中的值也会被当成查询数据, 然后直接塞进 jQuery 的 html()。
-// 参数名只出现在打包后的脚本里, 页面上没有任何链接带着它。
+// This piece of code comes from a real site: it parses the parameters out of the full
+// location.href, so a value written in the fragment is taken for query data as well, and is then
+// stuffed straight into jQuery's html(). The parameter name appears only in the minified script,
+// and no link on the page carries it.
 func TestMinesRealWorldPattern(t *testing.T) {
 	js := `
 	var getVars = getUrlVars(window.location.href);
@@ -27,7 +28,7 @@ func TestMinesRealWorldPattern(t *testing.T) {
 	}`
 	names := MineParamNames(js)
 	if !has(names, "search_api_fulltext") {
-		t.Fatalf("应当挖出 search_api_fulltext, 实际 %v", names)
+		t.Fatalf("should mine search_api_fulltext, got %v", names)
 	}
 }
 
@@ -39,24 +40,24 @@ func TestMinesCommonAccessors(t *testing.T) {
 	}{
 		{"URLSearchParams", `var p = new URLSearchParams(location.search); var v = p.get('redirect_to');`, "redirect_to"},
 		{"getParameterByName", `var x = getParameterByName('return_url');`, "return_url"},
-		{"括号取键", `var q = parseQuery(location.hash)['user_input'];`, "user_input"},
-		{"hash 路由", `var h = location.hash; var cfg = qs.parse(h); render(cfg['tab_name']);`, "tab_name"},
+		{"bracket key access", `var q = parseQuery(location.hash)['user_input'];`, "user_input"},
+		{"hash route", `var h = location.hash; var cfg = qs.parse(h); render(cfg['tab_name']);`, "tab_name"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			names := MineParamNames(c.js)
 			if !has(names, c.want) {
-				t.Errorf("应当挖出 %s, 实际 %v", c.want, names)
+				t.Errorf("should mine %s, got %v", c.want, names)
 			}
 		})
 	}
 }
 
-// TestIgnoresScriptsWithoutURLReads 是精度用例。
+// TestIgnoresScriptsWithoutURLReads is the precision case.
 //
-// 不加这道门槛的话, 任意一段 JS 里的对象键访问都会变成候选参数,
-// 一个打包后的大文件能刷出几百个名字, 真正有用的那几个会被淹没,
-// 浏览器探测额度也会被浪费光。
+// Without that threshold, an object key access in any piece of JS at all would become a candidate
+// parameter, a large minified file could flush out hundreds of names, the handful that are
+// genuinely useful would be drowned out, and the browser probe quota would be wasted away as well.
 func TestIgnoresScriptsWithoutURLReads(t *testing.T) {
 	js := `
 	var config = {};
@@ -65,7 +66,7 @@ func TestIgnoresScriptsWithoutURLReads(t *testing.T) {
 	store.dispatch({type: 'INIT'});
 	items['first'] = items['second'];`
 	if names := MineParamNames(js); len(names) != 0 {
-		t.Errorf("脚本没有读取 URL, 不应挖出任何参数, 实际 %v", names)
+		t.Errorf("the script does not read a URL, no parameter should be mined, got %v", names)
 	}
 }
 
@@ -77,11 +78,11 @@ func TestFiltersNoiseKeys(t *testing.T) {
 	names := MineParamNames(js)
 	for _, bad := range []string{"length", "innerHTML", "className", "style", "value"} {
 		if has(names, bad) {
-			t.Errorf("%q 明显不是 URL 参数, 不应挖出来: %v", bad, names)
+			t.Errorf("%q is plainly not a URL parameter and should not be mined: %v", bad, names)
 		}
 	}
 	if !has(names, "q") {
-		t.Errorf("正常的参数名应当保留, 实际 %v", names)
+		t.Errorf("an ordinary parameter name should be kept, got %v", names)
 	}
 }
 
@@ -96,7 +97,7 @@ func TestMinedCountIsBounded(t *testing.T) {
 		b.WriteString("'];")
 	}
 	if n := len(MineParamNames(b.String())); n > maxMinedPerScript {
-		t.Errorf("单个脚本挖出的参数数量应当有上限 %d, 实际 %d", maxMinedPerScript, n)
+		t.Errorf("the number of parameters mined from a single script should have a cap of %d, got %d", maxMinedPerScript, n)
 	}
 }
 
@@ -106,13 +107,13 @@ func TestMinedNamesAreUnique(t *testing.T) {
 	seen := map[string]bool{}
 	for _, n := range names {
 		if seen[n] {
-			t.Errorf("出现重复参数名 %q: %v", n, names)
+			t.Errorf("a duplicate parameter name appeared %q: %v", n, names)
 		}
 		seen[n] = true
 	}
 }
 
-// TestExtractCollectsScripts 验证内联与外部脚本都被收集下来。
+// TestExtractCollectsScripts verifies that both inline and external scripts are collected.
 func TestExtractCollectsScripts(t *testing.T) {
 	html := `<html><body>
 	<script>var a = location.hash; var q = vars['inline_param'];</script>
@@ -123,12 +124,12 @@ func TestExtractCollectsScripts(t *testing.T) {
 	info := Extract(base, []byte(html))
 
 	if len(info.Scripts.Inline) != 1 {
-		t.Errorf("应收集到 1 个内联脚本, 实际 %d", len(info.Scripts.Inline))
+		t.Errorf("should collect 1 inline script, got %d", len(info.Scripts.Inline))
 	}
 	if len(info.Scripts.External) != 2 {
-		t.Errorf("应收集到 2 个外部脚本, 实际 %v", info.Scripts.External)
+		t.Errorf("should collect 2 external scripts, got %v", info.Scripts.External)
 	}
 	if !has(MineParamNames(info.Scripts.Inline[0]), "inline_param") {
-		t.Error("内联脚本里的参数名应当能挖出来")
+		t.Error("the parameter name in the inline script should be mineable")
 	}
 }

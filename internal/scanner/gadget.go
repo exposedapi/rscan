@@ -8,87 +8,88 @@ import (
 	"github.com/r1s1226/rscan/internal/verify"
 )
 
-// Gadget 是某个前端库在特定版本区间上已知的可利用构造。
+// Gadget is a known exploitable construct for one front-end library over a specific version range.
 //
-// 这是扫描器和顶级猎人之间最实的一道差距: 字符探针问的是"这个字符活没活",
-// 而猎人问的是"这个库这个版本有什么已知的打法"。后者能在前者判定
-// "防护有效"的地方继续往下走 —— 比如 jQuery 的那对 mXSS,
-// 站点明明做了净化, 特定构造照样能重新变回可执行代码。
+// This is the most concrete gap between the scanner and a top-tier hunter: a character probe asks
+// "did this character survive", while the hunter asks "what known techniques exist for this library
+// at this version". The latter can keep going where the former concludes
+// "protection holds" -- take jQuery's pair of mXSS bugs,
+// where the site plainly does sanitise and a particular construct still turns back into executable code.
 type Gadget struct {
-	// Lib 与 Below: 该库低于这个版本时成立。
+	// Lib and Below: it holds when that library is below this version.
 	Lib   string
 	Below string
-	// Sinks 是这个构造需要污点流到哪些接收点才谈得上利用。
-	// 为空表示不挑接收点。
+	// Sinks lists which sinks the taint has to flow into before this construct can be exploited at all.
+	// Empty means it does not single out any sink.
 	Sinks []string
-	// ID 是公开编号 (CVE 之类), 没有就留空。
+	// ID is the public identifier (a CVE or the like), left empty when there is none.
 	ID string
-	// Payload 是给人手工验证用的构造。
+	// Payload is the construct for a human to verify by hand.
 	Payload string
-	// Why 说明它为什么能成立, 报告里要讲清楚。
+	// Why explains why it holds; the report has to spell this out.
 	Why string
-	// NeedsPollution 为真时, 这条构造只在页面确实能被原型链污染的前提下成立。
+	// When NeedsPollution is true, this construct holds only on the precondition that the page really can have its prototype chain polluted.
 	//
-	// 分开标出来是必要的: 这类构造光看版本毫无意义 —— 库本身没有漏洞,
-	// 是"读了一个没有默认值的可选参数"这件事在原型被污染之后变成了入口。
-	// 不加这个条件就会对每一个用了 Underscore 的页面报一条,
-	// 而其中绝大多数根本污染不了。
+	// Marking it separately is necessary: for this class of construct the version alone means nothing -- the library itself has no vulnerability,
+	// it is that "read an optional parameter with no default" turns into an entry point once the prototype is polluted.
+	// Without that condition, one item would be reported for every single page that uses Underscore,
+	// while the vast majority of them cannot be polluted at all.
 	NeedsPollution bool
 }
 
-// gadgets 是已知构造表。
+// gadgets is the table of known constructs.
 //
-// 只收"版本区间明确、构造可写出来"的条目。含糊的、需要特定业务配合的不收 ——
-// 报出来人也没法验证, 只会变成噪声。
+// It only takes in entries whose "version range is clear and whose construct can be written out". Vague ones, and ones that need specific application behaviour to cooperate, are left out --
+// a human cannot verify them once reported, so they would only turn into noise.
 var gadgets = []Gadget{
 	{
 		Lib: "jQuery", Below: "3.5.0",
 		Sinks:   []string{"jQuery.html", "jQuery.append", "jQuery.prepend", "jQuery.before", "jQuery.after", "jQuery.replaceWith", "jQuery.wrap", "jQuery.parseHTML"},
 		ID:      "CVE-2020-11022 / CVE-2020-11023",
 		Payload: "<style><style /><img src=x onerror=alert(1)>",
-		Why: "3.5.0 之前的 htmlPrefilter 会把自闭合写法改写成成对标签, " +
-			"改写发生在净化之后。于是一段已经被净化器判为安全的 HTML, " +
-			"在交给 jQuery 的这几个方法时会被重新拼成可执行的形态。" +
-			"关键点在于: 站点做了净化也挡不住, 常规的字符存活检查更看不出来。",
+		Why: "before 3.5.0 htmlPrefilter rewrote the self-closing form into a tag pair, " +
+			"and the rewrite happens after sanitising. So a piece of HTML the sanitiser has already judged safe " +
+			"gets reassembled into an executable form when it is handed to these few jQuery methods. " +
+			"The key point: sanitising on the site does not stop it, and a routine character-survival check sees even less of it.",
 	},
 	{
 		Lib: "jQuery", Below: "3.0.0",
 		Sinks:   nil,
-		Payload: "$(location.hash) 形式: #<img src=x onerror=alert(1)>",
-		Why: "3.0 之前, 传给 $() 的字符串只要以 < 开头 (前面允许有空白), " +
-			"就会被当成 HTML 创建成元素而不是当选择器。" +
-			"把 location.hash 之类直接喂给 $() 的写法因此可以直接注入。",
+		Payload: "$(location.hash) form: #<img src=x onerror=alert(1)>",
+		Why: "before 3.0, a string passed to $() only had to begin with < (leading whitespace allowed) " +
+			"to be treated as HTML and created as an element instead of as a selector. " +
+			"Code that feeds location.hash and the like straight into $() can therefore be injected into directly.",
 	},
 	{
 		Lib: "AngularJS", Below: "1.6.0",
 		Sinks:   nil,
 		Payload: "{{constructor.constructor('alert(1)')()}}",
-		Why: "1.6 之前的表达式沙箱可以逃逸。页面上任何会把用户输入当表达式求值的位置 " +
-			"(插值、ng-bind 之类) 都能直接执行代码。1.6 之后沙箱被移除, " +
-			"官方明确表示它本来就不该被当成安全边界。",
+		Why: "the expression sandbox before 1.6 can be escaped. Any position on the page that evaluates user input as an expression " +
+			"(interpolation, ng-bind and the like) can execute code directly. After 1.6 the sandbox was removed, " +
+			"and upstream stated plainly that it should never have been treated as a security boundary in the first place.",
 	},
 	{
 		Lib: "Handlebars", Below: "4.6.0",
 		Sinks:   nil,
 		ID:      "CVE-2019-20920",
-		Payload: "模板里的 {{#with}} 配合原型属性访问",
-		Why:     "模板编译存在原型链访问问题, 可控模板会变成任意代码执行。",
+		Payload: "{{#with}} in a template combined with prototype property access",
+		Why:     "template compilation has a prototype-chain access problem, a controllable template becomes arbitrary code execution.",
 	},
 	{
 		Lib: "Underscore", Below: "1.13.7",
 		Sinks:          nil,
 		NeedsPollution: true,
-		ID:             "同 lodash CVE-2021-23337 的同型构造",
+		ID:             "same shape of construct as lodash CVE-2021-23337",
 		Payload:        "#__proto__[variable]={a=alert(document.domain)}",
-		Why: "_.template 里 settings = _.defaults({}, settings, _.templateSettings), " +
-			"而 templateSettings 里没有 variable 这个键, 调用方通常也不传 —— " +
-			"于是 settings.variable 会沿原型链读到被污染的值, 并且原样进了 " +
-			"new Function(settings.variable || 'obj', '_', source) 的参数列表。" +
-			"常规的 ){...}// 载荷会被 V8 以 Arg string terminates parameters early 挡下, " +
-			"改用解构默认值 {a=payload} 就绕过去了: 参数列表合法, 而调用时传进来的对象" +
-			"没有 a 这个属性, 默认值照样求值。" +
-			"要紧的是它在函数体之前求值 —— 模板因为缺数据报错也不影响载荷已经跑完。" +
-			"实测 uniform.post.ch: 一个 URL 片段即可任意执行 JS 并读到 334 字符的 cookie。",
+		Why: "inside _.template settings = _.defaults({}, settings, _.templateSettings), " +
+			"and templateSettings has no variable key, which the caller usually does not pass either -- " +
+			"so settings.variable reads the polluted value along the prototype chain, and goes verbatim into " +
+			"the parameter list of new Function(settings.variable || 'obj', '_', source). " +
+			"The routine ){...}// payload is stopped by V8 with Arg string terminates parameters early, " +
+			"and switching to the destructuring default {a=payload} gets around it: the parameter list is legal, while the object passed in at call time " +
+			"has no a property, so the default value is evaluated all the same. " +
+			"What matters is that it is evaluated before the function body -- the template erroring out for lack of data does not stop the payload from having already run. " +
+			"Measured on uniform.post.ch: one URL fragment is enough to execute arbitrary JS and read a 334-character cookie.",
 	},
 	{
 		Lib: "Lodash", Below: "4.17.21",
@@ -96,22 +97,22 @@ var gadgets = []Gadget{
 		NeedsPollution: true,
 		ID:             "CVE-2021-23337",
 		Payload:        "#__proto__[variable]={a=alert(document.domain)}",
-		Why: "_.template 的 options.variable 未做校验就拼进 new Function 的参数列表, " +
-			"原型被污染时等同于任意代码执行。构造同 Underscore 那条。",
+		Why: "_.template splices options.variable into new Function's parameter list without validating it, " +
+			"which equals arbitrary code execution when the prototype is polluted. Same construct as the Underscore entry.",
 	},
 	{
 		Lib: "DOMPurify", Below: "2.0.17",
 		Sinks:   nil,
-		Payload: "依版本而定, 需要针对具体小版本找对应的 mXSS 构造",
-		Why: "这个版本区间内存在多个已修复的净化绕过。站点用它来防 XSS, " +
-			"版本落后就等于防线有缺口 —— 值得单独去查该版本的公开绕过。",
+		Payload: "depends on the version, the matching mXSS construct has to be found for the specific minor version",
+		Why: "several sanitiser bypasses that have since been fixed exist inside this version range. The site uses it to defend against XSS, " +
+			"so lagging behind on the version amounts to a gap in that defence -- it is worth looking up the public bypasses for that version separately.",
 	},
 }
 
-// parseVersion 把版本串切成数字段, 忽略后面的预发布标记。
+// parseVersion cuts a version string into numeric segments, ignoring the pre-release marker that follows.
 //
-// 宽松处理: 取不出数字就当 0。版本串在真实页面上什么样都有
-// (3.2.1、1.12.4-rc1、2.x), 严格解析只会白白丢掉判断机会。
+// It is handled leniently: where no number can be read it counts as 0. Version strings on real pages
+// come in every form imaginable (3.2.1, 1.12.4-rc1, 2.x), and strict parsing would only throw away chances to judge for nothing.
 func parseVersion(v string) []int {
 	v = strings.TrimSpace(v)
 	if i := strings.IndexAny(v, "-+ "); i >= 0 {
@@ -138,14 +139,14 @@ func parseVersion(v string) []int {
 	return out
 }
 
-// versionBelow 判断 got 是否低于 want。
+// versionBelow decides whether got is below want.
 func versionBelow(got, want string) bool {
-	// 版本不明时一律不判。
+	// Never judge at all when the version is unknown.
 	//
-	// 光查空串不够: "unknown"、"latest" 这类串会被解析成 0.0.0,
-	// 而 0.0.0 低于任何版本号, 于是每条构造都命中 —— 等于对着一个
-	// 根本没读出版本的库报"你有已知漏洞"。宁可漏掉线索,
-	// 也不能出这种报告。所以要求它确实以数字开头。
+	// Checking for the empty string alone is not enough: strings like "unknown", "latest" parse as 0.0.0,
+	// and 0.0.0 is below any version number, so every construct matches -- which amounts to reporting
+	// "you have a known vulnerability" against a library whose version was never read at all. Better to miss a lead
+	// than to put out a report like that. So it is required to really start with a digit.
 	g := strings.TrimSpace(got)
 	if g == "" || g[0] < '0' || g[0] > '9' {
 		return false
@@ -159,24 +160,24 @@ func versionBelow(got, want string) bool {
 	return false
 }
 
-// MatchedGadget 是一条命中的构造, 带上实际观测到的版本。
+// MatchedGadget is one matched construct, carrying the version actually observed.
 type MatchedGadget struct {
 	Gadget
 	Version string
-	// Page 是观测到这个库的页面。
+	// Page is the page on which this library was observed.
 	Page string
-	// ReachedSink 是污点实际到达的接收点, 为空表示只匹配了版本、还没看到数据流。
+	// ReachedSink is the sink the taint actually reached; empty means only the version matched and no data flow has been seen yet.
 	//
-	// 两者的分量差很多: 版本命中只说明"这里有把钥匙",
-	// 污点真的流到了对应的接收点才说明"锁也在那儿"。报告要分开讲。
+	// The two carry very different weight: a version match only says "there is a key here",
+	// while the taint really flowing into the matching sink is what says "the lock is there too". The report must state them separately.
 	ReachedSink string
 }
 
-// matchGadgets 按库名和版本挑出命中的构造。
+// matchGadgets picks out the matching constructs by library name and version.
 //
-// polluted 说明这个页面是不是确实能被原型链污染。需要污染前提的构造
-// 只在它为真时才算命中 —— 否则每一个用了 Underscore 的页面都会挨一条,
-// 而其中绝大多数污染不了, 那就是纯噪声。
+// polluted says whether this page really can have its prototype chain polluted. A construct that needs the pollution precondition
+// only counts as a match while that is true -- otherwise every single page that uses Underscore would take an item,
+// while the vast majority of them cannot be polluted, and that is pure noise.
 func matchGadgets(lib, version string, polluted bool) []Gadget {
 	var out []Gadget
 	for _, g := range gadgets {
@@ -193,7 +194,7 @@ func matchGadgets(lib, version string, polluted bool) []Gadget {
 	return out
 }
 
-// gadgetHitsSink 判断这条构造是否和某个接收点对得上。
+// gadgetHitsSink decides whether this construct lines up with a given sink.
 func gadgetHitsSink(g Gadget, sink string) bool {
 	if len(g.Sinks) == 0 {
 		return false
@@ -206,18 +207,18 @@ func gadgetHitsSink(g Gadget, sink string) bool {
 	return false
 }
 
-// libSighting 是一次"某个页面上跑着某个库的某个版本"的观测。
+// libSighting is one observation of "some version of some library running on some page".
 type libSighting struct {
 	Page, Lib, Version string
 }
 
-// noteLibs 记下一个页面上观测到的库版本。
+// noteLibs records the library versions observed on one page.
 //
-// 只记录, 不在这里判定构造 —— 有一类构造 (原型链污染系) 的成立条件是
-// "这个主机能不能被污染", 而那件事要等污染探测跑完才知道,
-// 它排在这一步之后。所以判定推迟到出报告时做。
+// It only records, it does not decide constructs here -- one class of construct (the prototype-chain pollution family) holds on the condition of
+// "whether this host can be polluted", and that is only known once the pollution probe has finished running,
+// which comes after this step. So the decision is deferred to report time.
 //
-// 版本信息只在浏览器真的把页面跑起来之后才拿得到, 所以收集点在 DOM 扫描里。
+// Version information can only be had after the browser has really run the page, which is why the collection point sits inside the DOM scan.
 func (s *Scanner) noteLibs(page string, libs []verify.LibVersion) {
 	if len(libs) == 0 {
 		return
@@ -228,29 +229,29 @@ func (s *Scanner) noteLibs(page string, libs []verify.LibVersion) {
 		s.gadgetSeen = map[string]bool{}
 	}
 	for _, l := range libs {
-		// 同一个库同一个版本在同一个主机上只记一次。一份脚本会被几十个
-		// 页面引用, 不归并的话报告里全是重复。
+		// the same library at the same version on the same host is recorded only once. One script gets
+		// referenced by dozens of pages, and without merging the report would be all duplicates.
 		key := hostOnly(page) + "|" + l.Name + "|" + l.Version
 		if s.gadgetSeen[key] {
 			continue
 		}
 		s.gadgetSeen[key] = true
 
-		// 不需要污染前提的构造当场判定 —— 后面污点流到接收点时
-		// 要能跟它对上, 而那件事发生在这之后。
+		// constructs that need no pollution precondition are decided on the spot -- when the taint
+		// later flows into a sink it has to line up with them, and that happens after this.
 		for _, g := range matchGadgets(l.Name, l.Version, false) {
 			s.gadgetHits = append(s.gadgetHits, MatchedGadget{
 				Gadget: g, Version: l.Version, Page: page,
 			})
 		}
-		// 需要污染前提的留到出报告时判定。
+		// those that need the pollution precondition are left to be decided at report time.
 		s.libSightings = append(s.libSightings, libSighting{
 			Page: page, Lib: l.Name, Version: l.Version,
 		})
 	}
 }
 
-// hostOnly 取出地址里的主机名, 取不出就返回原串。
+// hostOnly extracts the hostname from a URL, returning the original string when it cannot.
 func hostOnly(rawURL string) string {
 	u, err := url.Parse(rawURL)
 	if err != nil || u.Host == "" {
@@ -259,10 +260,10 @@ func hostOnly(rawURL string) string {
 	return strings.ToLower(u.Host)
 }
 
-// noteGadgetSink 在污点真的流到某个接收点时, 把它和已命中的构造对上。
+// noteGadgetSink lines a sink up with the constructs already matched, once the taint really flows into it.
 //
-// 这一步是整件事的价值所在。光认出"这个页面用了有洞的 jQuery"只是线索;
-// 污点确实流到了那个构造需要的接收点, 才说明钥匙和锁都在。
+// This step is where the value of the whole thing lies. Merely recognising "this page uses a vulnerable jQuery" is only a lead;
+// the taint really flowing into the sink that construct requires is what says both the key and the lock are there.
 func (s *Scanner) noteGadgetSink(page, sink string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -277,12 +278,12 @@ func (s *Scanner) noteGadgetSink(page, sink string) {
 	}
 }
 
-// Gadgets 返回命中的已知构造, 数据流对上的排在前面。
+// Gadgets returns the matched known constructs, with the ones that line up with a data flow first.
 func (s *Scanner) Gadgets() []MatchedGadget {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	// 现在才判定: 污染探测已经跑完, 哪些主机能被污染是已知的了。
+	// only now is it decided: the pollution probe has finished running, so which hosts can be polluted is known.
 	out := append([]MatchedGadget(nil), s.gadgetHits...)
 	for _, sight := range s.libSightings {
 		if !s.pollutedHost(hostOnly(sight.Page)) {
@@ -290,7 +291,7 @@ func (s *Scanner) Gadgets() []MatchedGadget {
 		}
 		for _, g := range matchGadgets(sight.Lib, sight.Version, true) {
 			if !g.NeedsPollution {
-				continue // 这一类在 noteLibs 里已经判过了, 别报两遍
+				continue // this class was already decided in noteLibs, do not report it twice
 			}
 			out = append(out, MatchedGadget{
 				Gadget: g, Version: sight.Version, Page: sight.Page,

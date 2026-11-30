@@ -7,16 +7,18 @@ import (
 	"github.com/chromedp/chromedp"
 )
 
-// renderSettle 是等待前端框架完成首次渲染的时间。
+// renderSettle is how long to wait for the front-end framework to finish its first render.
 //
-// 比普通访问等得久: SPA 要先下载 bundle、执行框架初始化、再发接口请求拿数据,
-// 导航栏和列表这些含链接的部分往往是最后才出现的。
+// Longer than for an ordinary visit: an SPA has to download the bundle first, run the framework
+// initialisation, then send API requests to fetch data, and the parts that contain links, such as
+// the navigation bar and the lists, tend to be the last to appear.
 const renderSettle = 2500 * time.Millisecond
 
-// extractLinksJS 从渲染完成后的 DOM 里取出全部可跟进的地址。
+// extractLinksJS pulls every followable URL out of the DOM once rendering has finished.
 //
-// 取的是元素的 href 和 src 属性值, 浏览器已经把它们解析成了绝对地址,
-// 省去自己拼相对路径的麻烦, 也不会算错 base 标签的影响。
+// What it takes are the href and src attribute values of elements, which the browser has already
+// resolved into absolute URLs, saving the trouble of assembling relative paths ourselves and
+// avoiding getting the effect of the base tag wrong.
 const extractLinksJS = `(function () {
   var out = [];
   function push(u) {
@@ -38,12 +40,14 @@ const extractLinksJS = `(function () {
   return out;
 })()`
 
-// RenderLinks 渲染一个页面, 并从渲染后的 DOM 里提取链接。
+// RenderLinks renders one page and extracts the links from the rendered DOM.
 //
-// 现代前端把整个站点做成一个空壳: 服务端返回的 HTML 只有一个挂载点和一段
-// bundle 引用, 导航、列表、详情页地址全都是 JS 运行之后才生成的。
-// 只解析原始 HTML 的爬虫在这种站点上会一条链接都找不到, 于是整轮扫描
-// 停在首页, 最后输出"未发现漏洞" —— 而它其实什么都没看到。
+// A modern front end turns the whole site into an empty shell: the HTML the server returns holds
+// nothing but a mount point and a bundle reference, while the navigation, the lists and the detail
+// page URLs are all generated only after the JS has run.
+// On a site like this a crawler that only parses the raw HTML finds not a single link, so the whole
+// scan stops at the home page and finally prints "no vulnerabilities found" -- when in fact it saw
+// nothing at all.
 func (b *Browser) RenderLinks(ctx context.Context, rawURL string) ([]string, error) {
 	select {
 	case b.sem <- struct{}{}:
@@ -73,7 +77,7 @@ func (b *Browser) RenderLinks(ctx context.Context, rawURL string) ([]string, err
 		chromedp.Evaluate(extractLinksJS, &links),
 	)
 	if err := chromedp.Run(runCtx, tasks); err != nil {
-		// 超时也可能已经渲染出一部分, 有什么就用什么
+		// A timeout may still have rendered part of it, use whatever there is
 		return links, nil
 	}
 	return links, nil

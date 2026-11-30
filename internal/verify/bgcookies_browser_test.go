@@ -11,8 +11,10 @@ import (
 	"time"
 )
 
-// 真浏览器测试 (短模式跳过, 只在加锁的单独运行里跑): 后台访问开在独立上下文里, 但抓取渲染 (默认上下文)
-// 积攒的 cookie 会被单向增量复制进来, 反方向不会; 观察者拿到的是后台上下文里这个地址可见的 cookie 名。
+// Real-browser test (skipped in short mode, run only in a separate locked run): a background page
+// load is opened in a separate context, but the cookies crawl rendering (the default context) piled
+// up are copied in one way and incrementally, and not in the reverse direction; what the observer
+// gets is the cookie names visible to this address in the background context.
 
 type cookieSite struct {
 	srv *httptest.Server
@@ -59,7 +61,7 @@ func (s *cookieSite) last() string {
 
 func TestBackgroundVisitGetsCrawlCookiesOneWay(t *testing.T) {
 	if testing.Short() {
-		t.Skip("需要启动 Chrome, 跳过短模式")
+		t.Skip("needs to start Chrome, skipping in short mode")
 	}
 	b, _, _ := newBrowser(t)
 	site := newCookieSite(t)
@@ -68,29 +70,29 @@ func TestBackgroundVisitGetsCrawlCookiesOneWay(t *testing.T) {
 	bg := WithBackground(ctx)
 	page := site.srv.URL + "/page"
 
-	// 抓取渲染 (默认上下文) 种下 cookie
+	// crawl rendering (the default context) seeds a cookie
 	if _, err := b.Visit(ctx, site.srv.URL+"/set", ""); err != nil {
 		t.Fatal(err)
 	}
 
-	// 后台访问: 带着 sid 和 HttpOnly 的 hid; 观察者报告了它们
+	// The background page load: it carries sid and the HttpOnly hid; the observer reported them
 	obs := NewBGObserver()
 	res, err := b.Visit(WithBGObserver(bg, obs), page, "")
 	if err != nil {
-		t.Fatalf("后台访问失败: %v", err)
+		t.Fatalf("the background page load failed: %v", err)
 	}
 	if !strings.Contains(res.Title, "sid=1") || strings.Contains(res.Title, "hid") {
-		t.Errorf("页面脚本应当看到 sid、看不到 HttpOnly 的 hid: %q", res.Title)
+		t.Errorf("the page script should see sid and not the HttpOnly hid: %q", res.Title)
 	}
 	if h := site.last(); !strings.Contains(h, "sid=1") || !strings.Contains(h, "hid=h1") {
-		t.Errorf("服务端应当在后台访问的请求里看到两个 cookie: %q", h)
+		t.Errorf("the server should see both cookies in the background page load's request: %q", h)
 	}
 	names, ok := obs.Cookies()
 	if !ok || !containsStr(names, "sid") || !containsStr(names, "hid") {
-		t.Errorf("观察者应当拿到 sid / hid: %v %v", names, ok)
+		t.Errorf("the observer should get sid / hid: %v %v", names, ok)
 	}
 
-	// 之后默认上下文又多了 late: 过了节流间隔的下一次后台访问带上它
+	// afterwards late is added to the default context: the next background page load past the throttle interval carries it
 	if _, err := b.Visit(ctx, site.srv.URL+"/setlate", ""); err != nil {
 		t.Fatal(err)
 	}
@@ -100,13 +102,14 @@ func TestBackgroundVisitGetsCrawlCookiesOneWay(t *testing.T) {
 		t.Fatal(err)
 	}
 	if n, _ := obs2.Cookies(); !containsStr(n, "late") {
-		t.Errorf("新增的 cookie 应当被同步进来: %v", n)
+		t.Errorf("a newly added cookie should be synced in: %v", n)
 	}
 	if !strings.Contains(site.last(), "late=1") {
-		t.Errorf("服务端应当看到 late: %q", site.last())
+		t.Errorf("the server should see late: %q", site.last())
 	}
 
-	// 反方向不复制: 后台访问自己拿到的 cookie 不会出现在默认上下文
+	// Nothing is copied in the reverse direction: a cookie a background page load got itself never
+	// appears in the default context
 	if _, err := b.Visit(bg, site.srv.URL+"/setbg", ""); err != nil {
 		t.Fatal(err)
 	}
@@ -114,7 +117,7 @@ func TestBackgroundVisitGetsCrawlCookiesOneWay(t *testing.T) {
 		t.Fatal(err)
 	}
 	if strings.Contains(site.last(), "bgonly") {
-		t.Errorf("默认上下文不该看到后台访问种的 cookie: %q", site.last())
+		t.Errorf("the default context should not see a cookie seeded by a background page load: %q", site.last())
 	}
 	def, err := b.DefaultCookieNames(ctx, page)
 	if err != nil {
@@ -122,11 +125,11 @@ func TestBackgroundVisitGetsCrawlCookiesOneWay(t *testing.T) {
 	}
 	for _, want := range []string{"sid", "hid", "late"} {
 		if !containsStr(def, want) {
-			t.Errorf("默认上下文的 cookie 名里应当有 %s: %v", want, def)
+			t.Errorf("the default context's cookie names should include %s: %v", want, def)
 		}
 	}
 	if containsStr(def, "bgonly") {
-		t.Errorf("默认上下文不该有 bgonly: %v", def)
+		t.Errorf("the default context should not have bgonly: %v", def)
 	}
 }
 

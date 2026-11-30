@@ -14,19 +14,23 @@ import (
 	"github.com/r1s1226/rscan/internal/httpx"
 )
 
-// 深挖挖出来的参数名要真的交到调用方手里。
+// The parameter names deep-mining digs out must really be handed over to the caller.
 //
-// 深挖 (惰性分包与 source map) 的价值一半在地址和端点, 另一半在参数名: 分包和还原出来的
-// 原文里写着应用自己读的参数。深挖改成"每个来源各出一份排好序的名单、最后按名次并成一份"之后,
-// 有人把 out.Params 清空, 整个测试套件居然全绿 —— 没有任何用例检查这些名字到没到调用方。
+// Half of the value of deep-mining (lazy chunks and source maps) is in URLs and endpoints, the
+// other half is in parameter names: the chunks and the recovered sources spell out the parameters
+// the application reads itself. After deep-mining was changed to "each source produces its own
+// sorted list and they are merged into one by rank at the end", somebody emptied out.Params and
+// the whole test suite still went green -- not a single case checked whether these names reached
+// the caller.
 
-// deepParamSPA 起一个带 source map 和分包的入口脚本, 返回入口脚本的地址和正文。
+// deepParamSPA brings up an entry script with a source map and chunks, and returns the entry
+// script's URL and body.
 //
-//	入口 app.js:   参数 entry_param, 声明 source map, 引用两个分包
-//	app.js.map:    原文里有 map_param
-//	c1.js:         参数 chunk1_param 和 chunk1_other, 自己也带一份 source map
-//	c1.js.map:     原文里有 chunk1_map_param
-//	c2.js:         参数 chunk2_param
+//	entry app.js:  parameter entry_param, declares a source map, references two chunks
+//	app.js.map:    map_param is in the source
+//	c1.js:         parameters chunk1_param and chunk1_other, carries a source map of its own
+//	c1.js.map:     chunk1_map_param is in the source
+//	c2.js:         parameter chunk2_param
 func deepParamSPA(t *testing.T) (srv *httptest.Server, entryURL, entryBody string) {
 	t.Helper()
 	entryBody = `var s=location.search;import("./c1.js");import("./c2.js");x='/a?entry_param=1';` +
@@ -58,7 +62,7 @@ func newParamsCrawler(t *testing.T, target string) *Crawler {
 	cfg.Targets = []string{target}
 	cfg.RateLimit = 0
 	if err := cfg.Compile(); err != nil {
-		t.Fatalf("配置编译失败: %v", err)
+		t.Fatalf("config compile failed: %v", err)
 	}
 	return New(cfg, httpx.New(cfg))
 }
@@ -71,22 +75,24 @@ func sortedCopy(in []string) []string {
 	return out
 }
 
-// deepMine 直接返回分包、source map、以及分包自己的 source map 里的参数名。
+// deepMine returns the parameter names from the chunks, from the source map, and from the chunks'
+// own source maps directly.
 func TestDeepMineReturnsChunkAndSourceMapParamNames(t *testing.T) {
 	srv, entry, body := deepParamSPA(t)
 	c := newParamsCrawler(t, srv.URL+"/")
 	got := c.deepMine(context.Background(), entry, body, 0)
 
 	if g := sortedCopy(got.Params); strings.Join(g, ",") != strings.Join(deepParamWant, ",") {
-		t.Errorf("深挖的参数名不对:\n  期望 %v\n  实际 %v", deepParamWant, g)
+		t.Errorf("the deep-mined parameter names are wrong:\n  want %v\n  got  %v", deepParamWant, g)
 	}
-	// 请求是真的发了: 一份 source map、两个分包、分包自己的 source map, 共 4 个名额
+	// the requests really were sent: one source map, two chunks and a chunk's own source map, 4 slots in all
 	if used, over, _, _ := c.DeepBudget(); used != 4 || over != 0 {
-		t.Errorf("应当放行 4 个 (app.js.map, c1, c2, c1.js.map), 实际 used=%d over=%d", used, over)
+		t.Errorf("4 should be admitted (app.js.map, c1, c2, c1.js.map), got used=%d over=%d", used, over)
 	}
 }
 
-// mineScripts 把入口脚本自己、source map、分包的参数名一起交出来, 入口脚本的排最前。
+// mineScripts hands over the parameter names of the entry script itself, of the source map and of
+// the chunks together, with the entry script's first.
 func TestMineScriptsReturnsChunkAndSourceMapParamNames(t *testing.T) {
 	srv, entry, _ := deepParamSPA(t)
 	c := newParamsCrawler(t, srv.URL+"/")
@@ -95,9 +101,9 @@ func TestMineScriptsReturnsChunkAndSourceMapParamNames(t *testing.T) {
 
 	want := sortedCopy(append([]string{"entry_param"}, deepParamWant...))
 	if g := sortedCopy(got); strings.Join(g, ",") != strings.Join(want, ",") {
-		t.Errorf("mineScripts 的参数名不对:\n  期望 %v\n  实际 %v", want, g)
+		t.Errorf("the parameter names from mineScripts are wrong:\n  want %v\n  got  %v", want, g)
 	}
 	if len(got) == 0 || got[0] != "entry_param" {
-		t.Errorf("入口脚本自己的名字应排最前, 实际 %v", got)
+		t.Errorf("the entry script's own name should come first, got %v", got)
 	}
 }

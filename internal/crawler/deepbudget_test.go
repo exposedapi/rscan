@@ -15,31 +15,32 @@ import (
 	"github.com/r1s1226/rscan/internal/httpx"
 )
 
-// 深挖配额的用例。原来是一个写死的 30, 整轮扫描、所有主机共用, 撞顶时一声不吭。
-// 这里锁住三件事: 每个主机都分得到份额、撞顶会被记下来说出去、
-// 单主机没撞顶时行为跟原来一字不差。
+// Cases for the deep-mining quota. It used to be a hard-coded 30, shared by the whole scan and by
+// every host, and it said nothing when it hit the ceiling.
+// Three things are pinned here: every host gets a share, hitting the ceiling is recorded and
+// reported, and a single host that does not hit the ceiling behaves word for word as before.
 
 func TestDeepBudgetForFollowsRequestBudget(t *testing.T) {
 	for _, c := range []struct{ budget, want int }{
-		{1, 30},        // 预算再小也不低于原来的 30
-		{500, 30},      // 千分之二只有 1, 落在下限上
-		{15000, 30},    // 千分之二刚好 30
-		{30000, 60},    // 随预算放宽
-		{60000, 120},   // 默认预算
-		{150000, 300},  // 刚好到封顶
-		{5000000, 300}, // 再大也封顶, 防止无限分包
-		{0, 300},       // 0 表示不限预算, 用封顶值
+		{1, 30},        // however small the budget, never below the original 30
+		{500, 30},      // 0.2% is only 1, so it lands on the lower bound
+		{15000, 30},    // 0.2% is exactly 30
+		{30000, 60},    // widens with the budget
+		{60000, 120},   // the default budget
+		{150000, 300},  // exactly at the ceiling
+		{5000000, 300}, // larger still is capped, to keep the chunks from being unlimited
+		{0, 300},       // 0 means an unlimited budget, use the ceiling value
 		{-1, 300},
 	} {
 		if got := deepBudgetFor(c.budget); got != c.want {
-			t.Errorf("deepBudgetFor(%d) = %d, 期望 %d", c.budget, got, c.want)
+			t.Errorf("deepBudgetFor(%d) = %d, want %d", c.budget, got, c.want)
 		}
 	}
 	if minDeepBudget != 30 {
-		t.Errorf("下限必须是原来的 30, 否则小预算下行为会变: %d", minDeepBudget)
+		t.Errorf("the lower bound must be the original 30, otherwise the behaviour changes on a small budget: %d", minDeepBudget)
 	}
 	if deepHostShare > minDeepBudget {
-		t.Errorf("主机份额 %d 不该超过全局下限 %d, 否则单主机小预算扫描的行为会变", deepHostShare, minDeepBudget)
+		t.Errorf("the per-host share %d should not exceed the global lower bound %d, otherwise the behaviour of a single-host small-budget scan changes", deepHostShare, minDeepBudget)
 	}
 }
 
@@ -51,12 +52,12 @@ func newDeepUnitCrawler(t *testing.T, maxRequests int) *Crawler {
 		cfg.MaxRequests = maxRequests
 	}
 	if err := cfg.Compile(); err != nil {
-		t.Fatalf("配置编译失败: %v", err)
+		t.Fatalf("config compile failed: %v", err)
 	}
 	return New(cfg, httpx.New(cfg))
 }
 
-// 单个主机最多拿到自己的份额, 别的主机不受影响。
+// A single host gets at most its own share, and the other hosts are unaffected.
 func TestTakeDeepPerHostShare(t *testing.T) {
 	c := newDeepUnitCrawler(t, 0)
 	granted := 0
@@ -66,24 +67,25 @@ func TestTakeDeepPerHostShare(t *testing.T) {
 		}
 	}
 	if granted != deepHostShare {
-		t.Fatalf("单个主机应恰好拿到 %d 个名额, 实际 %d", deepHostShare, granted)
+		t.Fatalf("a single host should get exactly %d slots, got %d", deepHostShare, granted)
 	}
-	// 另一个主机照样拿得到 —— 这就是"一个主机吃不光别人的"
+	// another host still gets some -- this is what "one host cannot eat up everyone else's" means
 	if !c.takeDeep("https://b.example.net/c0.js") {
-		t.Error("A 主机份额用完之后 B 主机一个名额都拿不到, 份额没起作用")
+		t.Error("after host A used up its share, host B could not get a single slot, the share is not working")
 	}
-	// 端口不同是不同的站点
+	// a different port is a different site
 	if !c.takeDeep("https://a.example.net:8443/c0.js") {
-		t.Error("同一主机名的另一个端口应当有自己的份额")
+		t.Error("another port on the same hostname should have a share of its own")
 	}
 	used, over, limit, share := c.DeepBudget()
 	if used != deepHostShare+2 || over != 10 || limit != deepBudgetFor(60000) || share != deepHostShare {
-		t.Errorf("用量不对: used=%d over=%d limit=%d share=%d", used, over, limit, share)
+		t.Errorf("the usage is wrong: used=%d over=%d limit=%d share=%d", used, over, limit, share)
 	}
 }
 
-// 没轮到的地址按地址去重: 同一个分包被十个入口脚本引用, 少读的是一个分包, 不是十个。
-// 已经取过的地址再申请也不算"没轮到"。
+// URLs that never got its turn are deduplicated by URL: when the same chunk is referenced by ten
+// entry scripts, what went unread is one chunk, not ten.
+// Requesting a URL that has already been fetched does not count as "never got its turn" either.
 func TestTakeDeepOverQuotaDedupesByURL(t *testing.T) {
 	c := newDeepUnitCrawler(t, 0)
 	for i := 0; i < deepHostShare; i++ {
@@ -93,17 +95,18 @@ func TestTakeDeepOverQuotaDedupesByURL(t *testing.T) {
 		c.takeDeep("https://a.example.net/late.js")
 	}
 	if _, over, _, _ := c.DeepBudget(); over != 1 {
-		t.Errorf("同一个没轮到的地址申请 5 次, 应当只记 1 个, 实际 %d", over)
+		t.Errorf("the same URL that never got its turn was requested 5 times, only 1 should be counted, got %d", over)
 	}
-	c.takeDeep("https://a.example.net/c0.js") // 早就取过了
+	c.takeDeep("https://a.example.net/c0.js") // fetched long ago
 	if _, over, _, _ := c.DeepBudget(); over != 1 {
-		t.Errorf("已取过的地址重复申请不该算作没轮到, 实际 %d", over)
+		t.Errorf("re-requesting an already fetched URL should not count as never got its turn, got %d", over)
 	}
 }
 
-// 全局上限是总闸: 主机份额之和超过它的时候, 后来的主机拿不到。
+// The global cap is the master gate: when the sum of the per-host shares exceeds it, the later
+// hosts get nothing.
 func TestTakeDeepGlobalCap(t *testing.T) {
-	c := newDeepUnitCrawler(t, 0) // 默认预算 60000 -> 全局 120
+	c := newDeepUnitCrawler(t, 0) // the default budget 60000 -> global 120
 	total := deepBudgetFor(c.cfg.MaxRequests)
 	perHostDemand := deepHostShare
 	granted := 0
@@ -115,15 +118,15 @@ func TestTakeDeepGlobalCap(t *testing.T) {
 		}
 	}
 	if granted != total {
-		t.Errorf("全局上限 %d, 实际放行 %d", total, granted)
+		t.Errorf("global cap %d, got %d admitted", total, granted)
 	}
 	used, over, _, _ := c.DeepBudget()
 	if used != total || over != 2*perHostDemand {
-		t.Errorf("用量不对: used=%d over=%d, 期望 %d 和 %d", used, over, total, 2*perHostDemand)
+		t.Errorf("the usage is wrong: used=%d over=%d, want %d and %d", used, over, total, 2*perHostDemand)
 	}
 }
 
-// 小预算下全局上限就是原来的 30: 行为跟改动之前一样。
+// On a small budget the global cap is the original 30: the behaviour is the same as before the change.
 func TestTakeDeepSmallBudgetKeepsOldCap(t *testing.T) {
 	c := newDeepUnitCrawler(t, 1000)
 	granted := 0
@@ -135,34 +138,35 @@ func TestTakeDeepSmallBudgetKeepsOldCap(t *testing.T) {
 		}
 	}
 	if granted != 30 {
-		t.Errorf("预算 1000 时全局上限应仍是 30, 实际放行 %d", granted)
+		t.Errorf("with a budget of 1000 the global cap should still be 30, got %d admitted", granted)
 	}
 }
 
-// 累计体积到顶后不再放行, 并且记进"没轮到"。
+// Once the cumulative size reaches the ceiling nothing more is admitted, and it is counted under
+// "never got its turn".
 func TestTakeDeepByteCap(t *testing.T) {
 	c := newDeepUnitCrawler(t, 0)
 	if !c.takeDeep("https://a.example.net/first.js") {
-		t.Fatal("体积没到顶, 应当放行")
+		t.Fatal("the size has not reached the ceiling, it should be admitted")
 	}
 	c.noteDeepBytes(maxDeepBytes - 1)
 	if !c.takeDeep("https://a.example.net/second.js") {
-		t.Error("差 1 字节到顶, 还应当放行")
+		t.Error("1 byte short of the ceiling, it should still be admitted")
 	}
 	c.noteDeepBytes(1)
 	if c.takeDeep("https://a.example.net/third.js") {
-		t.Error("累计体积到顶后不该再放行")
+		t.Error("nothing more should be admitted once the cumulative size reaches the ceiling")
 	}
 	if _, over, _, _ := c.DeepBudget(); over != 1 {
-		t.Errorf("体积到顶挡掉的地址要记进没轮到, 实际 %d", over)
+		t.Errorf("a URL blocked by the size ceiling must be counted as never got its turn, got %d", over)
 	}
-	// 不低于原来的理论最大值 30 x 8MB, 凡是原来能取完的扫描都不会被它截断
+	// not below the original theoretical maximum of 30 x 8MB, so no scan that could fetch everything before is truncated by it
 	if maxDeepBytes < 30*(8<<20) {
-		t.Errorf("体积上限 %d MB 低于原来的理论最大值 240 MB, 会让原来取得完的扫描变少", maxDeepBytes>>20)
+		t.Errorf("the size cap %d MB is below the original theoretical maximum of 240 MB, which would make scans that used to fetch everything fetch less", maxDeepBytes>>20)
 	}
 }
 
-// ---- 端到端: 真的抓几个单页应用 ----
+// ---- end-to-end: actually crawl a few single-page applications ----
 
 type deepHits struct {
 	mu   sync.Mutex
@@ -181,8 +185,9 @@ func (h *deepHits) list() []string {
 	return append([]string(nil), h.hits...)
 }
 
-// deepSPA 起一个单页应用: 首页 -> 入口脚本 (声明 source map, 字面量引用 nChunks 个分包)
-// -> 每个分包和 source map。所有请求按 "站名 路径" 记进 hits。
+// deepSPA brings up a single-page application: the home page -> the entry script (which declares a
+// source map and references nChunks chunks as literals) -> every chunk and the source map. Every
+// request is recorded into hits as "site name path".
 func deepSPA(t *testing.T, name string, nChunks int, hits *deepHits) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -223,18 +228,18 @@ func runDeepCrawl(t *testing.T, targets []string) *Crawler {
 	cfg.RateLimit = 0
 	cfg.Concurrency = 4
 	if err := cfg.Compile(); err != nil {
-		t.Fatalf("配置编译失败: %v", err)
+		t.Fatalf("config compile failed: %v", err)
 	}
 	c := New(cfg, httpx.New(cfg))
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	if err := c.Run(ctx); err != nil {
-		t.Fatalf("抓取失败: %v", err)
+		t.Fatalf("crawl failed: %v", err)
 	}
 	return c
 }
 
-// deepFetches 统计每个站被深挖了多少次 (分包 + source map)。
+// deepFetches counts how many times each site was deep-mined (chunks + source map).
 func deepFetches(hits *deepHits) map[string]int {
 	out := map[string]int{}
 	for _, h := range hits.list() {
@@ -246,10 +251,11 @@ func deepFetches(hits *deepHits) map[string]int {
 	return out
 }
 
-// 四个主机, 每个有一份 source map 加 35 个分包 (要求 36 个名额)。
+// Four hosts, each with one source map plus 35 chunks (36 slots demanded).
 //
-// 原来 30 个名额全局共用, 谁先到谁拿光: 实测 {9, 7, 9, 5}。
-// 现在每个主机各分到 30 个, 而且被挡掉的 6 个 x 4 要被记下来。
+// Originally the 30 slots were shared globally and whoever arrived first took them all: measured
+// as {9, 7, 9, 5}.
+// Now each host gets 30 of its own, and the 6 x 4 that were blocked must be recorded.
 func TestDeepBudgetFourHostsEachGetTheirShare(t *testing.T) {
 	hits := &deepHits{}
 	var targets []string
@@ -262,10 +268,10 @@ func TestDeepBudgetFourHostsEachGetTheirShare(t *testing.T) {
 	for i := 0; i < 4; i++ {
 		name := fmt.Sprintf("spa%d", i)
 		if per[name] < 25 {
-			t.Errorf("%s 只被深挖了 %d 次, 主机份额没起作用 (各站: %v)", name, per[name], per)
+			t.Errorf("%s was only deep-mined %d times, the per-host share is not working (per site: %v)", name, per[name], per)
 		}
 		if per[name] > deepHostShare {
-			t.Errorf("%s 被深挖了 %d 次, 超过主机份额 %d", name, per[name], deepHostShare)
+			t.Errorf("%s was deep-mined %d times, over the per-host share %d", name, per[name], deepHostShare)
 		}
 	}
 	used, over, limit, _ := c.DeepBudget()
@@ -274,17 +280,18 @@ func TestDeepBudgetFourHostsEachGetTheirShare(t *testing.T) {
 		sum += n
 	}
 	if used != sum {
-		t.Errorf("记账的放行数 %d 和服务端实际看到的 %d 对不上", used, sum)
+		t.Errorf("the admitted count in the ledger %d does not match the %d the server actually saw", used, sum)
 	}
 	if want := 4 * (36 - deepHostShare); over != want {
-		t.Errorf("需求 4 x 36, 供给 4 x %d, 应当记下 %d 个没轮到的, 实际 %d", deepHostShare, want, over)
+		t.Errorf("demand 4 x 36, supply 4 x %d, %d that never got its turn should be recorded, got %d", deepHostShare, want, over)
 	}
 	if used > limit {
-		t.Errorf("放行 %d 个, 超过全局上限 %d", used, limit)
+		t.Errorf("admitted %d, over the global cap %d", used, limit)
 	}
 }
 
-// 控制用例: 单主机、名额够用时, 深挖的请求清单和原来完全一致, 什么都没多什么都没少。
+// control case: with a single host and enough slots, the deep-mining request list is exactly as it
+// was before, nothing added and nothing missing.
 func TestDeepBudgetSingleHostUnchangedWhenNotExhausted(t *testing.T) {
 	hits := &deepHits{}
 	srv := deepSPA(t, "solo", 20, hits)
@@ -304,15 +311,16 @@ func TestDeepBudgetSingleHostUnchangedWhenNotExhausted(t *testing.T) {
 	}
 	sort.Strings(want)
 	if strings.Join(got, ",") != strings.Join(want, ",") {
-		t.Errorf("深挖请求清单变了:\n  期望 %v\n  实际 %v", want, got)
+		t.Errorf("the deep-mining request list changed:\n  want %v\n  got  %v", want, got)
 	}
 	used, over, _, _ := c.DeepBudget()
 	if used != 21 || over != 0 {
-		t.Errorf("没撞顶时应当 used=21 over=0, 实际 used=%d over=%d", used, over)
+		t.Errorf("when the ceiling is not hit it should be used=21 over=0, got used=%d over=%d", used, over)
 	}
 }
 
-// 深挖取回的字节数要记账, 累计体积那道闸门才有数可看。
+// The bytes deep-mining fetched back must be accounted for, otherwise the cumulative-size gate has
+// no numbers to look at.
 func TestDeepBudgetCountsFetchedBytes(t *testing.T) {
 	hits := &deepHits{}
 	srv := deepSPA(t, "solo", 3, hits)
@@ -321,15 +329,16 @@ func TestDeepBudgetCountsFetchedBytes(t *testing.T) {
 	bytes := c.deepAcct.bytes
 	c.mu.Unlock()
 	if bytes <= 0 {
-		t.Error("深挖取回的字节数没有记账")
+		t.Error("the bytes deep-mining fetched back were not accounted for")
 	}
 }
 
-// 控制用例: 单主机要求超过 30 个时, 放行的仍是原来那 30 个 (source map 加前 29 个分包),
-// 只是现在多了一句交代: 少读了几个。
+// control case: when a single host demands more than 30, what is admitted is still the original 30
+// (the source map plus the first 29 chunks), the only difference being that there is now one extra
+// line of explanation: how many went unread.
 func TestDeepBudgetSingleHostStillCappedAtThirtyButReported(t *testing.T) {
 	hits := &deepHits{}
-	srv := deepSPA(t, "solo", 38, hits) // 加 source map 共 39 个需求 (单脚本最多认 40 个分包, 别撞上那一道)
+	srv := deepSPA(t, "solo", 38, hits) // 39 demands in all with the source map (a single script recognises at most 40 chunks, do not run into that one)
 	c := runDeepCrawl(t, []string{srv.URL + "/"})
 
 	var got []string
@@ -346,9 +355,9 @@ func TestDeepBudgetSingleHostStillCappedAtThirtyButReported(t *testing.T) {
 	}
 	sort.Strings(want)
 	if strings.Join(got, ",") != strings.Join(want, ",") {
-		t.Errorf("单主机撞顶时的放行清单变了:\n  期望 %v\n  实际 %v", want, got)
+		t.Errorf("the admitted list when a single host hits the ceiling changed:\n  want %v\n  got  %v", want, got)
 	}
 	if _, over, _, _ := c.DeepBudget(); over != 9 {
-		t.Errorf("39 个需求放行 30 个, 应记下 9 个没轮到的, 实际 %d", over)
+		t.Errorf("30 of 39 demands admitted, 9 that never got its turn should be recorded, got %d", over)
 	}
 }

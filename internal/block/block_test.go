@@ -5,37 +5,38 @@ import (
 	"testing"
 )
 
-// TestLargePageNeverBlocked 是这一层最重要的一条。
+// TestLargePageNeverBlocked is the most important one in this layer.
 //
-// 正常业务页面里出现 cloudflare、forbidden 这类词是很常见的事。
-// 如果因此把页面判成拦截页, 扫描器会直接放弃一个本来能扫的站点,
-// 而且会对着一个健康的目标输出"被防护拦截"的假结论。
+// Words like cloudflare and forbidden turning up inside a normal application page is a very
+// common thing. If the page is judged a block page because of that, the scanner gives up
+// outright on a site it could have scanned, and it also prints the false verdict "blocked by
+// the WAF" against a healthy target.
 func TestLargePageNeverBlocked(t *testing.T) {
 	big := "<html><head><title>TV5MONDE - Recherche</title></head><body>" +
-		strings.Repeat("正常的新闻正文内容。", 8000) +
+		strings.Repeat("the normal body text of a news article.", 8000) +
 		"<script src=\"https://cdnjs.cloudflare.com/ajax/libs/jquery/3.6.0/jquery.min.js\"></script>" +
 		"</body></html>"
 	if len(big) < 100000 {
-		t.Fatalf("测试数据应当足够大, 实际 %d", len(big))
+		t.Fatalf("the test data should be large enough, got %d", len(big))
 	}
 	if Looks(ExtractTitle(big), big, len(big)) {
-		t.Error("大体积正常页面不应被判为拦截页")
+		t.Error("a large normal page should not be judged a block page")
 	}
 	if LooksHTTP(200, big) {
-		t.Error("200 的大页面不应被判为拦截")
+		t.Error("a large page with status 200 should not be judged blocked")
 	}
-	// 即使状态码可疑, 内容量足够大也说明是真实页面
+	// Even with a suspicious status code, enough content still shows it is a real page
 	if LooksHTTP(403, big) {
-		t.Error("大体积页面即使 403 也应当是真实内容, 不是拦截页")
+		t.Error("a large page should be real content even at 403, not a block page")
 	}
 }
 
-// TestForbiddenCityArticle 覆盖标题里含敏感词的正常文章。
+// TestForbiddenCityArticle covers a normal article whose title contains a sensitive word.
 func TestForbiddenCityArticle(t *testing.T) {
 	body := "<html><head><title>The Forbidden City reopens</title></head><body>" +
 		strings.Repeat("article text ", 3000) + "</body></html>"
 	if Looks("The Forbidden City reopens", body, len(body)) {
-		t.Error("标题含 forbidden 的正常文章不应被判为拦截页")
+		t.Error("a normal article whose title contains forbidden should not be judged a block page")
 	}
 }
 
@@ -47,34 +48,34 @@ func TestRealBlockPagesDetected(t *testing.T) {
 	}{
 		{"Akamai", 403, "<HTML><HEAD><TITLE>Access Denied</TITLE></HEAD><BODY><H1>Access Denied</H1>" +
 			"You don't have permission to access this on this server. https://errors.edgesuite.net/18.af</BODY></HTML>"},
-		{"Cloudflare 质询", 503, "<html><head><title>Just a moment...</title></head><body>cloudflare ray id</body></html>"},
+		{"Cloudflare challenge", 503, "<html><head><title>Just a moment...</title></head><body>cloudflare ray id</body></html>"},
 		{"F5 ASM", 403, "<html><body>The requested URL was rejected. Please consult with your administrator.</body></html>"},
-		{"无标题极短页", 403, "<html><body>denied</body></html>"},
+		{"extremely short page with no title", 403, "<html><body>denied</body></html>"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			if !LooksHTTP(c.status, c.body) {
-				t.Errorf("应当识别为拦截页 (状态 %d, %d bytes)", c.status, len(c.body))
+				t.Errorf("should be recognised as a block page (status %d, %d bytes)", c.status, len(c.body))
 			}
 		})
 	}
 }
 
-// TestNormalSmallResponses 覆盖体积小但正常的响应。
+// TestNormalSmallResponses covers responses that are small in size but normal.
 func TestNormalSmallResponses(t *testing.T) {
 	cases := []struct {
 		name   string
 		status int
 		body   string
 	}{
-		{"正常 404", 404, "<html><head><title>页面不存在</title></head><body>找不到该页面</body></html>"},
-		{"正常权限拒绝", 403, "<html><head><title>无权访问</title></head><body>你没有权限查看该订单</body></html>"},
-		{"短的业务页", 200, "<html><head><title>订单详情</title></head><body>订单号 12345</body></html>"},
+		{"normal 404", 404, "<html><head><title>Page Not Found</title></head><body>The page could not be found</body></html>"},
+		{"normal permission refusal", 403, "<html><head><title>No Permission</title></head><body>You do not have permission to view this order</body></html>"},
+		{"short application page", 200, "<html><head><title>Order Details</title></head><body>Order number 12345</body></html>"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			if LooksHTTP(c.status, c.body) {
-				t.Errorf("正常响应不应被判为拦截页")
+				t.Errorf("a normal response should not be judged a block page")
 			}
 		})
 	}
@@ -90,26 +91,27 @@ func TestExtractTitle(t *testing.T) {
 	}
 	for in, want := range cases {
 		if got := ExtractTitle(in); got != want {
-			t.Errorf("ExtractTitle(%q) = %q, 期望 %q", in, got, want)
+			t.Errorf("ExtractTitle(%q) = %q, want %q", in, got, want)
 		}
 	}
 }
 
-// TestNotFoundPageIsNotBlocked 覆盖一次真实踩到的误判。
+// TestNotFoundPageIsNotBlocked covers a misjudgement that was hit for real.
 //
-// Go 标准库的 404 页面只有一行纯文本, 既短又没有标题。
-// 早先的判据是"短且无标题即视为被拦", 结果本地靶场上一个普通的 404
-// 就让扫描器报出"被防护设备拦截", 还顺带停掉了查询串探测。
+// The 404 page of the Go standard library is one single line of plain text, both short and
+// without a title. The earlier grounds were "short and without a title counts as blocked", and
+// the result was that an ordinary 404 on the local practice target made the scanner report
+// "blocked by the WAF", and switched off the query string probe into the bargain.
 func TestNotFoundPageIsNotBlocked(t *testing.T) {
 	body := "404 page not found" + string(rune(10))
 	if Looks(ExtractTitle(body), body, len(body)) {
-		t.Error("普通 404 页面不应被判为拦截页")
+		t.Error("an ordinary 404 page should not be judged a block page")
 	}
 	if LooksHTTP(404, body) {
-		t.Error("404 状态不应被判为拦截")
+		t.Error("status 404 should not be judged blocked")
 	}
-	// 同样的页面配上 403, 才有理由怀疑是防护设备
+	// Only the same page together with a 403 gives reason to suspect a protection device
 	if !LooksHTTP(403, body) {
-		t.Error("403 且无标题的极短响应应当判为拦截")
+		t.Error("an extremely short response with 403 and no title should be judged blocked")
 	}
 }

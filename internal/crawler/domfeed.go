@@ -6,39 +6,45 @@ import (
 	"github.com/r1s1226/rscan/internal/model"
 )
 
-// maxDoneLog 是完成页面日志的条数上限 (约 20 MB)。满了新来的页面不再登记,
-// 它们留给抓取后的 DOM 阶段按默认流程处理, 只是没有提前检测的机会。
+// maxDoneLog is the cap on the number of entries in the done-page log (about 20 MB). Once it is
+// full, newly arriving pages are no longer registered; they are left to the post-crawl DOM stage
+// to handle by the default flow, they only lose the chance of early detection.
 const maxDoneLog = 200000
 
-// DonePage 是一个"抓取协程已经完整处理完"的 HTML 页面: 链接、表单、注入点、脚本里挖出的
-// 参数名与 message 处理器都已登记。并行 DOM 模式只对这样的页面提前发起浏览器访问。
+// DonePage is an HTML page that "a crawl goroutine has already processed in full": its links,
+// forms, injection points, the parameter names mined out of its scripts and its message handlers
+// are all registered. Parallel DOM mode only starts an early browser visit for pages like this.
 //
-// Mined 和 Handlers 与 jsParams / jsMessages 里存的是同一份切片 (登记之后从不再改),
-// 这里只放引用, 不拷贝。
+// Mined and Handlers are the very same slices stored in jsParams / jsMessages (never modified
+// again after registration), so only references are kept here, nothing is copied.
 type DonePage struct {
 	URL      string
 	Mined    []string
 	Handlers []MessageHandler
-	// Seq 是写入 jsParams / jsMessages 时在 c.mu 下领的流水号 (两样都没写则为 0)。
+	// Seq is the serial number taken under c.mu when jsParams / jsMessages is written (0 when
+	// neither was written).
 	//
-	// 同一个落点地址可能被多个入口抓到, jsParams 是后写覆盖先写, 而本事件是在 fetchOne
-	// 末尾才登记的, 事件的先后和写入的先后可以不一致。消费方凭 Seq 还原"谁是最后一个写入者",
-	// 才能和抓取结束后的 BuildDOMTargets 取到同一份脚本名字。
+	// The same landing URL can be fetched from several entries, and jsParams lets a later write
+	// overwrite an earlier one, while this event is only registered at the end of fetchOne, so
+	// the order of the events and the order of the writes can disagree. The consumer uses Seq to
+	// reconstruct "who the last writer was", which is what lets it get the same set of script
+	// names as BuildDOMTargets does after the crawl ends.
 	Seq uint64
 }
 
-// domFeed 是并行 DOM 模式在爬虫里的全部状态。默认关闭: 关闭时抓取路径上
-// 只多一次原子读, 不加锁、不分配。
+// domFeed is all the state parallel DOM mode keeps inside the crawler. Off by default: while it is
+// off the crawl path only does one extra atomic read, with no locking and no allocation.
 type domFeed struct {
 	on  atomic.Bool
-	log []DonePage // 只增不减, 由 c.mu 保护
-	seq uint64     // 由 c.mu 保护
+	log []DonePage // append-only, guarded by c.mu
+	seq uint64     // guarded by c.mu
 }
 
-// EnableDOMFeed 打开完成页面的登记。必须在 Run 之前调用。
+// EnableDOMFeed turns on the registration of done pages. It must be called before Run.
 func (c *Crawler) EnableDOMFeed() { c.dom.on.Store(true) }
 
-// nextDOMSeqLocked 领一个流水号。调用方须持有 c.mu; 没开启时返回 0 (不动任何状态)。
+// nextDOMSeqLocked takes a serial number. The caller must hold c.mu; when it is not enabled it
+// returns 0 (and touches no state).
 func (c *Crawler) nextDOMSeqLocked() uint64 {
 	if !c.dom.on.Load() {
 		return 0
@@ -47,10 +53,11 @@ func (c *Crawler) nextDOMSeqLocked() uint64 {
 	return c.dom.seq
 }
 
-// noteDonePage 在一个 HTML 页面处理完毕时登记一条 (只在 EnableDOMFeed 之后)。
+// noteDonePage registers one entry when an HTML page has finished being processed (only after
+// EnableDOMFeed).
 //
-// 只做一次 append, 不通知任何人也不回调任何东西: 消费方按游标自己来取,
-// 所以抓取协程永远不会被 DOM 一侧卡住。
+// It does a single append, notifies nobody and calls nothing back: the consumer fetches by cursor
+// on its own, so a crawl goroutine is never held up by the DOM side.
 func (c *Crawler) noteDonePage(key string, mined []string, handlers []MessageHandler, seq uint64) {
 	if !c.dom.on.Load() {
 		return
@@ -62,10 +69,13 @@ func (c *Crawler) noteDonePage(key string, mined []string, handlers []MessageHan
 	c.mu.Unlock()
 }
 
-// DOMFeedSince 返回游标之后新增的注入点和完成页面, 以及新的游标。
+// DOMFeedSince returns the injection points and done pages added after the cursor, plus the new
+// cursor.
 //
-// 注入点和完成页面都是只增不减的日志, 所以按下标游标增量读取即可; 每次只拷贝新增的部分
-// (指针和小结构体, 不是整份列表), 持锁时间与新增条数成正比。游标越界时按"已读到末尾"处理。
+// The injection points and the done pages are both append-only logs, so reading incrementally by
+// index cursor is enough; each call copies only the newly added part (pointers and small structs,
+// not the whole list), so the time the lock is held is proportional to the number of new entries.
+// An out-of-range cursor is treated as "read to the end".
 func (c *Crawler) DOMFeedSince(pointCur, pageCur int) (pts []*model.InjectionPoint, pages []DonePage, nextPoint, nextPage int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

@@ -8,11 +8,15 @@ import (
 	"testing"
 )
 
-// 这组测试守的是"表单控件的归属按规范算": form=ID、以及解析器的 form 指针 (表格布局)。
+// This group of tests guards "a form control's ownership is computed by the spec": form=ID, and the
+// parser's form pointer (table layouts).
 //
-// 控件的所有者不止祖先一种。<table><form><tr><td><input> 里 <form> 被解析器放在表格外面、立刻弹出,
-// input 落在单元格里, 不是后代 —— 以前这类表单解析出零个字段 (POST 表单零字段登记不出任何注入点)。
-// 全部只"补"字段, 不删原有字段; 这不是"页面上随便一个 input 都算"(那一条被否掉了, 见 TestOrphanControlsStillNotRegistered)。
+// A control's owner is not only of the ancestor kind. In <table><form><tr><td><input> the parser puts
+// the <form> outside the table and pops it straight off again, the input lands inside the cell and is
+// not a descendant -- such a form used to parse out zero fields (a POST form with zero fields registers
+// no injection point at all).
+// Everything only "tops up" fields and removes none of the existing ones; this is not "any input on the
+// page counts" (that rule was rejected, see TestOrphanControlsStillNotRegistered).
 
 func fieldsOf(info *PageInfo, action string) map[string]string {
 	for _, f := range info.Forms {
@@ -39,54 +43,58 @@ func TestFormControlOwnership(t *testing.T) {
 		info := guardForms(t, c.html)
 		f := fieldsOf(info, c.action)
 		if f == nil {
-			t.Errorf("%s: 没有登记表单 %s, 实际 %v", c.name, c.action, formActions(info))
+			t.Errorf("%s: form %s was not registered, got %v", c.name, c.action, formActions(info))
 			continue
 		}
 		for _, w := range c.want {
 			if _, ok := f[w]; !ok {
-				t.Errorf("%s: 字段 %s 应归这个表单, 实际 %v", c.name, w, f)
+				t.Errorf("%s: field %s should belong to this form, got %v", c.name, w, f)
 			}
 		}
 	}
 }
 
-// form=ID 的 select 的默认值走和后代 select 同一套规则: 有 selected 取它, 否则第一个有内容的选项 (占位项也算)。
+// The default value of a form=ID select follows the same rule as a descendant select: when there is a
+// selected option it is taken, otherwise the first option with content (a placeholder option counts too).
 func TestFormAttrControlValues(t *testing.T) {
 	info := guardForms(t, `<select name=se form=F1><option value="">pick</option><option value=o2>b</option></select><select name=sf form=F1><option value=x>x</option><option value=o3 selected>c</option></select><form id=F1 action="/c"><input name=q></form>`)
 	f := fieldsOf(info, "https://ex.com/c")
 	if f["se"] != "pick" || f["sf"] != "o3" {
-		t.Errorf("form= 的 select 默认值应为 se=pick sf=o3, 实际 %v", f)
+		t.Errorf("the default values of the form= selects should be se=pick sf=o3, got %v", f)
 	}
 }
 
-// 写了 form=另一个表单 的后代控件不属于外层表单; 属于被指的那个。
+// A descendant control that writes form=<another form> does not belong to the enclosing form; it belongs
+// to the one it points at.
 func TestFormAttrDescendantBelongsToOtherForm(t *testing.T) {
 	info := guardForms(t, `<form id=A action="/a" method=post><input name=a1><input name=moved form=B></form>
 		<form id=B action="/b" method=post><input name=b1></form>`)
 	a, b := fieldsOf(info, "https://ex.com/a"), fieldsOf(info, "https://ex.com/b")
 	if _, has := a["moved"]; has {
-		t.Errorf("moved 写了 form=B, 不该留在 A: %v", a)
+		t.Errorf("moved writes form=B, it should not stay in A: %v", a)
 	}
 	if _, has := b["moved"]; !has {
-		t.Errorf("moved 应归 B: %v", b)
+		t.Errorf("moved should belong to B: %v", b)
 	}
 	if _, has := a["a1"]; !has {
-		t.Errorf("A 自己的字段不能丢: %v", a)
+		t.Errorf("A's own field must not be lost: %v", a)
 	}
 }
 
-// 对照: form= 指向页面上不存在的 id, 或指向自己的 id —— 控件留在原表单, 和以前一样。
+// control: form= pointing at an id that does not exist on the page, or at its own id -- the control stays
+// in its original form, just as before.
 func TestFormAttrUnknownOrSelfIdKeepsEnclosing(t *testing.T) {
 	info := guardForms(t, `<form id=A action="/a" method=post><input name=x form=nosuch><input name=y form=A><input name=z></form>`)
 	f := fieldsOf(info, "https://ex.com/a")
 	for _, n := range []string{"x", "y", "z"} {
 		if _, has := f[n]; !has {
-			t.Errorf("%s 应留在 A: %v", n, f)
+			t.Errorf("%s should stay in A: %v", n, f)
 		}
 	}
 }
 
-// 表单外面、form=ID 指过来的提交按钮带 formaction, 也要产生变体; 写了 form=别的 的后代按钮不算外层表单的。
+// A submit button outside the form, pointed in by form=ID and carrying formaction, must produce a variant
+// too; a descendant button that writes form=<something else> does not count as the enclosing form's.
 func TestFormActionButtonOutsideFormAndForeignButton(t *testing.T) {
 	info := guardForms(t, `<form id=A action="/a" method=post><input name=t><button formaction="/mine" form=A>m</button><button formaction="/theirs" form=B>t</button></form>
 		<form id=B action="/b" method=post><input name=u></form>
@@ -94,108 +102,115 @@ func TestFormActionButtonOutsideFormAndForeignButton(t *testing.T) {
 	got := strings.Join(formActions(info), " | ")
 	for _, want := range []string{"/mine", "/outside", "/theirs"} {
 		if !strings.Contains(got, want) {
-			t.Errorf("变体 %s 缺失: %s", want, got)
+			t.Errorf("variant %s is missing: %s", want, got)
 		}
 	}
-	// /theirs 的变体应该带 B 的字段 u, 不是 A 的 t
+	// the /theirs variant should carry B's field u, not A's t
 	for _, f := range info.Forms {
 		if strings.HasSuffix(f.Action, "/theirs") {
 			if _, has := f.Fields["u"]; !has {
-				t.Errorf("/theirs 变体应带 B 的字段: %v", f.Fields)
+				t.Errorf("the /theirs variant should carry B's field: %v", f.Fields)
 			}
 			if _, has := f.Fields["t"]; has {
-				t.Errorf("/theirs 变体不该带 A 的字段: %v", f.Fields)
+				t.Errorf("the /theirs variant should not carry A's field: %v", f.Fields)
 			}
 		}
 		if strings.HasSuffix(f.Action, "/outside") {
 			if _, has := f.Fields["t"]; !has {
-				t.Errorf("/outside 变体应带 A 的字段: %v", f.Fields)
+				t.Errorf("the /outside variant should carry A's field: %v", f.Fields)
 			}
 		}
 	}
 }
 
-// 对照 (被否掉的"无 form 的 input 名"): 页面上不属于任何表单的 input 不能被塞进随便哪个表单。
+// control (the rejected "names of inputs with no form"): an input on the page that belongs to no form
+// must not be stuffed into just any form.
 func TestOrphanControlsStillNotRegistered(t *testing.T) {
 	info := guardForms(t, `<input name=orphan_before><form action="/a" method=post><input name=x></form><input name=orphan_after>
 		<div><input name=orphan_div></div><form action="/b" method=post><input name=y></form>`)
 	for _, act := range []string{"https://ex.com/a", "https://ex.com/b"} {
 		for n := range fieldsOf(info, act) {
 			if strings.HasPrefix(n, "orphan") {
-				t.Errorf("%s 不该吃到页面上的游离控件 %s", act, n)
+				t.Errorf("%s should not swallow the loose control %s from the page", act, n)
 			}
 		}
 	}
 }
 
-// 对照: 正常结构的页面 (控件都在表单里) 解析结果不变, 并且不触发指针扫描。
+// control: a page with a normal structure (every control inside a form) parses to the same result and
+// does not trigger the pointer scan.
 func TestOrdinaryFormsUnchangedAndNoPointerPass(t *testing.T) {
 	body := `<html><body><form action="/a" method=post><input name=x value=1><select name=s><option value=o>o</option></select></form>
 		<form action="/b"><input name=q><button name=go value=1>Go</button></form></body></html>`
 	info := guardForms(t, body)
 	if len(info.Forms) != 2 || len(info.Forms[0].Fields) != 2 || len(info.Forms[1].Fields) != 2 {
-		t.Fatalf("普通表单应原样解析, 实际 %v", info.Forms)
+		t.Fatalf("an ordinary form should parse exactly as before, got %v", info.Forms)
 	}
 	doc := mustParseHTML(t, body)
 	o := newFormOwn(doc, []byte(body))
 	if o.orphans {
-		t.Error("没有游离具名控件, orphans 应为 false")
+		t.Error("there is no loose named control, orphans should be false")
 	}
 	for _, f := range o.forms {
 		if got := o.pointerControls(f); got != nil {
-			t.Errorf("没有游离控件的页面不该补任何东西: %v", got)
+			t.Errorf("a page with no loose control should not have anything topped up: %v", got)
 		}
 	}
 	if o.ptrDone {
-		t.Error("没有游离控件的页面不该付指针扫描那一遍")
+		t.Error("a page with no loose control should not pay for the pointer scan pass")
 	}
-	// 没有任何表单的页面: 游离控件有, 但没有表单可补, 同样不扫
+	// A page with no form at all: there are loose controls, but there is no form to top up, so again no scan
 	body2 := `<html><body><input name=q><div><input name=w></div></body></html>`
 	o2 := newFormOwn(mustParseHTML(t, body2), []byte(body2))
 	if o2.nForms != 0 || o2.ptrDone {
-		t.Errorf("没有表单的页面不该扫: %+v", o2)
+		t.Errorf("a page with no form should not be scanned: %+v", o2)
 	}
 }
 
-// 失败保险: 扫出来的表单数和文档里的对不上, 就一个都不补。
+// Fail-safe: when the number of forms found by the scan does not line up with the document's, not a
+// single control is topped up.
 func TestPointerPassFailsSafeOnOrdinalMismatch(t *testing.T) {
 	body := `<table><form action="/c" method=post><tr><td><input name=z></td></tr></form></table>`
 	o := newFormOwn(mustParseHTML(t, body), []byte(body))
 	if got := o.pointerControls(o.forms[0]); len(got) != 1 {
-		t.Fatalf("基线: 应补到 z, 实际 %v", got)
+		t.Fatalf("baseline: z should be topped up, got %v", got)
 	}
 	o2 := newFormOwn(mustParseHTML(t, body), []byte(body))
-	o2.nForms++ // 模拟"文档里的表单数和词法扫描对不上"
+	o2.nForms++ // simulates "the document's form count does not line up with the lexical scan"
 	if got := o2.pointerControls(o2.forms[0]); got != nil {
-		t.Errorf("序号对不上时不该补任何东西, 实际 %v", got)
+		t.Errorf("when the indices do not line up nothing should be topped up, got %v", got)
 	}
 }
 
-// 词法扫描只处理 maxOwnPassBytes 以内的页面: 超过就不扫 (而不是扫一半), 最坏只是少了这项补全。
+// The lexical scan only handles pages within maxOwnPassBytes: beyond that nothing is scanned (rather
+// than scanning half of it), and at worst this one top-up is missing.
 func TestPointerPassSkippedOnHugePage(t *testing.T) {
 	small := `<table><form action="/c" method=post><tr><td><input name=z></td></tr></form></table>`
 	if f := fieldsOf(guardForms(t, small), "https://ex.com/c"); f["z"] == "" {
-		t.Fatalf("基线: 小页面应补到 z, 实际 %v", f)
+		t.Fatalf("baseline: a small page should have z topped up, got %v", f)
 	}
 	huge := small + "<!--" + strings.Repeat("x", maxOwnPassBytes) + "-->"
 	if f := fieldsOf(guardForms(t, huge), "https://ex.com/c"); len(f) != 0 {
-		t.Errorf("超过 maxOwnPassBytes 的页面不该做指针补全, 实际 %v", f)
+		t.Errorf("a page beyond maxOwnPassBytes should not get the pointer top-up, got %v", f)
 	}
 }
 
-// 解析器会忽略指针非空时的嵌套 <form> (浏览器也这样): 第二个 form 不算一个表单, 它里面的控件归第一个。
-// 词法扫描要照这个规则数表单, 否则序号对不上, 表格布局里的字段又丢回去。
+// The parser ignores a nested <form> while the pointer is non-empty (so does the browser): the second
+// form does not count as a form, and the controls inside it belong to the first.
+// The lexical scan has to count forms by this same rule, otherwise the indices do not line up and the
+// fields in a table layout are lost all over again.
 func TestPointerPassIgnoresNestedFormTag(t *testing.T) {
 	info := guardForms(t, `<table><form action="/a" method=post><tr><td><form action="/b" method=post><input name=n></td></tr></form></table>`)
 	if len(info.Forms) != 1 || info.Forms[0].Action != "https://ex.com/a" {
-		t.Fatalf("嵌套的 <form> 应被忽略, 实际 %v", formActions(info))
+		t.Fatalf("a nested <form> should be ignored, got %v", formActions(info))
 	}
 	if _, has := info.Forms[0].Fields["n"]; !has {
-		t.Errorf("n 应归第一个表单, 实际 %v", info.Forms[0].Fields)
+		t.Errorf("n should belong to the first form, got %v", info.Forms[0].Fields)
 	}
 }
 
-// 补进来的字段有上限, 表单自己的后代字段一个不砍 (大表单不能因为这条上限少字段)。
+// The topped-up fields have a cap, and not one of the form's own descendant fields is cut (a large form
+// must not lose fields because of this cap).
 func TestOwnershipAdditionsCappedDescendantsNot(t *testing.T) {
 	var b strings.Builder
 	b.WriteString(`<form id=F action="/c" method=post>`)
@@ -208,7 +223,7 @@ func TestOwnershipAdditionsCappedDescendantsNot(t *testing.T) {
 	}
 	f := fieldsOf(guardForms(t, b.String()), "https://ex.com/c")
 	if len(f) != maxFieldsPerForm+20 {
-		t.Errorf("后代字段应全留 (%d), 且已满的表单不再补, 实际 %d", maxFieldsPerForm+20, len(f))
+		t.Errorf("every descendant field should be kept (%d), and a form that is already full gets no top up, got %d", maxFieldsPerForm+20, len(f))
 	}
 
 	var c strings.Builder
@@ -218,23 +233,25 @@ func TestOwnershipAdditionsCappedDescendantsNot(t *testing.T) {
 	}
 	f = fieldsOf(guardForms(t, c.String()), "https://ex.com/c")
 	if len(f) != maxFieldsPerForm {
-		t.Errorf("补进来的字段应封顶到 %d 个, 实际 %d", maxFieldsPerForm, len(f))
+		t.Errorf("the topped-up fields should be capped at %d, got %d", maxFieldsPerForm, len(f))
 	}
 }
 
-// 补进来的删除类提交按钮同样要计入: 表格布局表单唯一的提交是 Delete, 补出字段之后绝不能因此开始探测它。
+// A topped-up destructive submit button must count as well: when the only submit of a table-layout form
+// is Delete, topping up its fields must never make the scanner start probing it.
 func TestPointerOwnedDestructiveSubmitStillDropsForm(t *testing.T) {
 	info := guardForms(t, `<table><form action="/c" method=post><tr><td><input name=z></td><td><input type=submit value="Delete"></td></tr></form></table>`)
 	if len(info.Forms) != 0 {
-		t.Errorf("表格布局里唯一的提交是 Delete, 应被丢弃, 实际 %v", formActions(info))
+		t.Errorf("the only submit in the table layout is Delete, it should be dropped, got %v", formActions(info))
 	}
 	info = guardForms(t, `<input type=submit form=F value="Sign out"><form id=F action="/c" method=post><input name=z></form>`)
 	if len(info.Forms) != 0 {
-		t.Errorf("form= 指过来的唯一提交是 Sign out, 应被丢弃, 实际 %v", formActions(info))
+		t.Errorf("the only submit pointed in by form= is Sign out, it should be dropped, got %v", formActions(info))
 	}
 }
 
-// 端到端: 真实抓取之后, 这两类表单的 POST 注入点被登记 (以前一个都没有)。
+// end-to-end: after a real crawl the POST injection points of these two kinds of form are registered
+// (previously there was not a single one).
 func TestCrawlRegistersOwnedFormFields(t *testing.T) {
 	index := `<html><body>
 <table><form action="/fostered" method="post"><tr><td><input name="fos_a"></td></tr></form></table>
@@ -253,7 +270,7 @@ func TestCrawlRegistersOwnedFormFields(t *testing.T) {
 	keys := strings.Join(rcPointKeys(c, srv.URL), "\n")
 	for _, want := range []string{"POST /fostered form:fos_a", "POST /formattr form:ext_a", "POST /formattr form:int_a"} {
 		if !strings.Contains(keys, want) {
-			t.Errorf("缺少注入点 %q, 实际:\n%s", want, keys)
+			t.Errorf("missing injection point %q, got:\n%s", want, keys)
 		}
 	}
 }

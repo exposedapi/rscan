@@ -5,47 +5,52 @@ import (
 	"strings"
 )
 
-// SessionState 描述一次带登录态扫描里凭据的实际状况。
+// SessionState describes the actual state of the credentials in one scan carrying a login session.
 type SessionState int
 
 const (
-	// SessionNone 没提供凭据, 本来就是匿名扫描。
+	// SessionNone means no credentials were supplied, so it was an anonymous scan to begin with.
 	SessionNone SessionState = iota
-	// SessionActive 凭据有效, 登录态成立。
+	// SessionActive means the credentials are valid and the login session holds.
 	SessionActive
-	// SessionIneffective 给了凭据, 但带不带它拿到的页面没有区别。
+	// SessionIneffective means credentials were given, but the page fetched with them is no
+	// different from the page fetched without them.
 	//
-	// 最常见的原因是凭据已经过期, 或者复制时漏了一半。
-	// 使用者以为自己在扫登录后的区域, 实际上扫的还是公开页面 ——
-	// 而公开页面早被几千个人扫过了。
+	// The most common reason is that the credentials have already expired, or that half of them was
+	// missed when copying.
+	// The user believes they are scanning the area behind the login, while what is really being
+	// scanned is still the public pages -- and the public pages were scanned by thousands of people
+	// long ago.
 	SessionIneffective
-	// SessionLost 开始时有效, 扫到一半失效了。
+	// SessionLost means they were valid at the start and expired half way through the scan.
 	//
-	// 后半程的结果全部作废: 扫的是未登录的站点, 报"未发现漏洞"毫无意义。
+	// The results from the second half are all void: what was scanned is the site logged out, so
+	// reporting "no vulnerabilities found" means nothing.
 	SessionLost
 )
 
 func (s SessionState) String() string {
 	switch s {
 	case SessionActive:
-		return "有效"
+		return "valid"
 	case SessionIneffective:
-		return "未生效"
+		return "did not take effect"
 	case SessionLost:
-		return "中途失效"
+		return "expired mid-scan"
 	}
-	return "未使用"
+	return "not used"
 }
 
-// loggedInMarks 是"当前处于登录态"的页面特征。
+// loggedInMarks are the page markers for "currently logged in".
 //
-// 登出链接是最可靠的一条: 页面上出现它, 基本可以断定这个会话是登录着的。
+// The logout link is the most reliable one of them: if it appears on the page, the session can be
+// taken as logged in with near certainty.
 var loggedInMarks = []string{
 	"logout", "log-out", "signout", "sign-out", "登出", "退出登录", "注销",
 	"mypage", "my-account", "myaccount", "我的账户", "个人中心",
 }
 
-// loggedOutMarks 是"当前未登录"的页面特征。
+// loggedOutMarks are the page markers for "currently logged out".
 var loggedOutMarks = []string{
 	"请登录", "立即登录", "sign in", "sign-in", "log in", "log-in",
 	"登录", "註冊", "create account", "forgot password", "忘记密码",
@@ -53,11 +58,12 @@ var loggedOutMarks = []string{
 
 var tagStrip = regexp.MustCompile(`(?s)<(script|style)[^>]*>.*?</(script|style)>`)
 
-// looksLoggedIn 根据页面内容判断登录态。
+// looksLoggedIn judges the login state from the page content.
 //
-// 返回 (是否登录, 能不能判断)。判不出来时第二个返回值是 false ——
-// 这时候绝不能猜: 猜错的方向如果是"以为还登录着", 后面整轮扫描
-// 都会在未登录的页面上白跑, 最后给出一个毫无意义的"未发现漏洞"。
+// It returns (logged in, could it be judged). When it cannot be judged the second return value is
+// false -- and at that point guessing is out of the question: if the guess goes the wrong way, in
+// the direction of "it is still logged in", the whole scan round that follows runs for nothing on
+// logged-out pages and ends by handing out a meaningless "no vulnerabilities found".
 func looksLoggedIn(body string) (bool, bool) {
 	low := strings.ToLower(tagStrip.ReplaceAllString(body, " "))
 	in, out := 0, 0
@@ -75,18 +81,21 @@ func looksLoggedIn(body string) (bool, bool) {
 		return false, false
 	}
 	if in == out {
-		// 登录页上也常常有"登出"字样的脚本残留, 反过来登录后的页面
-		// 也可能留着"登录"两个字。打平时不下结论。
+		// A login page too often carries leftover script with the word "logout" in it, and
+		// conversely a page behind the login may still keep the word "login". On a tie, no
+		// conclusion is drawn.
 		return false, false
 	}
 	return in > out, true
 }
 
-// ClassifySession 比较"带凭据"和"不带凭据"两次取回的页面, 判断凭据到底有没有用。
+// ClassifySession compares the page fetched "with credentials" against the page fetched "without
+// credentials", to judge whether the credentials are of any use at all.
 //
-// 只看长度差是不够的: 页面上随处可见时间戳、随机 id、广告位, 两次取回
-// 本来就不会一模一样。所以判据是"登录态特征是否不同" ——
-// 带凭据的看起来登录着、不带的看起来没登录, 才算凭据真的生效了。
+// Looking only at the difference in length is not enough: timestamps, random ids and ad slots are
+// everywhere on a page, so two fetches were never going to be identical. The test is therefore
+// "do the login-state markers differ" -- only when the one with credentials looks logged in and the
+// one without looks logged out have the credentials really taken effect.
 func ClassifySession(withCred, without string) SessionState {
 	if strings.TrimSpace(withCred) == "" {
 		return SessionNone
@@ -94,39 +103,40 @@ func ClassifySession(withCred, without string) SessionState {
 	inA, okA := looksLoggedIn(withCred)
 	inB, okB := looksLoggedIn(without)
 
-	// 带凭据的明确处于登录态, 不带的明确没有 —— 凭据确实起作用了
+	// the one with credentials is clearly logged in and the one without clearly is not -- the credentials really do work
 	if okA && okB && inA && !inB {
 		return SessionActive
 	}
-	// 带凭据的明确没登录 —— 凭据是坏的
+	// the one with credentials is clearly logged out -- the credentials are broken
 	if okA && !inA {
 		return SessionIneffective
 	}
-	// 两次判出来一样 (都登录或都没登录), 说明凭据没带来任何区别
+	// both came out the same (both logged in or both logged out), so the credentials made no difference at all
 	if okA && okB && inA == inB {
 		return SessionIneffective
 	}
-	// 判不出来时不下结论, 按"有效"处理。
+	// When it cannot be judged, no conclusion is drawn and it is treated as "valid".
 	//
-	// 这个方向是有意选的: 判不出来就报"凭据无效", 会让一堆正常的扫描
-	// 顶着一条刺眼的警告跑, 久了使用者就不看警告了 —— 那比不报还糟。
+	// That direction was chosen deliberately: reporting "the credentials are invalid" whenever it
+	// cannot be judged would have a pile of perfectly normal scans running under a glaring warning,
+	// and in time the user stops reading warnings at all -- which is worse than not warning.
 	return SessionActive
 }
 
-// SessionWarning 返回该提醒使用者的话, 没问题时返回空串。
+// SessionWarning returns what the user should be told, or the empty string when there is no problem.
 func SessionWarning(st SessionState) string {
 	switch st {
 	case SessionIneffective:
-		return "警告: 提供了登录凭据, 但带不带它取回的页面没有区别。\n" +
-			"  这几乎可以肯定是凭据已经过期, 或者复制时漏了一半。\n" +
-			"  也就是说本次扫的仍然是公开页面 —— 而公开页面早被几千个人扫过了,\n" +
-			"  登录后的区域一个都没碰到。请重新取一份凭据再扫。"
+		return "Warning: login credentials were supplied, but the page fetched with them is no different from the page fetched without them.\n" +
+			"  This is almost certainly because the credentials have already expired, or because half of them was missed when copying.\n" +
+			"  Which means what was scanned this time is still the public pages -- and the public pages were scanned by thousands of people long ago,\n" +
+			"  while not one part of the area behind the login was touched. Please take a fresh set of credentials and scan again."
 	case SessionLost:
-		return "警告: 登录态在扫描过程中失效了。\n" +
-			"  失效之后的部分扫的是未登录的站点, 那段结果不能用 ——\n" +
-			"  『未发现漏洞』在这种情况下毫无意义。\n" +
-			"  常见原因: 会话超时, 或者扫描踩到了会让服务端主动登出的接口。\n" +
-			"  请换一份新凭据重扫, 必要时用 --skip-param 或作用域排除掉可疑路径。"
+		return "Warning: the login session expired during the scan.\n" +
+			"  The part after it expired scanned the site logged out, that stretch of results cannot be used --\n" +
+			"  \"no vulnerabilities found\" means nothing in this situation.\n" +
+			"  Usual causes: the session timed out, or the scan stepped on an endpoint that makes the server log you out.\n" +
+			"  Please take a fresh set of credentials and rescan, and if need be exclude the suspect paths with --skip-param or with the scope."
 	}
 	return ""
 }

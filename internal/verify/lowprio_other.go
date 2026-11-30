@@ -2,7 +2,7 @@
 
 package verify
 
-// prioCtl 在非 Windows 系统上什么都不做。
+// prioCtl does nothing on non-Windows systems.
 type prioCtl struct{}
 
 func (c *prioCtl) set(pid int, on bool, logf func(string, ...any)) {}

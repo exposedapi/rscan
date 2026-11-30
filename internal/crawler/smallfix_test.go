@@ -14,14 +14,14 @@ import (
 	"github.com/r1s1226/rscan/internal/httpx"
 )
 
-// fragRenderer 对任何页面都返回固定的一组渲染后链接。
+// fragRenderer returns one fixed set of rendered links for any page.
 type fragRenderer struct{ links []string }
 
 func (r fragRenderer) Render(_ context.Context, _ string) (RenderResult, error) {
 	return RenderResult{Links: r.links}, nil
 }
 
-// hitServer 记录每个路径被服务器收到的次数。
+// hitServer records how many times the server received each path.
 func hitServer(t *testing.T, body func(path string) string) (*httptest.Server, func() map[string]int) {
 	t.Helper()
 	var mu sync.Mutex
@@ -65,15 +65,16 @@ func runWith(t *testing.T, srv *httptest.Server, r Renderer) {
 	}
 }
 
-// 渲染器返回的 /p、/p#content、/p# 对服务器是同一个 GET, 只该抓一次;
-// 前端路由风格的 #/route/a、#/route/b 仍保持原样 (服务器看到的路径虽相同,
-// 它们在抓取队列里仍是互不相同的地址, 与改动前一致)。
+// The /p, /p#content and /p# returned by the renderer are one and the same GET to the server, so
+// it should only be fetched once; front-end routing style fragments such as #/route/a and
+// #/route/b are still kept as they are (the path the server sees is the same, yet in the crawl
+// queue they are still URLs distinct from one another, identical to before the change).
 func TestRenderedAnchorFragmentsFetchedOnce(t *testing.T) {
 	srv, hits := hitServer(t, func(string) string { return "<html><body>x</body></html>" })
 	b := srv.URL
 	runWith(t, srv, fragRenderer{links: []string{b + "/p", b + "/p#content", b + "/p#"}})
 	if n := hits()["/p"]; n != 1 {
-		t.Errorf("/p 被抓了 %d 次, 锚点写法应折成同一页只抓 1 次", n)
+		t.Errorf("/p was fetched %d times, the anchor forms should fold into one page and be fetched only once", n)
 	}
 }
 
@@ -89,26 +90,28 @@ func TestDropPlainFragment(t *testing.T) {
 		"http://h/p?a=1#/r/b": "http://h/p?a=1#/r/b",
 	} {
 		if got := dropPlainFragment(in); got != want {
-			t.Errorf("dropPlainFragment(%q) = %q, 想要 %q", in, got, want)
+			t.Errorf("dropPlainFragment(%q) = %q, want %q", in, got, want)
 		}
 	}
 }
 
-// 控制: 路由风格片段保留, 渲染链接里不同的普通路径照常抓取。
+// control: route-style fragments are kept, and the different plain paths among the rendered links
+// are fetched as usual.
 func TestRenderedRouteFragmentsKeptAndOtherLinksFetched(t *testing.T) {
 	srv, hits := hitServer(t, func(string) string { return "<html><body>x</body></html>" })
 	b := srv.URL
 	runWith(t, srv, fragRenderer{links: []string{b + "/q#/route/a", b + "/q#/route/b", b + "/other#top"}})
 	h := hits()
 	if h["/other"] != 1 {
-		t.Errorf("/other 应抓 1 次, 实际 %d", h["/other"])
+		t.Errorf("/other should be fetched once, got %d", h["/other"])
 	}
 	if h["/q"] < 1 {
-		t.Errorf("/q 应至少抓 1 次, 实际 %d", h["/q"])
+		t.Errorf("/q should be fetched at least once, got %d", h["/q"])
 	}
 }
 
-// .NET 风格无扩展名处理器: 六个驼峰名各是独立端点, 都该被抓到 (原来第 4 个起被折成 {tok})。
+// .NET style handlers without an extension: the six camelCase names are each a distinct endpoint
+// and all of them should be fetched (from the 4th on they used to be folded into {tok}).
 func TestCamelCaseHandlersAllFetched(t *testing.T) {
 	names := []string{"ForgotPasswordConfirmation", "ResetPasswordConfirmation", "ConfirmEmailAddress",
 		"ManageAccountSettings", "RegisterNewCustomer", "ChangePasswordSuccess"}
@@ -127,7 +130,7 @@ func TestCamelCaseHandlersAllFetched(t *testing.T) {
 	h := hits()
 	for _, n := range names {
 		if h["/app/"+n] != 1 {
-			t.Errorf("/app/%s 应抓 1 次, 实际 %d", n, h["/app/"+n])
+			t.Errorf("/app/%s should be fetched once, got %d", n, h["/app/"+n])
 		}
 	}
 }
@@ -139,16 +142,17 @@ func TestIsCamelWords(t *testing.T) {
 		"AbDef": false, "ABCdef": false, "": false, "Forgot_Password": false,
 	} {
 		if got := isCamelWords(s); got != want {
-			t.Errorf("isCamelWords(%q) = %v, 想要 %v", s, got, want)
+			t.Errorf("isCamelWords(%q) = %v, want %v", s, got, want)
 		}
 	}
-	// 含数字的驼峰名仍按随机令牌折叠。
+	// A camelCase name containing a digit is still folded as a random token.
 	if !looksRandom("ForgotPassword2Confirmation") {
-		t.Error("含数字的驼峰名应仍被折叠")
+		t.Error("a camelCase name containing a digit should still be folded")
 	}
 }
 
-// 守门: 一批随机样式的 ID (base62、混合数字、十六进制、大小写混排) 全部仍折成 {tok}/{hash}。
+// Guard: a batch of random-looking IDs (base62, mixed digits, hexadecimal, mixed case) all still
+// fold into {tok}/{hash}.
 func TestRandomIDsStillFolded(t *testing.T) {
 	ids := []string{}
 	const alpha = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
@@ -160,15 +164,15 @@ func TestRandomIDsStillFolded(t *testing.T) {
 		for k := range b {
 			b[k] = alpha[int(next())%len(alpha)]
 		}
-		b[0] = 'A' + byte(next()%26) // 保证含大写
+		b[0] = 'A' + byte(next()%26) // guarantee an uppercase letter
 		b[1] = 'a' + byte(next()%26)
-		b[2] = '0' + byte(next()%10) // 保证含数字
+		b[2] = '0' + byte(next()%10) // guarantee a digit
 		ids = append(ids, string(b))
 	}
 	for _, s := range ids {
 		got := digitsToPlaceholder("/c/" + s)
 		if got != "/c/{tok}" && got != "/c/{hash}" {
-			t.Errorf("随机样式 ID %q 被放行成 %q", s, got)
+			t.Errorf("random-looking ID %q was let through as %q", s, got)
 		}
 	}
 }

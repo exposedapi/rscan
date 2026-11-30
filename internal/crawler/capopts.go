@@ -6,84 +6,103 @@ import (
 	"github.com/r1s1226/rscan/internal/report"
 )
 
-// 可调的固定上限 (高级选项)。
+// Adjustable fixed caps (advanced options).
 //
-// 覆盖面板曾经告诉使用者"每个主机的份额是固定的""上限 500""每主机 15 个、合计 300 个",
-// 可这几个数字根本调不了 —— 面板指给他的旋钮不存在。这里把它们变成五个高级选项,
-// 命令行与网页版共用同一套校验和同一组默认值:
+// The coverage panel used to tell the user "each host's share is fixed", "cap 500", "15 per host, 300 in
+// total", yet those few numbers could not be adjusted at all -- the knob the panel pointed him at did not
+// exist. Here they are turned into five advanced options, and the command line and the web UI share one
+// set of validation rules and one set of default values:
 //
-//	--deep-fetches        深挖 (惰性分包 / source map) 全局配额   0 = 按请求预算自动推算 (千分之二, 30~300)
-//	--deep-per-host       深挖每主机份额                        0 = 30
-//	--sitemap-entries     目标站点 robots/sitemap 采纳入口数     0 = 500
-//	--host-entries        通配符发现的每个主机采纳入口数          0 = 15
-//	--host-entries-total  通配符发现的主机合计采纳入口数          0 = 300 (同时仍按请求预算缩)
+//	--deep-fetches        deep-mining (lazy chunks / source maps) global quota    0 = derived from the request budget automatically (0.2%, 30~300)
+//	--deep-per-host       deep-mining per-host share                              0 = 30
+//	--sitemap-entries     entries adopted from the target site robots/sitemap     0 = 500
+//	--host-entries        entries adopted per wildcard-discovered host            0 = 15
+//	--host-entries-total  total entries adopted across wildcard-discovered hosts  0 = 300 (still shrunk by the request budget)
 //
-// 铁律: 全部取 0 (缺省) 时与加这组选项之前一字不差 —— 同样的请求、同样的顺序、同样的账目。
-// 调大的值只会在使用者明确要求的方向上多发有界的请求, 而且每一项都另有一道随请求预算 /
-// 页数走的天花板 (见各个 *Ceiling 函数), 不会因为填了一个大数就把预算花光。
+// Iron rule: with all of them at 0 (default) everything is word for word the same as before this group of
+// options was added -- the same requests, the same order, the same ledger. A raised value only sends more
+// bounded requests in the direction the user explicitly asked for, and every one of them has a second
+// ceiling of its own that follows the request budget / page count (see the various *Ceiling functions), so
+// filling in a big number does not spend the whole budget.
 
-// 各选项的默认值。导出, 命令行与网页版从这里取默认值展示, 不再各写一份数字。
+// The default value of each option. Exported, so the command line and the web UI take the defaults they
+// display from here and no longer each write their own copy of the numbers.
 const (
-	// DefaultDeepPerHost 是深挖每主机份额的默认值, 就是原来的 deepHostShare。
+	// DefaultDeepPerHost is the default deep-mining per-host share, exactly the old deepHostShare.
 	DefaultDeepPerHost = deepHostShare
-	// DefaultSitemapEntries 是目标站点 robots/sitemap 采纳入口数的默认值。
+	// DefaultSitemapEntries is the default number of entries adopted from the target site robots/sitemap.
 	DefaultSitemapEntries = maxWellKnownURLs
-	// DefaultHostEntries 是通配符发现的每个主机采纳入口数的默认值。
+	// DefaultHostEntries is the default number of entries adopted per wildcard-discovered host.
 	DefaultHostEntries = maxDiscoveredSeedsPerOrigin
-	// DefaultHostEntriesTotal 是通配符发现的主机合计采纳入口数的默认值。
+	// DefaultHostEntriesTotal is the default total number of entries adopted across wildcard-discovered hosts.
 	DefaultHostEntriesTotal = maxDiscoveredSeedsTotal
 )
 
-// 各选项允许填的最大值。再大没有意义: 每个深挖名额是一个真实请求加一份内存里的脚本正文,
-// 每个入口是一个排进第一层的抓取地址。到这里还不够用, 说明该把站点拆开扫, 而不是继续加大。
+// The largest value each option accepts. Anything larger is pointless: each deep-mining slot is one real
+// request plus one script body in memory, and each entry is one crawl URL queued on the first level. If
+// this is still not enough, it means the site should be split up and scanned in parts rather than raised
+// further.
 const (
-	MaxDeepFetchesOpt      = 5000  // 深挖全局配额: 再多多半是带哈希文件名的无限分包 (自动推算的封顶是 300)
-	MaxDeepPerHostOpt      = 500   // 深挖每主机份额: 一个主机五百个分包已经是超大型单页应用
-	MaxSitemapEntriesOpt   = 50000 // 目标站点入口数: 与 sitemap 协议单个文件 5 万条的上限一致
-	MaxHostEntriesOpt      = 200   // 每个已发现主机的入口数: 它们跟主机自己的页数配额分同一份
-	MaxHostEntriesTotalOpt = 5000  // 已发现主机合计入口数: 最多 100 个主机 (maxDiscoveredOrigins) x 每家 50
+	MaxDeepFetchesOpt      = 5000  // deep-mining global quota: more than this is mostly endless hash-named chunks (the automatic derivation caps at 300)
+	MaxDeepPerHostOpt      = 500   // deep-mining per-host share: five hundred chunks on one host is already a very large single-page app
+	MaxSitemapEntriesOpt   = 50000 // target site entries: matches the sitemap protocol's cap of 50,000 per single file
+	MaxHostEntriesOpt      = 200   // entries per discovered host: they share the same allowance as the host's own page quota
+	MaxHostEntriesTotalOpt = 5000  // total entries across discovered hosts: at most 100 hosts (maxDiscoveredOrigins) x 50 each
 )
 
-// 调大之后的天花板系数。填的数只是"想要多少", 实际生效值还要被请求预算 / 页数压住,
-// 免得 --deep-fetches 5000 配 --max-requests 300 把预算全花在下载脚本上。
+// Ceiling divisors for raised values. The number filled in is only "how much is wanted"; the value that
+// actually takes effect is still held down by the request budget / page count, so that --deep-fetches 5000
+// together with --max-requests 300 does not spend the whole budget on downloading scripts.
 const (
-	// deepUserMaxPermille: 调大后的深挖全局配额最多占请求预算的千分之一百 (十分之一)。
-	// 自动推算只取千分之二; 使用者明确要更多时放宽到十分之一 —— 每个名额都是一个已知上限的请求,
-	// 而且按地址去重, 取回的文件挖完即释放, 十分之一是"愿意用预算换分包"的合理上界。
-	// 不低于自动推算值, 所以填大数永远不会比不填更少。
+	// deepUserMaxPermille: a raised deep-mining global quota takes at most one hundred per thousand (a
+	// tenth) of the request budget.
+	// The automatic derivation takes only two per thousand; when the user explicitly asks for more it is
+	// relaxed to a tenth -- each slot is one request with a known cap, URLs are deduplicated, and a
+	// fetched file is released as soon as it has been mined, so a tenth is a reasonable upper bound on
+	// "willing to trade budget for chunks".
+	// It is never below the automatically derived value, so filling in a big number can never yield less
+	// than not filling it in at all.
 	deepUserMaxPermille = 100
 
-	// sitemapEntriesPagesDiv: 目标站点的 robots/sitemap 入口都排在第一层, 先于任何顺着链接爬到的页面,
-	// 最多占"最多页数"的一半 —— 另一半留给链接页面 (与已发现主机入口"最多占每主机页数一半"的做法一致)。
+	// sitemapEntriesPagesDiv: the target site's robots/sitemap entries are all queued on the first level,
+	// ahead of any page crawled by following links, and take at most half of "Max pages" -- the other half
+	// is left for linked pages (the same practice as the discovered-host entries' "at most half of the
+	// per-host page count").
 	sitemapEntriesPagesDiv = 2
-	// sitemapEntriesBudgetDiv: 同时最多占请求预算的二十分之一 (每个入口页面还要跟着花若干探测请求)。
+	// sitemapEntriesBudgetDiv: at the same time they take at most a twentieth of the request budget (each
+	// entry page goes on to spend a number of probe requests of its own).
 	sitemapEntriesBudgetDiv = 20
 
-	// hostEntriesTotalRaisedDiv: 调大后的已发现主机合计入口数最多占请求预算的五十分之一
-	// (默认预算六万 -> 1200)。原来的规则是二百分之一 (discoveredSeedsTotalFor), 只管默认的 300;
-	// 调大的值若仍被二百分之一压着, 默认预算下这个选项就形同虚设。
+	// hostEntriesTotalRaisedDiv: a raised total of entries across discovered hosts takes at most a
+	// fiftieth of the request budget (default budget sixty thousand -> 1200). The old rule was a
+	// two-hundredth (discoveredSeedsTotalFor), which only had to cover the default 300; if a raised value
+	// were still held down by that two-hundredth, this option would be useless under the default budget.
 	hostEntriesTotalRaisedDiv = 50
 
-	// wellKnownPoolFactor: 候选池至少是采纳上限的这么多倍, 才挑得开 (见 maxWellKnownPool 的注释)。
+	// wellKnownPoolFactor: the candidate pool is at least this many times the adoption cap, otherwise
+	// there is no room to choose from (see the comment on maxWellKnownPool).
 	wellKnownPoolFactor = 8
-	// wellKnownPoolCeiling: 候选池的封顶。单个 sitemap 最多读 3000 条、最多 12 个文件,
-	// 再加 robots.txt 的 300 条路径, 候选本来就不会超过约 3.6 万; 取 4 万, 池子再大也只是白占内存。
+	// wellKnownPoolCeiling: the cap on the candidate pool. At most 3000 URLs are read from a single
+	// sitemap, at most 12 files, plus robots.txt's 300 paths, so candidates never exceed about 36,000
+	// anyway; 40,000 is taken, and a larger pool would only waste memory.
 	wellKnownPoolCeiling = 40000
 )
 
-// CapOptions 是五个可调上限, 全部 0 表示用默认值。
+// CapOptions is the five adjustable caps; all 0 means the defaults are used.
 type CapOptions struct {
-	DeepFetches      int // 深挖全局配额; 0 = 按请求预算自动推算
-	DeepPerHost      int // 深挖每主机份额; 0 = DefaultDeepPerHost
-	SitemapEntries   int // 目标站点 robots/sitemap 采纳入口数; 0 = DefaultSitemapEntries
-	HostEntries      int // 通配符发现的每个主机采纳入口数; 0 = DefaultHostEntries
-	HostEntriesTotal int // 通配符发现的主机合计采纳入口数; 0 = DefaultHostEntriesTotal
+	DeepFetches      int // deep-mining global quota; 0 = derived from the request budget automatically
+	DeepPerHost      int // deep-mining per-host share; 0 = DefaultDeepPerHost
+	SitemapEntries   int // entries adopted from the target site robots/sitemap; 0 = DefaultSitemapEntries
+	HostEntries      int // entries adopted per wildcard-discovered host; 0 = DefaultHostEntries
+	HostEntriesTotal int // total entries adopted across wildcard-discovered hosts; 0 = DefaultHostEntriesTotal
 }
 
-// Normalized 把"填的正好是默认值"的项换回 0 (缺省)。网页版的表单总会把每个框的值发过来,
-// 没改过的框发来的就是默认数字 (30 / 500 / 15 / 300) —— 它们必须和没填一样对待:
-// 不触发"高级上限"提示、走的代码路径也和缺省完全相同, 默认扫描一字不差。
-// 深挖全局配额没有固定的默认数字 (按请求预算推算), 所以它只有 0 才算缺省。
+// Normalized turns an item whose value "is exactly the default" back into 0 (default). The web UI's form
+// always sends the value of every box, and a box nobody changed sends the default number (30 / 500 / 15 /
+// 300) -- they must be treated exactly like a box left empty: no "advanced cap" note is triggered and the
+// code path taken is completely the same as for the default, so the default scan is word for word the same.
+// The deep-mining global quota has no fixed default number (it is derived from the request budget), so for
+// it only 0 counts as the default.
 func (o CapOptions) Normalized() CapOptions {
 	if o.DeepPerHost == DefaultDeepPerHost {
 		o.DeepPerHost = 0
@@ -100,11 +119,13 @@ func (o CapOptions) Normalized() CapOptions {
 	return o
 }
 
-// IsZero 报告五个选项是否全是缺省值 (0, 或正好等于默认值), 即这次扫描没有改动任何上限。
+// IsZero reports whether all five options are at their default (0, or exactly equal to the default value),
+// i.e. this scan changed no cap at all.
 func (o CapOptions) IsZero() bool { return o.Normalized() == CapOptions{} }
 
-// Validate 校验取值范围: 负数、超过最大值都报错, 错误里写明是哪一项、允许多大。
-// 命令行与网页版共用它, 所以措辞同时给出界面名与命令行名。
+// Validate checks the value ranges: a negative number and a value over the maximum both error, and the
+// error names which item it is and how large it may be. The command line and the web UI share it, so the
+// wording gives the interface name and the command-line name at the same time.
 func (o CapOptions) Validate() error {
 	for _, c := range []struct {
 		val  int
@@ -112,33 +133,35 @@ func (o CapOptions) Validate() error {
 		name string
 		note string
 	}{
-		{o.DeepFetches, MaxDeepFetchesOpt, "深挖配额·全局 (deepFetches / --deep-fetches)", "0 表示按请求预算自动推算"},
-		{o.DeepPerHost, MaxDeepPerHostOpt, "深挖配额·每主机 (deepPerHost / --deep-per-host)", fmt.Sprintf("0 表示默认 %d", DefaultDeepPerHost)},
-		{o.SitemapEntries, MaxSitemapEntriesOpt, "站点入口数 (sitemapEntries / --sitemap-entries)", fmt.Sprintf("0 表示默认 %d", DefaultSitemapEntries)},
-		{o.HostEntries, MaxHostEntriesOpt, "主机入口数·每主机 (hostEntries / --host-entries)", fmt.Sprintf("0 表示默认 %d", DefaultHostEntries)},
-		{o.HostEntriesTotal, MaxHostEntriesTotalOpt, "主机入口数·合计 (hostEntriesTotal / --host-entries-total)", fmt.Sprintf("0 表示默认 %d", DefaultHostEntriesTotal)},
+		{o.DeepFetches, MaxDeepFetchesOpt, "deep-mining quota · global (deepFetches / --deep-fetches)", "0 derives it from the request budget automatically"},
+		{o.DeepPerHost, MaxDeepPerHostOpt, "deep-mining quota · per host (deepPerHost / --deep-per-host)", fmt.Sprintf("0 means the default %d", DefaultDeepPerHost)},
+		{o.SitemapEntries, MaxSitemapEntriesOpt, "site entries (sitemapEntries / --sitemap-entries)", fmt.Sprintf("0 means the default %d", DefaultSitemapEntries)},
+		{o.HostEntries, MaxHostEntriesOpt, "host entries · per host (hostEntries / --host-entries)", fmt.Sprintf("0 means the default %d", DefaultHostEntries)},
+		{o.HostEntriesTotal, MaxHostEntriesTotalOpt, "host entries · total (hostEntriesTotal / --host-entries-total)", fmt.Sprintf("0 means the default %d", DefaultHostEntriesTotal)},
 	} {
 		if c.val < 0 {
-			return fmt.Errorf("%s 取值 %d 无效: 不能为负数 (%s)", c.name, c.val, c.note)
+			return fmt.Errorf("%s value %d is invalid: cannot be negative (%s)", c.name, c.val, c.note)
 		}
 		if c.val > c.max {
-			return fmt.Errorf("%s 取值 %d 太大: 最大 %d (%s)。每个名额都是一次真实请求加一份内存, 超大站点请拆成多次扫描", c.name, c.val, c.max, c.note)
+			return fmt.Errorf("%s value %d is too large: max %d (%s). each slot is one real request plus memory, please split a huge site into several scans", c.name, c.val, c.max, c.note)
 		}
 	}
 	return nil
 }
 
-// capState 是爬虫里实际生效的值。零值 = 全部用默认, 所以不经 SetCaps 的爬虫行为不变。
+// capState is the values that actually take effect inside the crawler. The zero value = everything at the
+// default, so a crawler that does not go through SetCaps behaves unchanged.
 type capState struct {
-	deepFetches    int // 生效的深挖全局配额; 0 = 自动推算
-	deepPerHost    int // 生效的深挖每主机份额; 0 = 默认
-	sitemapEntries int // 生效的目标站点入口数; 0 = 默认
-	hostEntries    int // 每个已发现主机的入口数 (使用时还要被每主机页数的一半压住); 0 = 默认
-	hostTotal      int // 已发现主机合计入口数 (使用时还要被请求预算压住); 0 = 默认
+	deepFetches    int // the deep-mining global quota in effect; 0 = derived automatically
+	deepPerHost    int // the deep-mining per-host share in effect; 0 = default
+	sitemapEntries int // the target site entries in effect; 0 = default
+	hostEntries    int // entries per discovered host (when used, still held down by half of the per-host page count); 0 = default
+	hostTotal      int // total entries across discovered hosts (when used, still held down by the request budget); 0 = default
 }
 
-// deepFetchesCeiling 是调大后深挖全局配额的最大有效值: 选项上限、请求预算的十分之一,
-// 取小, 但不低于自动推算值。maxRequests <= 0 表示没有预算限制。
+// deepFetchesCeiling is the largest effective value of a raised deep-mining global quota: the smaller of
+// the option's cap and a tenth of the request budget, but never below the automatically derived value.
+// maxRequests <= 0 means there is no budget limit.
 func deepFetchesCeiling(maxRequests int) int {
 	ceil := MaxDeepFetchesOpt
 	if maxRequests > 0 {
@@ -152,8 +175,9 @@ func deepFetchesCeiling(maxRequests int) int {
 	return ceil
 }
 
-// effectiveDeepFetches 算深挖全局配额的生效值: 0 -> 自动推算 (与以前一字不差);
-// 否则取使用者的值, 但不超过 deepFetchesCeiling。调低 (低于自动值) 照办。
+// effectiveDeepFetches computes the deep-mining global quota that takes effect: 0 -> derived automatically
+// (word for word the same as before); otherwise the user's value, but never above deepFetchesCeiling. A
+// lowered value (below the automatic one) is honoured.
 func effectiveDeepFetches(opt, maxRequests int) int {
 	if opt <= 0 {
 		return deepBudgetFor(maxRequests)
@@ -164,8 +188,9 @@ func effectiveDeepFetches(opt, maxRequests int) int {
 	return opt
 }
 
-// sitemapEntriesCeiling 是调大后目标站点入口数的最大有效值, 以及压住它的那一项
-// ("max_pages" / "max_requests" / 空串表示只是选项自己的最大值)。不低于默认的 500。
+// sitemapEntriesCeiling is the largest effective value of a raised target site entries count, and the item
+// that holds it down ("max_pages" / "max_requests" / an empty string means it is only the option's own max
+// value). Never below the default 500.
 func sitemapEntriesCeiling(maxPages, maxRequests int) (ceil int, by string) {
 	ceil = MaxSitemapEntriesOpt
 	if maxPages > 0 && maxPages/sitemapEntriesPagesDiv < ceil {
@@ -180,7 +205,8 @@ func sitemapEntriesCeiling(maxPages, maxRequests int) (ceil int, by string) {
 	return ceil, by
 }
 
-// effectiveSitemapEntries 算目标站点入口数的生效值: 0 -> 500 (与以前一字不差); 调大的值被天花板压住。
+// effectiveSitemapEntries computes the target site entries count that takes effect: 0 -> 500 (word for word
+// the same as before); a raised value is held down by the ceiling.
 func effectiveSitemapEntries(opt, maxPages, maxRequests int) int {
 	if opt <= 0 {
 		return DefaultSitemapEntries
@@ -191,15 +217,19 @@ func effectiveSitemapEntries(opt, maxPages, maxRequests int) int {
 	return opt
 }
 
-// hostEntriesTotalFor 算已发现主机合计入口数的生效值。
+// hostEntriesTotalFor computes the total entries across discovered hosts that takes effect.
 //
-// 缺省 (0) 或正好等于默认 300: 走原来的 discoveredSeedsTotalFor, 一字不差。
-// 其余的值以"当前预算下的默认值"为界:
-//   - 不超过它: 照办 (调低), 与以前一样;
-//   - 超过它: 算调大, 不超过请求预算的五十分之一 (默认预算六万 -> 1200), 且不低于默认值。
+// Default (0) or exactly equal to the default 300: the original discoveredSeedsTotalFor is taken, word for
+// word. Every other value is bounded by "the default value under the current budget":
+//   - not above it: honoured (a lowered value), the same as before;
+//   - above it: counts as raised, never above a fiftieth of the request budget (default budget sixty
+//     thousand -> 1200), and never below the default value.
 //
-// 为什么界线是"当前预算下的默认值"而不是固定的 300: 请求预算低于六万时默认值是 预算/200, 小于 300。
-// 面板建议的合计值常落在 (默认值, 300) 之间, 如果仍按"小于 300 就取小"处理, 照建议填了也被压回默认值, 等于没调。
+// Why the boundary is "the default value under the current budget" and not a fixed 300: when the request
+// budget is below sixty thousand the default value is budget/200, which is less than 300. The total the
+// panel suggests often falls between (the default value, 300), and if it were still handled as "take the
+// smaller one when it is below 300", filling in what was suggested would be pushed back to the default
+// value, which amounts to no adjustment at all.
 func hostEntriesTotalFor(maxRequests, opt int) int {
 	def := discoveredSeedsTotalFor(maxRequests)
 	if opt <= 0 || opt == maxDiscoveredSeedsTotal {
@@ -214,9 +244,12 @@ func hostEntriesTotalFor(maxRequests, opt int) int {
 	return min(opt, max(def, maxRequests/hostEntriesTotalRaisedDiv))
 }
 
-// SetCaps 设置五个可调上限, 必须在 Run 之前调用 (运行期间不再改)。
-// 返回给使用者看的说明: 哪些值被预算 / 页数压低了。全部缺省时返回 nil, 什么都不改。
-// 取值超出范围的 (应已被 Validate 拦下) 在这里夹到合法区间, 不会放出比最大值更大的数。
+// SetCaps sets the five adjustable caps and must be called before Run (they are not changed again while it
+// runs).
+// It returns the notes shown to the user: which values were held down by the budget / page count. With
+// everything at the default it returns nil and changes nothing.
+// A value out of range (it should already have been stopped by Validate) is clamped into the legal interval
+// here, so no number larger than the maximum is ever let out.
 func (c *Crawler) SetCaps(o CapOptions) []string {
 	clamp := func(v, max int) int {
 		if v < 0 {
@@ -247,7 +280,7 @@ func (c *Crawler) SetCaps(o CapOptions) []string {
 		c.caps.deepFetches = v
 		c.deepBudget = v
 		if v < o.DeepFetches {
-			notes = append(notes, fmt.Sprintf("深挖全局配额 %d 超过天花板, 按 %d 执行 (请求预算 %d 的十分之一, 不低于自动值 %d)",
+			notes = append(notes, fmt.Sprintf("deep-mining global quota %d exceeds the ceiling, using %d (a tenth of request budget %d, never below the automatic value %d)",
 				o.DeepFetches, v, maxReq, deepBudgetFor(maxReq)))
 		}
 	}
@@ -259,7 +292,7 @@ func (c *Crawler) SetCaps(o CapOptions) []string {
 		c.caps.sitemapEntries = v
 		if v < o.SitemapEntries {
 			ceil, by := sitemapEntriesCeiling(maxPages, maxReq)
-			notes = append(notes, fmt.Sprintf("站点入口数 %d 超过天花板, 按 %d 执行 (受%s限制; 想再多请先加大它)",
+			notes = append(notes, fmt.Sprintf("site entries %d exceeds the ceiling, using %d (limited by %s; raise that first for more)",
 				o.SitemapEntries, ceil, capBoundName(by)))
 		}
 	}
@@ -269,27 +302,27 @@ func (c *Crawler) SetCaps(o CapOptions) []string {
 	if o.HostEntriesTotal > 0 {
 		c.caps.hostTotal = o.HostEntriesTotal
 		if v := hostEntriesTotalFor(maxReq, o.HostEntriesTotal); v < o.HostEntriesTotal {
-			notes = append(notes, fmt.Sprintf("已发现主机合计入口数 %d 超过天花板, 按 %d 执行 (受请求预算 %d 限制)",
+			notes = append(notes, fmt.Sprintf("total entries across discovered hosts %d exceeds the ceiling, using %d (limited by request budget %d)",
 				o.HostEntriesTotal, v, maxReq))
 		}
 	}
 	return notes
 }
 
-// capBoundName 把压住天花板的那一项翻成使用者看得懂的名字。
+// capBoundName turns the item that holds the ceiling down into a name the user can understand.
 func capBoundName(by string) string {
 	switch by {
 	case "max_pages":
-		return "最多页数 (--max-pages) 的一半"
+		return "half of Max pages (--max-pages)"
 	case "max_requests":
-		return "请求预算 (--max-requests) 的二十分之一"
+		return "a twentieth of the request budget (--max-requests)"
 	}
-	return "选项自己的最大值"
+	return "the option's own max value"
 }
 
-// ---- 生效值的读取 (供各处闸门使用; 零值 = 默认) ----
+// ---- reading the values in effect (for the gates all over the place; zero value = default) ----
 
-// effDeepLimit 是深挖全局配额的生效值。
+// effDeepLimit is the deep-mining global quota in effect.
 func (c *Crawler) effDeepLimit() int {
 	if c.caps.deepFetches > 0 {
 		return c.caps.deepFetches
@@ -297,7 +330,7 @@ func (c *Crawler) effDeepLimit() int {
 	return deepBudgetFor(c.cfg.MaxRequests)
 }
 
-// effDeepPerHost 是深挖每主机份额的生效值。
+// effDeepPerHost is the deep-mining per-host share in effect.
 func (c *Crawler) effDeepPerHost() int {
 	if c.caps.deepPerHost > 0 {
 		return c.caps.deepPerHost
@@ -305,7 +338,7 @@ func (c *Crawler) effDeepPerHost() int {
 	return deepHostShare
 }
 
-// effSitemapEntries 是目标站点 robots/sitemap 采纳入口数的生效值。
+// effSitemapEntries is the number of entries adopted from the target site robots/sitemap that is in effect.
 func (c *Crawler) effSitemapEntries() int {
 	if c.caps.sitemapEntries > 0 {
 		return c.caps.sitemapEntries
@@ -313,8 +346,9 @@ func (c *Crawler) effSitemapEntries() int {
 	return maxWellKnownURLs
 }
 
-// effWellKnownPool 是目标站点候选池的容量: 默认 4000 (与以前一样); 采纳上限调大时跟着放大,
-// 否则池子比上限还小, 上限形同虚设。
+// effWellKnownPool is the capacity of the target site candidate pool: 4000 by default (the same as before);
+// it grows along with a raised adoption cap, otherwise the pool would be smaller than the cap and the cap
+// would be useless.
 func (c *Crawler) effWellKnownPool() int {
 	n := c.effSitemapEntries() * wellKnownPoolFactor
 	if n > wellKnownPoolCeiling {
@@ -326,7 +360,8 @@ func (c *Crawler) effWellKnownPool() int {
 	return n
 }
 
-// effHostEntries 是每个已发现主机采纳入口数的生效值 (未计每主机页数一半的压制)。
+// effHostEntries is the number of entries adopted per discovered host that is in effect (not counting the
+// hold-down by half of the per-host page count).
 func (c *Crawler) effHostEntries() int {
 	if c.caps.hostEntries > 0 {
 		return c.caps.hostEntries
@@ -334,15 +369,17 @@ func (c *Crawler) effHostEntries() int {
 	return maxDiscoveredSeedsPerOrigin
 }
 
-// effHostTotal 是已发现主机合计采纳入口数的生效值 (已计请求预算的压制)。
+// effHostTotal is the total number of entries adopted across discovered hosts that is in effect (the
+// hold-down by the request budget is already counted).
 func (c *Crawler) effHostTotal() int {
 	return hostEntriesTotalFor(c.cfg.MaxRequests, c.caps.hostTotal)
 }
 
-// ---- 撞顶时的建议 ----
+// ---- suggestions when a cap is reached ----
 
-// CapAdvice 返回"哪个可调上限卡住了、建议调到多少"。没有任何可调上限撞顶时返回 nil。
-// 全是已有计数的换算, 不发请求、不改变抓取结果。
+// CapAdvice returns "which adjustable cap got stuck and what it is suggested to be raised to". It returns
+// nil when no adjustable cap was reached at all.
+// It is all arithmetic on counts that already exist: it sends no request and changes no crawl result.
 func (c *Crawler) CapAdvice() *report.CapAdvice {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -359,10 +396,14 @@ func (c *Crawler) CapAdvice() *report.CapAdvice {
 			OverBytes:  a.overBytes,
 			BytesCapMB: maxDeepBytes >> 20,
 		}
-		// 全局配额放宽之后, 被每主机份额挡的那些也会来要名额, 所以按"全部要取的"算。
-		// 不只在全局配额已经挡了人时才算: 全局配额刚好用满、只有每主机份额挡了人的时候,
-		// 单把每主机份额调大会去吃全局名额, 排在后面的主机反而被挤掉 (默认取得到的取不到了)。
-		// 所以只要"已放行 + 没轮到的"超出全局配额, 就连全局配额的建议一起给。
+		// Once the global quota is relaxed, the ones held back by the per-host share will come asking for
+		// slots too, so the computation goes by "everything that wants to be fetched".
+		// It is not computed only when the global quota has already held someone back: when the global
+		// quota is exactly used up and only the per-host share held someone back, raising the per-host
+		// share on its own eats into the global slots and the hosts further down the queue get squeezed
+		// out instead (what was fetched by default is no longer fetched).
+		// So as soon as "already allowed + those that never got its turn" exceeds the global quota, the
+		// suggestion for the global quota is given along with it.
 		if a.overGlobal > 0 || (a.overHost > 0 && a.used+a.overUnion > d.Limit) {
 			d.NeedGlobal = min(a.used+a.overUnion, MaxDeepFetchesOpt)
 			d.MaxEffectiveGlobal = deepFetchesCeiling(c.cfg.MaxRequests)
@@ -395,19 +436,24 @@ func (c *Crawler) CapAdvice() *report.CapAdvice {
 		if c.wk.HostQuotaDropped > 0 {
 			h.NeedPerHost = min(c.wk.HostQuotaNeed, MaxHostEntriesOpt)
 			if pph := c.MaxPagesPerHost; pph > 0 {
-				// 每主机入口数最多占每主机页数的一半: 想要的比这个大, 单调 --host-entries 不会全部生效。
+				// per-host entries take at most half of the per-host page count: if more than that is
+				// wanted, raising --host-entries alone will not make all of it take effect.
 				h.MaxEffectivePerHost = pph / 2
 				if pph/2 <= c.wk.HostQuota {
-					h.PerHostBoundByPages = true // 已经顶在页数的一半上了: 调 --host-entries 一点用也没有
+					h.PerHostBoundByPages = true // already held at half of the page count: raising --host-entries is of no use at all
 				}
 			}
 		}
-		// 合计需求按"每主机调到建议值之后"重算 (wellknown.go 的 HostNeedTotal)。每主机上限一调大,
-		// 只按当前上限算出来的合计就不够了; 没有主机被合计上限挡过时, 也要在调大每主机会让合计撞顶时提醒。
+		// The total need is recomputed "after each host is raised to the suggested value" (HostNeedTotal
+		// in wellknown.go). As soon as the per-host cap is raised, the total worked out from the current
+		// cap alone is no longer enough; even when no host was ever held back by the total cap, a warning
+		// is still needed when raising the per-host value would make the total reach its cap.
 		if need := min(c.wk.HostNeedTotal, MaxHostEntriesTotalOpt); need > c.wk.HostTotalCap {
 			if need == DefaultHostEntriesTotal {
-				// 填 300 会被当成"缺省" (网页版没改过的框发来的就是 300), 在预算低于六万时仍是 预算/200:
-				// 建议值正好是 300 时多给 1, 照办才真的生效 (需要 300 个, 给 301 个名额没有坏处)。
+				// Filling in 300 is taken as "default" (a box the web UI never changed sends 300), and
+				// with a budget below sixty thousand it is still budget/200: when the suggested value is
+				// exactly 300, one more is given so that following it really does take effect (300 are
+				// needed, and handing out 301 slots does no harm).
 				need++
 			}
 			h.NeedTotal = need
@@ -424,10 +470,12 @@ func (c *Crawler) CapAdvice() *report.CapAdvice {
 	return &adv
 }
 
-// hostKeepOrder 算"候选不超过它就保持文档顺序"的名额: 默认情形下的每主机名额
-// (DefaultHostEntries, 再被每主机页数的一半压低), 且不高于实际生效的 quota。
-// 未调大 --host-entries 时它恰好等于 quota, 选取逻辑与以前一字不差;
-// 调大之后它仍停在默认名额上, 见 pickRoundRobinKeep 的注释。
+// hostKeepOrder computes the slots for "below that many candidates, document order is kept": the per-host
+// slots in the default case (DefaultHostEntries, then held down by half of the per-host page count), and
+// never above the quota actually in effect.
+// When --host-entries has not been raised it is exactly equal to the quota and the selection logic is word
+// for word the same as before; once raised it still stays at the default slots, see the comment on
+// pickRoundRobinKeep.
 func hostKeepOrder(quota, maxPagesPerHost int) int {
 	base := DefaultHostEntries
 	if maxPagesPerHost > 0 && maxPagesPerHost/2 < base {

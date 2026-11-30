@@ -7,41 +7,43 @@ import (
 	"strings"
 )
 
-// 响应头侦察。
+// Response-header reconnaissance.
 //
-// 补的是一条零成本的通路: 每个响应的头部都已经在手里了, 原先一个字节都没读。
+// What this adds is a zero-cost channel: the headers of every response are already in hand, and
+// previously not a single byte of them was read.
 //
-// 最值钱的是 CSP。站点为了让自己的前端能跑, 必须把它调用的每一个主机
-// 写进 connect-src / script-src / frame-src —— 那是一份应用自己写的、
-// 权威的主机清单, 比任何被动数据源都准。实测 github.com 首页一个响应
-// 就报出 api.github.com、uploads.github.com、collector.github.com、
-// gist.github.com、github.githubassets.com。通配符扫描下这些全在范围内,
-// 而且其中几个在证书透明日志和归档里未必查得到。
+// The most valuable one is the CSP. In order for its own front end to run, a site has to write
+// every host it calls into connect-src / script-src / frame-src -- that is an authoritative
+// host list written by the application itself, more accurate than any passive data source.
+// Measured in practice, a single response from the github.com home page reports
+// api.github.com, uploads.github.com, collector.github.com,
+// gist.github.com, github.githubassets.com. Under a wildcard scan these are all in scope,
+// and several of them are not necessarily findable in certificate transparency logs or in the archives.
 //
-// 一个请求都不用多发。
+// Not one extra request has to be sent.
 
-// linkHeaderRe 取出 Link 头里尖括号中的地址。
+// linkHeaderRe takes the URL inside the angle brackets of a Link header.
 var linkHeaderRe = regexp.MustCompile(`<([^>]{1,600})>`)
 
-// cspSkipDirectives 是取值不是地址的指令。
+// cspSkipDirectives are the directives whose values are not URLs.
 //
-// trusted-types 的取值是策略名 (default dompurify), report-to 的取值是
-// 上报组名 —— 当成主机去访问纯属白费请求。
+// The value of trusted-types is a policy name (default dompurify), the value of report-to is
+// a reporting group name -- visiting them as hosts is nothing but a wasted request.
 var cspSkipDirectives = map[string]bool{
 	"sandbox": true, "report-to": true, "trusted-types": true,
 	"require-trusted-types-for": true, "upgrade-insecure-requests": true,
 	"block-all-mixed-content": true, "plugin-types": true, "referrer": true,
 }
 
-// maxHeaderURLs 是单个响应最多从头部采纳的地址数。
+// maxHeaderURLs is the maximum number of URLs adopted from the headers of a single response.
 //
-// 大站的 CSP 能列出上百个主机, 绝大多数是第三方统计和广告。
-// 作用域检查会把它们全挡掉, 但先截一刀能省掉无谓的解析。
+// A large site's CSP can list hundreds of hosts, the vast majority of them third-party analytics and ads.
+// The scope check blocks all of them, but cutting first saves pointless parsing.
 const maxHeaderURLs = 80
 
-// MineHeaders 从响应头里挖出主机与端点。
+// MineHeaders mines hosts and endpoints out of the response headers.
 //
-// 只做解析和归一, 不做作用域判断 —— 授权范围是爬虫那一层的事。
+// It only parses and normalises, it makes no scope decision -- the authorised range is the business of the crawler layer.
 func MineHeaders(base *url.URL, h http.Header) []string {
 	if base == nil || h == nil {
 		return nil
@@ -68,27 +70,27 @@ func MineHeaders(base *url.URL, h http.Header) []string {
 		}
 	}
 
-	// Link 头挂的是预加载和分页。rel=preload 的样式、脚本、字体不是入口,
-	// 但 rel=alternate / canonical / next / prev 指向的是真页面。
+	// The Link header carries preloads and pagination. The stylesheets, scripts and fonts of rel=preload are not entries,
+	// but what rel=alternate / canonical / next / prev point at are real pages.
 	for _, v := range h.Values("Link") {
 		for _, m := range linkHeaderRe.FindAllStringSubmatch(v, 40) {
 			add(m[1])
 		}
 	}
 
-	// 服务端下发的跳转。前端跟着走, 爬虫不跟就整条路断掉。
+	// A redirect handed down by the server. The front end follows it; if the crawler does not, the whole path breaks off.
 	for _, v := range h.Values("Refresh") {
 		if u := refreshURL(v); u != "" {
 			add(u)
 		}
 	}
 
-	// WordPress 的 xmlrpc 入口直接写在头里, 是个实打实的端点。
+	// WordPress writes its xmlrpc entry straight into the header, and it is a genuine endpoint.
 	for _, v := range h.Values("X-Pingback") {
 		add(v)
 	}
 
-	// 具体的跨源放行方 —— 站点主动承认的合作主机。* 没有信息量。
+	// A specific cross-origin allow-list entry -- a partner host the site admits to itself. * carries no information.
 	for _, v := range h.Values("Access-Control-Allow-Origin") {
 		if v != "*" {
 			add(v)
@@ -97,7 +99,7 @@ func MineHeaders(base *url.URL, h http.Header) []string {
 	return out
 }
 
-// cspSources 从一条 CSP 取值里取出所有像地址的来源。
+// cspSources takes every source that looks like a URL out of one CSP value.
 func cspSources(v string) []string {
 	var out []string
 	for _, part := range strings.Split(v, ";") {
@@ -113,22 +115,22 @@ func cspSources(v string) []string {
 			if strings.HasPrefix(tok, "'") {
 				continue
 			}
-			// data: blob: https: ws: —— 协议白名单, 不是主机
+			// data: blob: https: ws: -- a scheme allow-list, not a host
 			if strings.HasSuffix(tok, ":") {
 				continue
 			}
 			if tok == "*" || tok == "" {
 				continue
 			}
-			// *.example.com 没指名道姓, 但顶级那个域通常是真的, 值得一试。
+			// *.example.com does not name names, but the apex domain is usually real and worth a try.
 			//
-			// 星号可能跟在协议后面 (https://*.example.com), 所以不能只剥开头 ——
-			// 漏掉那种写法会造出一个 "*.example.com" 的假主机名, 解析不了,
-			// 白白浪费一次请求, 而且在日志里看着像个真发现。
+			// The asterisk can follow the scheme (https://*.example.com), so stripping only the beginning is not enough --
+			// missing that form builds a fake hostname "*.example.com" that cannot be resolved,
+			// wastes one request for nothing, and looks like a real finding in the log.
 			tok = strings.Replace(tok, "://*.", "://", 1)
 			tok = strings.TrimPrefix(tok, "*.")
 			if strings.Contains(tok, "*") {
-				continue // 星号在中间的 (a.*.b.com) 拼不出具体主机
+				continue // an asterisk in the middle (a.*.b.com) cannot be assembled into a specific host
 			}
 			out = append(out, tok)
 		}
@@ -136,15 +138,15 @@ func cspSources(v string) []string {
 	return out
 }
 
-// headerURL 把头部里的一个片段归一成绝对地址, 不像地址就返回空串。
+// headerURL normalises one fragment from the headers into an absolute URL, and returns an empty string if it does not look like a URL.
 func headerURL(base *url.URL, raw string) string {
-	sameOrigin := base.Scheme + "://" + strings.ToLower(base.Host) // 主机名不分大小写, 两边都折小写再比
+	sameOrigin := base.Scheme + "://" + strings.ToLower(base.Host) // hostnames are case-insensitive, lowercase both sides before comparing
 	raw = strings.TrimSpace(raw)
 	if raw == "" || len(raw) > 700 {
 		return ""
 	}
-	// 头部里的裸主机没有协议, 补一个才解析得动。
-	// 跟着页面自己的协议走 —— 站点上了 HTTPS, 它的兄弟主机通常也是。
+	// A bare host in the headers has no scheme, one has to be added before it can be parsed.
+	// Follow the page's own scheme -- if the site is on HTTPS, its sibling hosts usually are too.
 	if !strings.Contains(raw, "//") && !strings.HasPrefix(raw, "/") {
 		raw = base.Scheme + "://" + raw
 	}
@@ -156,12 +158,12 @@ func headerURL(base *url.URL, raw string) string {
 	if err != nil || u.Host == "" {
 		return ""
 	}
-	// 主机名得像个主机名。CSP 里混着策略名 (default dompurify) 和哈希,
-	// 这道检查是把它们挡在外面的那一道 —— 但只对"换了主机"的片段做。
+	// A hostname has to look like a hostname. The CSP mixes in policy names (default dompurify) and hashes,
+	// and this check is the one that keeps them out -- but only for fragments where "the host changed".
 	//
-	// 同源路径不必过这一关: report-uri /csp-report 写的是本站的路径,
-	// 主机就是当前这个。一视同仁地查会连本站一起毙掉 —— 实测按 IP 扫描时
-	// 127.0.0.1 的顶级域是 "1", CSP 和 Link 头两条通路整个断掉。
+	// A same-origin path does not have to pass it: report-uri /csp-report writes a path on this very site,
+	// and the host is the current one. Checking everything alike would kill this site off too -- measured in practice, when scanning by IP
+	// the top-level domain of 127.0.0.1 is "1", and both the CSP and the Link header channels break off entirely.
 	if sameOrigin != "" && u.Scheme+"://"+strings.ToLower(u.Host) == sameOrigin {
 		if hasStaticSuffix(u.Path) {
 			return ""

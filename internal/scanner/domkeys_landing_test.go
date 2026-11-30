@@ -15,10 +15,13 @@ import (
 	"github.com/r1s1226/rscan/internal/httpx"
 )
 
-// 302 跳到带大写主机的落点 (IIS / NetBIOS 企业环境常见: http://INTRANET01/…), 页面里的链接都是小写主机。
+// A 302 to a landing page with an upper-case host (common in IIS / NetBIOS enterprise environments:
+// http://INTRANET01/...), while the links inside the page all use the lower-case host.
 //
-// 落点页只在抓取入口折一次小写 (fetchPage 里的 landing), 页面清单和脚本线索的键 (jsParams 等) 用同一个写法;
-// 不统一的话 BuildDOMTargets 会把落点页拆成两个目标 —— DOM 阶段多一次浏览器访问 (BASE 6 个目标, 修复前 7 个)。
+// The landing page is folded to lower case only once, at the crawl entry (the landing in fetchPage),
+// and the page list and the keys of the script clues (jsParams and the like) use that same spelling;
+// if they do not agree, BuildDOMTargets splits the landing page into two targets -- one more browser
+// visit in the DOM stage (BASE has 6 targets, 7 before the fix).
 func TestUpperCaseRedirectLandingIsOneDOMTarget(t *testing.T) {
 	var srv *httptest.Server
 	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -55,27 +58,28 @@ func TestUpperCaseRedirectLandingIsOneDOMTarget(t *testing.T) {
 	}
 	for _, p := range c.Pages() {
 		if strings.Contains(p, "LOCALHOST") {
-			t.Errorf("页面清单里不该留着大写主机的写法: %s", p)
+			t.Errorf("the page list should not keep the upper-case host spelling: %s", p)
 		}
 	}
 	targets := BuildDOMTargets(c.Pages(), c.Points(), c.ScriptParams(), nil)
 	landing := 0
 	for _, tg := range targets {
-		t.Logf("DOM 目标 %s params=%v", tg.URL, tg.Params)
+		t.Logf("DOM target %s params=%v", tg.URL, tg.Params)
 		if strings.Contains(tg.URL, "LOCALHOST") {
-			t.Errorf("DOM 目标里不该有大写主机: %s", tg.URL)
+			t.Errorf("there should be no upper-case host in a DOM target: %s", tg.URL)
 		}
 		if strings.HasSuffix(tg.URL, "/page?x=1") {
 			landing++
 		}
 	}
 	if landing != 1 {
-		t.Errorf("落点页应当只有一个 DOM 目标, 实际 %d", landing)
+		t.Errorf("the landing page should have only one DOM target, got %d", landing)
 	}
 	if len(targets) != 6 {
-		t.Errorf("DOM 目标数应为 6 (与 BASE 一致), 实际 %d", len(targets))
+		t.Errorf("the DOM target count should be 6 (identical to BASE), got %d", len(targets))
 	}
-	// 脚本线索的键同样是小写写法: 落点页挖出的参数 minedname 要落在那一个目标上
+	// The script clue keys are the lower-case spelling too: the parameter minedname mined from the
+	// landing page must land on that one target
 	found := false
 	for _, tg := range targets {
 		if strings.HasSuffix(tg.URL, "/page?x=1") {
@@ -87,6 +91,6 @@ func TestUpperCaseRedirectLandingIsOneDOMTarget(t *testing.T) {
 		}
 	}
 	if !found {
-		t.Errorf("脚本线索 minedname 应当挂在落点页的目标上")
+		t.Errorf("the script clue minedname should hang on the landing page's target")
 	}
 }

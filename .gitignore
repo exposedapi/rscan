@@ -1,5 +1,5 @@
-# ---- 编译产物 ----
-# 二进制一律不进仓库; 带路径前缀的几个是 Linux 下 go build -o 的默认落点。
+# ---- build artifacts ----
+# Binaries never go into the repository; the few with a path prefix are the default output locations of go build -o on Linux.
 *.exe
 *.exe.*
 *.bak
@@ -9,8 +9,8 @@
 /r1scan-fixture
 /tmpcheck
 
-# ---- 扫描输出 ----
-# 扫描结果是目标站点的信息, 不属于这个仓库。
+# ---- scan output ----
+# Scan results are information about the target site, they do not belong in this repository.
 rscan-*.jsonl
 rscan-*.txt
 rscan-*.html
@@ -20,7 +20,7 @@ rscan-current.url
 /engout/
 /out/
 
-# ---- 运行日志与本机状态 ----
+# ---- runtime logs and local machine state ----
 serve*.log
 serve*.err.log
 supervisor.log
@@ -29,18 +29,18 @@ current-url.txt
 last-start.txt
 license.json
 
-# ---- 签发私钥, 绝不能提交 ----
+# ---- signing private keys, must never be committed ----
 .rscan-signing/
 *.key
 *.pem
 
-# ---- 本机工作目录, 不公开 ----
+# ---- local working directories, not public ----
 /backup/
 /pro-license-transaction/
 /bounty-wildcards/
 /service/
 
-# ---- 编辑器与系统 ----
+# ---- editor and system ----
 .idea/
 .vscode/
 *.swp

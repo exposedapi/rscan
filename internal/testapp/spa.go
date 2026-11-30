@@ -8,32 +8,32 @@ import (
 	"strings"
 )
 
-// SPACases 是单页应用侦察用例涉及的入口地址。
+// SPACases are the entry URLs involved in the single-page-application reconnaissance cases.
 //
-// 这三条路径故意都不出现在任何 HTML 链接里, 只能分别通过
-// 前端路由表、惰性分包、source map 还原才能发现。
-// 扫描器报不出其中哪一条, 就说明对应的那条挖掘链路断了。
+// All three paths deliberately appear in no HTML link at all; each can only be found through
+// the front-end routing table, a lazy chunk, or source map recovery respectively.
+// Whichever of them the scanner fails to report shows that the matching mining chain is broken.
 var SPACases = []string{
-	"/spa/profile/1", // 只写在前端路由表里
-	"/spa/hidden",    // 只写在惰性分包里
-	"/spa/frommap",   // 只写在 source map 的原始源码里
+	"/spa/profile/1", // written only in the front-end routing table
+	"/spa/hidden",    // written only in the lazy chunk
+	"/spa/frommap",   // written only in the original source inside the source map
 }
 
-// SPAEntry 是唯一挂在首页上的链接。
+// SPAEntry is the only link hooked up on the home page.
 const SPAEntry = "/spa/"
 
-// registerSPA 挂上一组模拟单页应用的端点。
+// registerSPA hooks up a set of endpoints that simulate a single-page application.
 func registerSPA(mux *http.ServeMux) {
-	// 入口页: 除了一个脚本什么都没有, 跟真实单页应用一样。
+	// entry page: nothing at all but one script, just like a real single-page application.
 	mux.HandleFunc(SPAEntry, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != SPAEntry {
 			http.NotFound(w, r)
 			return
 		}
-		writeHTML(w, page("单页应用", `<div id=app></div><script src="/spa/static/app.js"></script>`))
+		writeHTML(w, page("single-page application", `<div id=app></div><script src="/spa/static/app.js"></script>`))
 	})
 
-	// 入口脚本: 带路由表、一个分包引用、一份 source map 声明。
+	// entry script: carries the routing table, one chunk reference and one source map declaration.
 	mux.HandleFunc("/spa/static/app.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/javascript")
 		fmt.Fprint(w, `var routes=[`+
@@ -44,21 +44,21 @@ func registerSPA(mux *http.ServeMux) {
 			`//# sourceMappingURL=app.js.map`)
 	})
 
-	// 惰性分包: 首页不会加载它, 里面写着另一个入口和它的参数。
+	// lazy chunk: the home page never loads it, and it holds another entry and that entry's parameter.
 	mux.HandleFunc("/spa/static/chunk-lazy.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/javascript")
 		fmt.Fprint(w, `var routes=[{path:"/spa/hidden"}];`+
 			`function q(){return fetch("/spa/hidden?q=" + encodeURIComponent(v))}`)
 	})
 
-	// source map: sourcesContent 里是打包前的原文。
+	// source map: sourcesContent holds the original source from before bundling.
 	mux.HandleFunc("/spa/static/app.js.map", func(w http.ResponseWriter, r *http.Request) {
 		sm := map[string]any{
 			"version": 3,
 			"sources": []string{"webpack:///src/views/FromMap.vue"},
 			"sourcesContent": []string{
 				"export default {\n" +
-					"  // 打包压缩后这些名字全会被改掉, 只有原文里认得出来\n" +
+					"  // after bundling and minifying these names will all be rewritten, only in the original source are they recognisable\n" +
 					"  mounted() {\n" +
 					"    const keyword = new URLSearchParams(location.search).get('kw')\n" +
 					"    fetch('/spa/frommap?kw=' + keyword)\n" +
@@ -71,26 +71,26 @@ func registerSPA(mux *http.ServeMux) {
 		_ = json.NewEncoder(w).Encode(sm)
 	})
 
-	// ---- 上面三条链路各自通向的真实反射点 ----
+	// ---- the real reflection points each of the three chains above leads to ----
 
-	// 路径段反射, 只有先从路由表发现 /spa/profile/:id 才测得到。
+	// path segment reflection, only testable once /spa/profile/:id has first been found in the routing table.
 	mux.HandleFunc("/spa/profile/", func(w http.ResponseWriter, r *http.Request) {
 		id := strings.TrimPrefix(r.URL.Path, "/spa/profile/")
-		writeHTML(w, page("个人页", "<div>用户 "+id+"</div>"))
+		writeHTML(w, page("profile page", "<div>user "+id+"</div>"))
 	})
 
-	// 查询参数反射, 只有先挖到惰性分包才知道有这个入口和这个参数。
+	// query parameter reflection, only once the lazy chunk has first been mined is this entry and this parameter known.
 	mux.HandleFunc("/spa/hidden", func(w http.ResponseWriter, r *http.Request) {
-		writeHTML(w, page("隐藏页", "<div>搜索 "+r.URL.Query().Get("q")+"</div>"))
+		writeHTML(w, page("hidden page", "<div>search "+r.URL.Query().Get("q")+"</div>"))
 	})
 
-	// 查询参数反射, 只有还原 source map 才拿得到 kw 这个名字。
+	// query parameter reflection, only by recovering the source map is the name kw obtained.
 	mux.HandleFunc("/spa/frommap", func(w http.ResponseWriter, r *http.Request) {
-		writeHTML(w, page("来自 source map", "<div>关键词 "+r.URL.Query().Get("kw")+"</div>"))
+		writeHTML(w, page("from the source map", "<div>keyword "+r.URL.Query().Get("kw")+"</div>"))
 	})
 
-	// 转义正确的对照组。
+	// the correctly encoded control group.
 	mux.HandleFunc("/spa/settings", func(w http.ResponseWriter, r *http.Request) {
-		writeHTML(w, page("设置", "<div>标签 "+html.EscapeString(r.URL.Query().Get("tab"))+"</div>"))
+		writeHTML(w, page("settings", "<div>tab "+html.EscapeString(r.URL.Query().Get("tab"))+"</div>"))
 	})
 }

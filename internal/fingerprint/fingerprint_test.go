@@ -6,22 +6,24 @@ import (
 	"testing"
 )
 
-// TestDetectsWSO2FromFaultJSON 覆盖真实案例。
+// TestDetectsWSO2FromFaultJSON covers a real case.
 //
-// 目标主机的根路径返回这段 JSON, 页面上没有任何链接、表单或脚本,
-// 爬虫走到这里就断了。但这段错误结构本身就是证据: 它是 WSO2 的标准输出。
-// 认出产品之后才知道去哪里找入口, 漏洞所在的端点就是这么发现的。
+// The root path of the target host returned this JSON, the page had no link, form or script of
+// any kind, and the crawler stopped dead right there. But this error structure is itself the
+// evidence: it is WSO2's standard output. Only once the product had been recognised did we know
+// where to look for entries, and that is exactly how the endpoint the vulnerability sat on was
+// found.
 func TestDetectsWSO2FromFaultJSON(t *testing.T) {
 	body := `{"fault":{"code":404,"type":"Status report","message":"Not Found",` +
 		`"description":"The requested resource is not available."}}`
 	got := Detect(http.Header{}, body)
 	if _, ok := got["WSO2"]; !ok {
-		t.Fatalf("应当识别出 WSO2, 实际 %v", got)
+		t.Fatalf("should identify WSO2, got %v", got)
 	}
 
 	entries := EntriesFor("WSO2")
 	if len(entries) == 0 {
-		t.Fatal("WSO2 应当有已知入口")
+		t.Fatal("WSO2 should have known entries")
 	}
 	var found *Entry
 	for i := range entries {
@@ -30,7 +32,7 @@ func TestDetectsWSO2FromFaultJSON(t *testing.T) {
 		}
 	}
 	if found == nil {
-		t.Fatal("应当收录 authenticationendpoint/error.do")
+		t.Fatal("authenticationendpoint/error.do should be on record")
 	}
 	hit := false
 	for _, p := range found.Params {
@@ -39,7 +41,7 @@ func TestDetectsWSO2FromFaultJSON(t *testing.T) {
 		}
 	}
 	if !hit {
-		t.Errorf("该入口应当关联 statusMsg 参数, 实际 %v", found.Params)
+		t.Errorf("this entry should be associated with the statusMsg parameter, got %v", found.Params)
 	}
 }
 
@@ -63,7 +65,7 @@ func TestDetectsFromHeaders(t *testing.T) {
 			h.Set(c.header, c.value)
 			got := Detect(h, "")
 			if _, ok := got[c.want]; !ok {
-				t.Errorf("应当识别出 %s, 实际 %v", c.want, got)
+				t.Errorf("should identify %s, got %v", c.want, got)
 			}
 		})
 	}
@@ -73,54 +75,56 @@ func TestDetectsFromCookie(t *testing.T) {
 	h := http.Header{}
 	h.Add("Set-Cookie", "csrftoken=abc123; Path=/")
 	if _, ok := Detect(h, "")["Django"]; !ok {
-		t.Error("csrftoken Cookie 应当识别为 Django")
+		t.Error("a csrftoken Cookie should be identified as Django")
 	}
 }
 
-// TestNoFalsePositiveOnPlainPage 验证普通页面不会被硬套上某个产品。
+// TestNoFalsePositiveOnPlainPage verifies that an ordinary page does not get some product forced
+// onto it.
 //
-// 误判的代价很实在: 一旦认错产品, 就会去请求一批根本不存在的路径,
-// 请求预算白白浪费, 报告里还会出现莫名其妙的端点。
+// The cost of a misjudgement is very real: once the wrong product is recognised, a batch of
+// paths that do not exist at all gets requested, the request budget is wasted for nothing, and
+// baffling endpoints turn up in the report.
 func TestNoFalsePositiveOnPlainPage(t *testing.T) {
-	body := "<html><head><title>公司官网</title></head><body>" +
-		strings.Repeat("<p>一些正常的正文内容, 里面提到了 status 和 error 这些普通词。</p>", 50) +
+	body := "<html><head><title>Company website</title></head><body>" +
+		strings.Repeat("<p>Some perfectly normal body text, which mentions status and error and other such ordinary words.</p>", 50) +
 		"</body></html>"
 	h := http.Header{}
 	h.Set("Server", "nginx")
 	if got := Detect(h, body); len(got) != 0 {
-		t.Errorf("普通页面不应识别出任何产品, 实际 %v", got)
+		t.Errorf("a normal page should not identify any product, got %v", got)
 	}
 }
 
-// TestBodyScanIsBounded 验证只扫正文开头一段。
+// TestBodyScanIsBounded verifies that only the opening stretch of the body is scanned.
 func TestBodyScanIsBounded(t *testing.T) {
 	body := strings.Repeat("x", 200<<10) + "wp-content"
 	if got := Detect(http.Header{}, body); len(got) != 0 {
-		t.Errorf("超出扫描窗口的内容不应参与识别, 实际 %v", got)
+		t.Errorf("content beyond the scan window should not take part in detection, got %v", got)
 	}
 }
 
-// TestEveryTechHasEntries 验证收录的产品都有对应入口。
+// TestEveryTechHasEntries verifies that every product on record has entries to go with it.
 func TestEveryTechHasEntries(t *testing.T) {
 	for _, tech := range KnownTechs() {
 		if len(EntriesFor(tech)) == 0 {
-			t.Errorf("%s 没有任何已知入口, 收录它没有意义", tech)
+			t.Errorf("%s has no known entries at all, there is no point putting it on record", tech)
 		}
 	}
 	if TotalEntries() < 20 {
-		t.Errorf("入口总数偏少: %d", TotalEntries())
+		t.Errorf("the total number of entries is on the low side: %d", TotalEntries())
 	}
 }
 
-// TestEntryPathsAreAbsolute 验证入口路径都是站内绝对路径。
+// TestEntryPathsAreAbsolute verifies that the entry paths are all site-absolute paths.
 func TestEntryPathsAreAbsolute(t *testing.T) {
 	for _, tech := range KnownTechs() {
 		for _, e := range EntriesFor(tech) {
 			if !strings.HasPrefix(e.Path, "/") {
-				t.Errorf("%s 的入口 %q 应当以斜杠开头", tech, e.Path)
+				t.Errorf("the %s entry %q should start with a slash", tech, e.Path)
 			}
 			if strings.Contains(e.Path, "?") {
-				t.Errorf("%s 的入口 %q 不应带查询串, 参数写在 Params 里", tech, e.Path)
+				t.Errorf("the %s entry %q should not carry a query string, parameters go in Params", tech, e.Path)
 			}
 		}
 	}

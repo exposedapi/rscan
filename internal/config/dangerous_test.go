@@ -5,8 +5,8 @@ import (
 	"testing"
 )
 
-// oldIsDangerous 是改动前 IsDangerous 的原样拷贝 (对整条 URL 做子串匹配),
-// 用来和新实现逐条对表。
+// oldIsDangerous is a verbatim copy of IsDangerous from before the change (a substring match
+// against the whole URL), used to cross-check the new implementation item by item.
 func oldIsDangerous(rawURL string) bool {
 	low := strings.ToLower(rawURL)
 	for _, kw := range defaultDangerous {
@@ -37,7 +37,7 @@ func newDangerCfg(t *testing.T, target string) *Config {
 	return cfg
 }
 
-// 主机名带关键字的站点 (dropzone.example.com 里有 drop) 不该整站被当成破坏性链接。
+// A site whose hostname carries a keyword (dropzone.example.com has drop in it) should not have its whole site treated as destructive links.
 func TestIsDangerousIgnoresHostName(t *testing.T) {
 	cfg := newDangerCfg(t, "https://www.dropzone.example.com/")
 	for _, u := range []string{
@@ -57,16 +57,16 @@ func TestIsDangerousIgnoresHostName(t *testing.T) {
 		"HTTPS://DropBox.COM/Home",
 	} {
 		if cfg.IsDangerous(u) {
-			t.Errorf("%s: 只有主机名带关键字, 不该判为破坏性", u)
+			t.Errorf("%s: only the hostname carries a keyword, should not be judged destructive", u)
 		}
 	}
 }
 
-// 路径和查询串上的判定一个都不能松。
+// Not one verdict on the path or the query string may be loosened.
 func TestIsDangerousStillCatchesPathAndQuery(t *testing.T) {
 	cfg := newDangerCfg(t, "https://www.dropzone.example.com/")
 	for _, u := range []string{
-		// 路径
+		// path
 		"https://a.com/logout",
 		"https://a.com/account/delete?id=1",
 		"https://a.com/admin/delete/1",
@@ -78,84 +78,86 @@ func TestIsDangerousStillCatchesPathAndQuery(t *testing.T) {
 		"https://a.com/newsletter/unsubscribe",
 		"https://a.com/cache/purge",
 		"https://a.com/session/destroy",
-		"https://a.com/dropdown/menu",     // 子串匹配就是这么严, 保持不变
-		"https://a.com/exiting",           // 同上
-		"https://a.com/products/backdrop", // 同上
-		// 查询串
+		"https://a.com/dropdown/menu",     // a substring match is just this strict, kept unchanged
+		"https://a.com/exiting",           // same as above
+		"https://a.com/products/backdrop", // same as above
+		// query string
 		"https://a.com/?action=delete",
 		"https://a.com/x?redirect=/logout",
 		"https://a.com/x?a=1&op=remove&b=2",
 		"https://a.com/search?q=how+to+remove+stains",
 		"https://a.com/?utm_campaign=summer_drop",
 		"https://a.com/x?next=https://b.com/logout",
-		// 片段 (单页应用的哈希路由)
+		// fragment (the hash route of a single-page app)
 		"https://a.com/#/logout",
 		"https://a.com/app#!/delete/3",
-		// 主机名和路径都带
+		// hostname and path both carry one
 		"https://www.dropzone.example.com/delete",
 		"https://www.dropzone.example.com/x?action=drop",
 		"https://exit.example.org/logout",
-		// 没有查询串时主机后紧跟关键字
+		// with no query string the keyword comes straight after the host
 		"https://a.com?x=logout",
 		"https://a.com#logout",
-		"http://a.com\\logout", // 反斜杠: 浏览器当成 /logout
-		// 端口后面的路径
+		"http://a.com\\logout", // backslash: a browser treats it as /logout
+		// the path after the port
 		"https://a.com:8443/logout",
 		"http://127.0.0.1:8080/account/delete",
 		"https://[::1]:8080/logout",
 	} {
 		if !cfg.IsDangerous(u) {
-			t.Errorf("%s: 路径/查询串/片段里有关键字, 必须判为破坏性", u)
+			t.Errorf("%s: the path/query string/fragment has a keyword in it, must be judged destructive", u)
 		}
 	}
 }
 
-// 认不清结构的形态一律整串检查, 和改动前一样严。
+// Shapes whose structure cannot be made out are all checked as a whole string, as strict as before the change.
 func TestIsDangerousFallsBackToWholeStringWhenUnsure(t *testing.T) {
 	cfg := newDangerCfg(t, "https://a.com/")
 	for _, u := range []string{
-		"logout",                                    // 没有 scheme://
-		"/logout",                                   // 相对路径
-		"dropzone.example.com/home",                 // 没有 scheme, 无从判断哪段是主机: 整串检查
-		"//dropzone.example.com/home",               // 协议相对写法, 同上
-		"/go?u=http://x.com/ok&drop=1",              // "://" 出现在查询串里, 不是 scheme 分隔
-		"/go?u=http://x.com/logout",                 // 同上
-		"https://user:pw@dropzone.example.com/home", // 带用户信息: 不去猜, 整串检查
-		"https://a.com;logout/",                     // 主机部分有分号
-		"https://a.com:80logout/",                   // 非数字端口
-		"https://a b.com/x drop",                    // 空白
-		"https://[::1/logout",                       // 方括号没闭合
-		"1http://dropzone.example.com/x",            // 不是合法 scheme
-		"https://%64rop.example.com/",               // 百分号编码的主机: 不去猜
-		"https://a.com/x?u=://logout",               // "://" 前面就是路径
-		"data://a.com/x;logout,",                    // 其他 scheme 同样只剥主机, 路径里的关键字照旧命中
-		"http://a.com:8080:9090/x;delete=1",         // 多个冒号
+		"logout",                                    // no scheme://
+		"/logout",                                   // a relative path
+		"dropzone.example.com/home",                 // no scheme, no way to tell which part is the host: check the whole string
+		"//dropzone.example.com/home",               // the protocol-relative form, same as above
+		"/go?u=http://x.com/ok&drop=1",              // "://" appears inside the query string, it is not a scheme separator
+		"/go?u=http://x.com/logout",                 // same as above
+		"https://user:pw@dropzone.example.com/home", // carries user info: do not guess, check the whole string
+		"https://a.com;logout/",                     // the host part has a semicolon
+		"https://a.com:80logout/",                   // a non-numeric port
+		"https://a b.com/x drop",                    // whitespace
+		"https://[::1/logout",                       // the bracket is not closed
+		"1http://dropzone.example.com/x",            // not a valid scheme
+		"https://%64rop.example.com/",               // a percent-encoded host: do not guess
+		"https://a.com/x?u=://logout",               // what comes before "://" is already the path
+		"data://a.com/x;logout,",                    // another scheme also has only its host stripped, a keyword in the path still matches
+		"http://a.com:8080:9090/x;delete=1",         // several colons
 	} {
 		want := oldIsDangerous(u)
 		if got := cfg.IsDangerous(u); got != want {
-			t.Errorf("IsDangerous(%q) = %v, 期望和改动前一致 %v", u, got, want)
+			t.Errorf("IsDangerous(%q) = %v, want identical to before the change %v", u, got, want)
 		}
 	}
 }
 
-// isPlainHostPort 有三条"拿不准就整串检查"的分支, 各自单独钉死:
-// 每一条都是"关键字只出现在主机部分"的写法 —— 一旦有人把其中一条放宽,
-// 这条地址就会因为"主机部分被剥掉了"而从危险变成安全, 破坏性端点禁令就漏了一个口子。
+// isPlainHostPort has three "check the whole string when uncertain" branches, each pinned
+// separately: every one of them is a form where "the keyword appears only in the host part" --
+// as soon as someone relaxes one of them, that URL goes from dangerous to safe because "the host
+// part was stripped off", and the destructive-endpoint ban springs a leak.
 //
-//	authority 里有 '@' 但没有冒号   http://logout@a.com/x     (用户信息, 不去猜哪段是主机)
-//	authority 里有 '%'              http://exit%2eorg/         (百分号编码的主机, 不去猜)
-//	'[' 没有闭合                    http://[exit/x             (IPv6 写法残缺)
+//	'@' in the authority but no colon   http://logout@a.com/x   (user info, do not guess which part is the host)
+//	'%' in the authority                http://exit%2eorg/      (a percent-encoded host, do not guess)
+//	'[' not closed                      http://[exit/x          (a truncated IPv6 form)
 //
-// 已有的 "https://user:pw@dropzone.example.com/home"、"https://%64rop.example.com/"、
-// "https://[::1/logout" 三条关键字要么在路径里、要么带冒号, 放宽这三条分支它们照样能过,
-// 所以拦不住这三种改法。
+// In the three existing URLs "https://user:pw@dropzone.example.com/home",
+// "https://%64rop.example.com/" and "https://[::1/logout" the keyword is either in the path or
+// comes with a colon, so relaxing these three branches would still let them pass, which means they
+// cannot catch these three ways of changing the code.
 func TestIsDangerousKeepsWholeStringForOddAuthorities(t *testing.T) {
 	cfg := newDangerCfg(t, "https://a.com/")
 	for _, u := range []string{
 		"http://logout@a.com/x",
 		"http://exit%2eorg/",
 		"http://[exit/x",
-		// 同一分支的变体: 关键字换个位置、换个 scheme、带路径或查询串
+		// variants of the same branch: the keyword in another position, another scheme, with a path or a query string
 		"https://drop@a.com/",
 		"https://user@remove.example.com/home",
 		"ftp://delete%2eexample.com/",
@@ -164,17 +166,18 @@ func TestIsDangerousKeepsWholeStringForOddAuthorities(t *testing.T) {
 		"https://[purge?x=1",
 	} {
 		if !cfg.IsDangerous(u) {
-			t.Errorf("%s: 主机部分认不清, 必须整串检查, 关键字在其中就该判为破坏性", u)
+			t.Errorf("%s: the host part cannot be made out, the whole string must be checked, and a keyword inside it should be judged destructive", u)
 		}
 		if got := withoutHost(u); got != u {
-			t.Errorf("withoutHost(%q) = %q, 主机部分不寻常时必须原样返回整串", u, got)
+			t.Errorf("withoutHost(%q) = %q, an unusual host part must return the whole string unchanged", u, got)
 		}
 		if got, want := cfg.IsDangerous(u), oldIsDangerous(u); got != want {
-			t.Errorf("IsDangerous(%q) = %v, 期望和改动前一致 %v", u, got, want)
+			t.Errorf("IsDangerous(%q) = %v, want identical to before the change %v", u, got, want)
 		}
 	}
-	// 对照: 同样的形状, 换成寻常主机、关键字不在别处, 照旧安全 —— 说明上面的判定来自
-	// "认不清就整串检查", 不是这些形状本身被一概判危险。
+	// control: the same shapes with an ordinary host and no keyword anywhere else are still safe -- which shows the
+	// verdicts above come from "check the whole string when it cannot be made out", not from these shapes themselves
+	// being judged dangerous across the board.
 	for _, u := range []string{
 		"http://a.com/x",
 		"http://a.com:8080/x",
@@ -182,18 +185,22 @@ func TestIsDangerousKeepsWholeStringForOddAuthorities(t *testing.T) {
 		"http://[2001:db8::1]:8443/x",
 	} {
 		if cfg.IsDangerous(u) {
-			t.Errorf("%s: 寻常的主机、路径里没有关键字, 不该判为破坏性", u)
+			t.Errorf("%s: an ordinary host and no keyword in the path, should not be judged destructive", u)
 		}
 	}
 }
 
-// 对表: 在一大批 主机 x 路径 x 查询串 x 片段 的组合上比新旧两个实现,
-// 证明唯一的行为差异是"主机名不再计入"。
+// Cross-check: compare the old and the new implementation over a large batch of
+// host x path x query string x fragment combinations, proving the only behavioural difference is
+// "the hostname no longer counts".
 //
-// 三条断言:
-//  1. 新实现的结果恰好等于"路径+查询串+片段里有没有关键字" (按构造已知);
-//  2. 新实现绝不会把改动前判为安全的 URL 判成危险 (只放开, 不收紧);
-//  3. 新旧结果不同的每一条, 都是"主机名带关键字, 而路径+查询串+片段里没有"。
+// Three assertions:
+//  1. the new implementation's result is exactly "whether the path+query string+fragment has a
+//     keyword" (known by construction);
+//  2. the new implementation never judges a URL dangerous that was judged safe before the change
+//     (only relax, never tighten);
+//  3. every URL on which old and new differ is one where "the hostname carries a keyword while the
+//     path+query string+fragment does not".
 func TestIsDangerousBeforeAfterTable(t *testing.T) {
 	cfg := newDangerCfg(t, "https://a.com/")
 
@@ -236,15 +243,15 @@ func TestIsDangerousBeforeAfterTable(t *testing.T) {
 						got, old := cfg.IsDangerous(u), oldIsDangerous(u)
 
 						if got != wantNew {
-							t.Fatalf("IsDangerous(%q) = %v, 路径+查询串+片段里有关键字=%v", u, got, wantNew)
+							t.Fatalf("IsDangerous(%q) = %v, the path+query string+fragment has a keyword=%v", u, got, wantNew)
 						}
 						if got && !old {
-							t.Fatalf("IsDangerous(%q): 改动前是安全的, 现在变危险了 —— 只允许放开, 不许收紧", u)
+							t.Fatalf("IsDangerous(%q): it was safe before the change and has turned dangerous now -- only relaxing is allowed, tightening is not", u)
 						}
 						if got != old {
 							flipped++
 							if !hasKeyword(h) || hasKeyword(rest) {
-								t.Fatalf("IsDangerous(%q): 新旧不同, 但不是\"只有主机名带关键字\"", u)
+								t.Fatalf("IsDangerous(%q): old and new differ, but not because \"only the hostname carries a keyword\"", u)
 							}
 							for _, kw := range defaultDangerous {
 								if strings.Contains(strings.ToLower(h), kw) {
@@ -259,20 +266,20 @@ func TestIsDangerousBeforeAfterTable(t *testing.T) {
 		}
 	}
 	if flipped == 0 {
-		t.Fatal("一条差异都没有: 对表的语料没有覆盖到主机名带关键字的情形")
+		t.Fatal("not a single difference: the cross-check corpus does not cover the case of a hostname carrying a keyword")
 	}
-	t.Logf("对表 %d 条 URL: 新旧不同 %d 条, 全部是\"仅主机名带关键字\"; 按关键字: %v", total, flipped, byKw)
+	t.Logf("cross-checked %d URLs: old and new differ on %d, all of them \"only the hostname carries a keyword\"; by keyword: %v", total, flipped, byKw)
 }
 
-// 关键字表本身没被动过: 它是破坏性端点禁令的全部内容。
+// The keyword table itself was never touched: it is the entire content of the destructive-endpoint ban.
 func TestDefaultDangerousKeywordsUnchanged(t *testing.T) {
 	want := "logout,signout,sign-out,log-out,exit,delete,remove,destroy,drop,purge,reset-password,deactivate,unsubscribe"
 	if got := strings.Join(defaultDangerous, ","); got != want {
-		t.Errorf("默认危险关键字变了:\n got %s\nwant %s", got, want)
+		t.Errorf("the default dangerous keywords changed:\n got %s\nwant %s", got, want)
 	}
 }
 
-// 逐条列出 withoutHost 的输出, 便于一眼看出切在哪里。
+// List the output of withoutHost item by item, so that where the cut falls can be seen at a glance.
 func TestWithoutHost(t *testing.T) {
 	for in, want := range map[string]string{
 		"https://a.com/x?y=1#z":       "/x?y=1#z",
@@ -293,7 +300,7 @@ func TestWithoutHost(t *testing.T) {
 		"https://a.com:x/p":           "https://a.com:x/p",
 	} {
 		if got := withoutHost(in); got != want {
-			t.Errorf("withoutHost(%q) = %q, 期望 %q", in, got, want)
+			t.Errorf("withoutHost(%q) = %q, want %q", in, got, want)
 		}
 	}
 }

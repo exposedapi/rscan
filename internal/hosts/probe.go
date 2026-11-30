@@ -1,9 +1,12 @@
-// Package hosts 探测一批主机名的存活情况, 为通配符扫描筛出真正值得扫的目标。
+// Package hosts probes whether a batch of hostnames is alive, sifting out the targets
+// really worth scanning for a wildcard scan.
 //
-// 子域发现能一次交出成百上千个名字, 但其中能用的往往只有一小部分:
-// 有的根本不解析, 有的指向内网地址从外面够不着, 更多的是几十个域名
-// 共用同一个停放页或者一起跳到 www。不筛就直接开扫, 预算会全花在
-// 重复和无效的目标上, 真正有内容的那几个反而轮不到。
+// Subdomain discovery can hand over hundreds or thousands of names at once, but only a
+// small part of them is usually usable: some do not resolve at all, some point at a
+// private address that cannot be reached from outside, and more often dozens of domains
+// share the same parking page or all redirect to www. Start scanning without sifting and
+// the budget is spent entirely on duplicate and dead targets, while the few that really
+// have content never get their turn.
 package hosts
 
 import (
@@ -23,40 +26,40 @@ import (
 	"github.com/r1s1226/rscan/internal/block"
 )
 
-// Host 是一个主机的探测结果。
+// Host is the probe result for one host.
 type Host struct {
-	Name    string // 主机名
-	BaseURL string // 可用的基地址, https 优先
+	Name    string // hostname
+	BaseURL string // the usable base URL, https preferred
 	Status  int
 	Title   string
 	Server  string
 	Size    int
 	IP      string
 	Alive   bool
-	Reason  string // 不可用时说明原因
-	Private bool   // 解析到内网地址
-	Blocked bool   // 被防护设备拦下
-	// Fingerprint 用来归并内容相同的主机。
+	Reason  string // explains the reason when it is unusable
+	Private bool   // resolved to a private address
+	Blocked bool   // blocked by the WAF
+	// Fingerprint is used to merge hosts whose content is identical.
 	Fingerprint string
-	// SameAs 非空时表示这台主机与该主机内容一致, 已被归并。
+	// SameAs, when non-empty, means this host has content identical to that host and has been merged.
 	SameAs string
 }
 
-// Prober 并发探测主机存活。
+// Prober probes host liveness concurrently.
 type Prober struct {
 	Timeout     time.Duration
 	Concurrency int
 	UserAgent   string
 	Headers     map[string]string
-	// AllowPrivate 为真时, 解析到内网地址的主机也照常探测。
-	// 在企业内网里扫描时需要打开。
+	// AllowPrivate, when true, probes hosts that resolve to a private address as usual.
+	// It needs to be switched on when scanning inside a corporate intranet.
 	AllowPrivate bool
 	Log          func(format string, args ...any)
 }
 
 const maxProbeBody = 256 << 10
 
-// New 构造探测器。
+// New constructs the prober.
 func New() *Prober {
 	return &Prober{
 		Timeout:     12 * time.Second,
@@ -65,7 +68,7 @@ func New() *Prober {
 	}
 }
 
-// Probe 并发探测一批主机名。
+// Probe probes a batch of hostnames concurrently.
 func (p *Prober) Probe(ctx context.Context, names []string) []Host {
 	conc := p.Concurrency
 	if conc < 1 {
@@ -97,7 +100,7 @@ func (p *Prober) Probe(ctx context.Context, names []string) []Host {
 			n := done
 			mu.Unlock()
 			if n%25 == 0 {
-				p.Log("  已探测 %d/%d", n, len(names))
+				p.Log("  probed %d/%d", n, len(names))
 			}
 		}(i, name)
 	}
@@ -113,7 +116,7 @@ func (p *Prober) newClient() *http.Client {
 			Proxy:               http.ProxyFromEnvironment,
 			DialContext:         (&net.Dialer{Timeout: 6 * time.Second}).DialContext,
 			TLSHandshakeTimeout: 6 * time.Second,
-			// 子域常用自签或过期证书, 探测阶段不因此放弃
+			// subdomains commonly use a self-signed or expired certificate, the probe stage does not give up over that
 			TLSClientConfig:     &tls.Config{InsecureSkipVerify: true},
 			MaxIdleConnsPerHost: 2,
 			DisableKeepAlives:   true,
@@ -127,21 +130,22 @@ func (p *Prober) newClient() *http.Client {
 	}
 }
 
-// probeOne 探测单个主机: 先看能不能解析, 再试 https 和 http。
+// probeOne probes a single host: first see whether it resolves, then try https and http.
 func (p *Prober) probeOne(ctx context.Context, client *http.Client, name string) Host {
 	h := Host{Name: name}
 
 	ips, err := net.DefaultResolver.LookupIPAddr(ctx, name)
 	if err != nil || len(ips) == 0 {
-		h.Reason = "域名无法解析"
+		h.Reason = "the domain cannot be resolved"
 		return h
 	}
 	h.IP = ips[0].IP.String()
 	h.Private = isPrivate(ips[0].IP)
 	if h.Private && !p.AllowPrivate {
-		// 内网地址从外部网络够不着。扫描器在公网侧跑时, 对它发请求
-		// 只会一路超时, 白白消耗时间。
-		h.Reason = fmt.Sprintf("解析到内网地址 %s", h.IP)
+		// A private address cannot be reached from an external network. When the scanner
+		// runs on the public side, requests sent to it only time out all the way through,
+		// burning time for nothing.
+		h.Reason = fmt.Sprintf("resolved to the private address %s", h.IP)
 		return h
 	}
 
@@ -161,7 +165,7 @@ func (p *Prober) probeOne(ctx context.Context, client *http.Client, name string)
 		h.Reason = ""
 		if block.LooksHTTP(st, body) {
 			h.Blocked = true
-			h.Reason = "被防护设备拦截"
+			h.Reason = "blocked by the WAF"
 		}
 		h.Fingerprint = fingerprint(st, title, server, size)
 		return h
@@ -192,22 +196,24 @@ func (p *Prober) fetch(ctx context.Context, client *http.Client, base string) (i
 	return resp.StatusCode, block.ExtractTitle(body), resp.Header.Get("Server"), len(b), body, nil
 }
 
-// fingerprint 生成用于归并的内容指纹。
+// fingerprint builds the content fingerprint used for merging.
 //
-// 体积取百字节粒度: 同一个停放页在不同主机上往往只差几个字节
-// (域名回显、时间戳), 精确比对会把它们当成不同内容。
+// The size is taken at hundred-byte granularity: the same parking page on different hosts
+// often differs by only a few bytes (the domain reflected back, a timestamp), and an exact
+// comparison would treat them as different content.
 func fingerprint(status int, title, server string, size int) string {
 	sum := sha256.Sum256([]byte(fmt.Sprintf("%d|%s|%s|%d", status, title, server, size/100)))
 	return hex.EncodeToString(sum[:8])
 }
 
-// dedupeByContent 把内容一致的主机归并, 只保留一个代表。
+// dedupeByContent merges the hosts whose content is identical, keeping only one representative.
 //
-// 几十个子域共用一个停放页、或者一起跳到 www, 是很常见的情况。
-// 每个都完整扫一遍纯属浪费 —— 它们背后是同一套代码。
+// Dozens of subdomains sharing one parking page, or all redirecting to www, is a very
+// common situation. Scanning every one of them in full is pure waste -- the same set of
+// code sits behind them all.
 func dedupeByContent(in []Host) []Host {
 	rep := map[string]string{}
-	// 按名字排序后再定代表, 保证同一批输入每次得到相同结果
+	// pick the representative only after sorting by name, so the same batch of input gives the same result every time
 	idx := make([]int, len(in))
 	for i := range idx {
 		idx[i] = i
@@ -228,7 +234,7 @@ func dedupeByContent(in []Host) []Host {
 	return in
 }
 
-// Scannable 从探测结果里挑出值得扫描的主机。
+// Scannable picks the hosts worth scanning out of the probe results.
 func Scannable(in []Host) []Host {
 	var out []Host
 	for _, h := range in {
@@ -239,7 +245,7 @@ func Scannable(in []Host) []Host {
 	return out
 }
 
-// Summary 统计探测结果, 用于向使用者交代。
+// Summary tallies the probe results, to account for them to the user.
 func Summary(in []Host) (alive, dup, dead, private, blocked int) {
 	for _, h := range in {
 		switch {
@@ -267,13 +273,13 @@ func shortErr(err error) string {
 	s := err.Error()
 	switch {
 	case strings.Contains(s, "timeout"), strings.Contains(s, "deadline"):
-		return "连接超时"
+		return "connect or response timeout"
 	case strings.Contains(s, "refused"):
-		return "连接被拒绝"
+		return "connection refused"
 	case strings.Contains(s, "no such host"):
-		return "域名无法解析"
+		return "the domain cannot be resolved"
 	case strings.Contains(s, "certificate"):
-		return "证书错误"
+		return "certificate error"
 	}
 	if len(s) > 60 {
 		s = s[:60]

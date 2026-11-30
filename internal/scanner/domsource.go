@@ -11,58 +11,61 @@ import (
 	"github.com/r1s1226/rscan/internal/verify"
 )
 
-// DOMTarget 是一个待做 DOM 检测的页面, 以及该页面上值得尝试的参数名。
+// DOMTarget is a page waiting for DOM detection, together with the parameter names worth
+// trying on that page.
 type DOMTarget struct {
 	URL    string
 	Params []string
-	// MsgShapes 是照着这个页面自己的 message 处理器拼出的消息。
+	// MsgShapes are messages built to match this page's own message handlers.
 	//
-	// 为空时只投通用形状。有值时额外投这几条 —— 它们是唯一可能
-	// 走进"先校验结构再干活"那类处理器的写法。
+	// When empty, only the generic shapes are delivered. When set, these are delivered as
+	// well -- they are the only form that can possibly get into the kind of handler that
+	// "checks the structure first, then does the work".
 	MsgShapes []map[string]string
 }
 
-// slotKind 描述"把一个值放进页面"的具体方式。
+// slotKind describes the concrete way of "putting a value into the page".
 type slotKind int
 
 const (
-	// slotFragmentWhole 整个片段就是值: #VALUE
+	// slotFragmentWhole the whole fragment is the value: #VALUE
 	slotFragmentWhole slotKind = iota
-	// slotFragmentQuery 片段里装着查询串: #?name=VALUE
+	// slotFragmentQuery the fragment holds a query string: #?name=VALUE
 	//
-	// 这种写法在 Drupal 的 facets、各类前端路由里非常普遍。
-	// 片段不会随 HTTP 请求发给服务端, 所以服务端日志里查不到,
-	// 纯服务端的扫描器也完全看不见, 只能在浏览器里测。
+	// This form is extremely common in Drupal facets, and in front-end routers of every kind.
+	// The fragment is not sent to the server with the HTTP request, so it cannot be found in
+	// the server log, a purely server-side scanner cannot see it at all either, and it can
+	// only be tested in a browser.
 	slotFragmentQuery
-	// slotFragmentBare 片段里是裸的键值对: #name=VALUE
+	// slotFragmentBare the fragment holds a bare key-value pair: #name=VALUE
 	slotFragmentBare
-	// slotQuery 真实查询串: ?name=VALUE, 测的是前端脚本读取它的路径
+	// slotQuery a real query string: ?name=VALUE, what is tested is the path by which the front-end script reads it
 	slotQuery
 
-	// ---- 以下不在 URL 里, 必须在页面脚本跑起来之前先布置好 ----
+	// ---- the following are not in the URL, they must be set up before the page scripts start running ----
 
-	// slotWindowName window.name。跨页面保留, 是最经典的可控输入,
-	// 攻击者可以在自己的页面上设好再跳转过来。
+	// slotWindowName window.name. Preserved across pages, the most classic controllable
+	// input: the attacker can set it on their own page and then navigate over.
 	slotWindowName
-	// slotReferrer document.referrer。来源页面的地址, 攻击者完全可控。
+	// slotReferrer document.referrer. The URL of the referring page, fully controllable by the attacker.
 	slotReferrer
-	// slotPostMessage 通过 postMessage 投递。跨窗口通信的处理器
-	// 经常直接把收到的数据塞进 innerHTML。
+	// slotPostMessage delivered through postMessage. Handlers for cross-window communication
+	// often stuff the data they receive straight into innerHTML.
 	slotPostMessage
-	// slotStorage localStorage 与 sessionStorage。
+	// slotStorage localStorage and sessionStorage.
 	slotStorage
-	// slotCookie document.cookie。
+	// slotCookie document.cookie.
 	slotCookie
 )
 
-// slot 是一个具体的注入位置。
+// slot is one concrete injection position.
 type slot struct {
 	kind  slotKind
 	param string
 	taint string
 }
 
-// Label 返回用于报告展示的数据源名称。
+// Label returns the data-source name used for display in the report.
 func (s slot) Label() string {
 	switch s.kind {
 	case slotFragmentWhole:
@@ -87,7 +90,7 @@ func (s slot) Label() string {
 	return "unknown"
 }
 
-// IsURL 表示这个位置的值通过 URL 传入。
+// IsURL says the value for this position comes in through the URL.
 func (s slot) IsURL() bool {
 	switch s.kind {
 	case slotFragmentWhole, slotFragmentQuery, slotFragmentBare, slotQuery:
@@ -96,13 +99,14 @@ func (s slot) IsURL() bool {
 	return false
 }
 
-// IsFragment 表示该位置位于 URL 片段中。
+// IsFragment says this position sits in the URL fragment.
 //
-// 片段有个特别之处: 它根本不参与 HTTP 请求, 服务端看不到也拦不住。
-// 非 URL 的输入源同样不经过服务端, 一并归入这一类。
+// The fragment has one special property: it takes no part in the HTTP request at all, the
+// server neither sees it nor can block it. The non-URL input sources do not go through the
+// server either, so they are grouped into this same class.
 func (s slot) IsFragment() bool { return s.kind != slotQuery }
 
-// stripFragment 去掉 URL 上已有的片段。
+// stripFragment removes the fragment already on the URL.
 func stripFragment(raw string) string {
 	if i := strings.IndexByte(raw, '#'); i >= 0 {
 		return raw[:i]
@@ -110,11 +114,12 @@ func stripFragment(raw string) string {
 	return raw
 }
 
-// buildSlots 为一个页面规划出全部待测位置。
+// buildSlots plans out every position to be tested on one page.
 //
-// 所有污点共享同一个随机前缀, 只在末尾用不同后缀区分。
-// 浏览器里的钩子按前缀判断"这是不是我们的数据", Go 这边再按完整污点
-// 反查具体是哪个参数。一个前缀同时满足两边的需要。
+// All taints share the same random prefix and are told apart only by a different suffix at
+// the end. The hook inside the browser decides "is this our data" by the prefix, and the Go
+// side then looks up which parameter it was by the full taint. One prefix serves the needs of
+// both sides at once.
 func buildSlots(t DOMTarget, prefix string, maxParams int) []slot {
 	names := dedupeNames(t.URL, t.Params, maxParams)
 
@@ -132,7 +137,8 @@ func buildSlots(t DOMTarget, prefix string, maxParams int) []slot {
 			slot{kind: slotQuery, param: n, taint: next()},
 		)
 	}
-	// 非 URL 的输入源各占一个位置。它们与参数名无关, 每个页面一份就够。
+	// Each non-URL input source takes one position. They have nothing to do with parameter
+	// names, so one per page is enough.
 	for _, k := range []slotKind{
 		slotWindowName, slotReferrer, slotPostMessage, slotStorage, slotCookie,
 	} {
@@ -141,7 +147,7 @@ func buildSlots(t DOMTarget, prefix string, maxParams int) []slot {
 	return slots
 }
 
-// NonURLSlots 返回需要在页面脚本之前布置的位置。
+// NonURLSlots returns the positions that must be set up before the page scripts run.
 func NonURLSlots(slots []slot) []slot {
 	var out []slot
 	for _, s := range slots {
@@ -152,7 +158,7 @@ func NonURLSlots(slots []slot) []slot {
 	return out
 }
 
-// SourceTaintsFor 把非 URL 位置整理成浏览器需要的布置指令。
+// SourceTaintsFor turns the non-URL positions into the setup instructions the browser needs.
 func SourceTaintsFor(slots []slot) verify.SourceTaints {
 	var st verify.SourceTaints
 	for _, s := range slots {
@@ -172,7 +178,7 @@ func SourceTaintsFor(slots []slot) verify.SourceTaints {
 	return st
 }
 
-// SourceTaintsWithPayload 把某个非 URL 位置换成真实载荷, 其余留空。
+// SourceTaintsWithPayload replaces one non-URL position with the real payload and leaves the rest empty.
 func SourceTaintsWithPayload(s slot, value string) verify.SourceTaints {
 	var st verify.SourceTaints
 	switch s.kind {
@@ -190,21 +196,26 @@ func SourceTaintsWithPayload(s slot, value string) verify.SourceTaints {
 	return st
 }
 
-// taintSuffix 生成定长的纯字母后缀。
+// taintSuffix generates a fixed-length, letters-only suffix.
 //
-// 定长是必须的。后缀变长时, 前缀+"a" 会成为 前缀+"aa" 的前缀,
-// 而归因用的是子串匹配, 于是第 27 个槽位一出现, 前面的槽位就开始互相串。
-// 这个坑在槽位少于 26 个时完全看不出来, 一加输入源立刻暴露。
+// The fixed length is mandatory. When the suffix grows longer, prefix+"a" becomes prefix+"aa"'s
+// prefix, while attribution works by substring matching, so the moment the 27th slot appears
+// the slots before it start getting mixed up with one another.
+// This trap is completely invisible while there are fewer than 26 slots, and is exposed the
+// instant one input source is added.
 //
-// 纯字母保证污点整体只含字母数字, 一定能原样穿过任何编码器活着回来。
+// Letters only guarantees the taint as a whole contains nothing but letters and digits, so it
+// is certain to pass through any encoder unchanged and come back alive.
 func taintSuffix(i int) string {
 	const letters = "abcdefghijklmnopqrstuvwxyz"
 	n := len(letters)
 	return string(letters[(i/n)%n]) + string(letters[i%n])
 }
 
-// dedupeNames 合并页面自身的查询参数、外部传入的候选参数和通用参数名。
-// 页面自身的参数优先级最高, 通用参数只用来填满剩余额度。
+// dedupeNames merges the page's own query parameters, the candidate parameters handed in from
+// outside, and the generic parameter names.
+// The page's own parameters have the highest priority, the generic ones are only used to fill
+// up the remaining quota.
 func dedupeNames(rawURL string, extra []string, limit int) []string {
 	seen := map[string]bool{}
 	var out []string
@@ -236,8 +247,8 @@ func dedupeNames(rawURL string, extra []string, limit int) []string {
 	return out
 }
 
-// commonFragmentParams 是前端脚本最常从 URL 里读取的参数名。
-// 页面自身没有暴露参数时, 用它们来兜底。
+// commonFragmentParams are the parameter names front-end scripts most often read from the URL.
+// When the page itself exposes no parameter, they serve as the fallback.
 var commonFragmentParams = []string{
 	"q", "s", "search", "query", "keyword", "keywords", "term", "text",
 	"id", "name", "title", "msg", "message", "error", "lang", "locale",
@@ -245,10 +256,11 @@ var commonFragmentParams = []string{
 	"page", "tab", "view", "filter", "category", "path", "section", "data",
 }
 
-// FragmentSlots 和 QuerySlots 把待测位置按是否进入片段分成两组。
+// FragmentSlots and QuerySlots split the positions to be tested into two groups, by whether
+// they go into the fragment.
 func FragmentSlots(slots []slot) []slot { return filterSlots(slots, true) }
 
-// QuerySlots 返回需要写进查询串的位置。
+// QuerySlots returns the positions that have to be written into the query string.
 func QuerySlots(slots []slot) []slot { return filterSlots(slots, false) }
 
 func filterSlots(slots []slot, frag bool) []slot {
@@ -264,14 +276,15 @@ func filterSlots(slots []slot, frag bool) []slot {
 	return out
 }
 
-// FragmentProbeURL 只往片段里放污点, 一次放进全部片段位置。
+// FragmentProbeURL puts taints into the fragment only, filling every fragment position at once.
 //
-// 这个探测对服务端完全不可见: URL 片段根本不会随 HTTP 请求发出去。
-// 所以它不会触发任何 WAF 规则, 也不会在对方的访问日志里留下痕迹,
-// 可以放心地一次塞进很多参数。
+// This probe is completely invisible to the server: a URL fragment is never sent out with the
+// HTTP request at all. So it triggers no WAF rule and leaves no trace in the other side's
+// access log, and many parameters can safely be packed in at once.
 //
-// 片段统一拼成 ?a=1&b=2 的形式。读取整个片段的脚本会拿到这一整串,
-// 里面同样含有各个污点; 解析片段的脚本则会拿到单个污点。一份片段覆盖两类读法。
+// The fragment is always built in the ?a=1&b=2 form. A script that reads the whole fragment
+// gets this entire string, which contains every one of the taints; a script that parses the
+// fragment gets a single taint. One fragment covers both styles of reading.
 func FragmentProbeURL(base string, slots []slot) string {
 	clean := stripFragment(base)
 	var pairs []string
@@ -293,15 +306,16 @@ func FragmentProbeURL(base string, slots []slot) string {
 	return clean + "#?" + strings.Join(pairs, "&")
 }
 
-// 单次查询串探测最多携带的参数个数。
+// The maximum number of parameters one query string probe may carry.
 //
-// 这个上限是被真实目标教出来的: 往 URL 里一次塞十几个陌生参数,
-// Akamai 会直接返回拦截页。同样的页面只放片段则完全正常,
-// 因为片段压根不会发给服务端。查询串探测必须克制。
+// This cap was taught to us by real targets: pack a dozen-odd unfamiliar parameters into the
+// URL at once and Akamai returns a block page outright. The very same page is completely
+// normal when only the fragment is used, because the fragment is simply never sent to the
+// server. The query string probe has to hold back.
 const maxQueryProbeParams = 4
 
-// QueryProbeURL 把查询串位置分成若干小批, 每批一个 URL。
-// 返回空切片表示没有适合探测的参数。
+// QueryProbeURL splits the query string positions into a number of small batches, one URL per
+// batch. An empty slice returned means there is no parameter suitable for probing.
 func QueryProbeURL(base string, slots []slot) []string {
 	clean := stripFragment(base)
 	u, err := url.Parse(clean)
@@ -336,9 +350,10 @@ func QueryProbeURL(base string, slots []slot) []string {
 	return out
 }
 
-// safeParamName 过滤掉名字本身就含特殊字符的参数。
-// f[0] 这类 Drupal facet 参数带方括号, 放进查询串很容易被 WAF 判成攻击特征,
-// 而它们几乎不可能是前端 XSS 的入口。
+// safeParamName filters out parameters whose name itself contains special characters.
+// Drupal facet parameters such as f[0] carry square brackets, and once they are put into the
+// query string a WAF very easily reads them as an attack signature, while they are almost
+// never the entry point of a front-end XSS.
 func safeParamName(n string) bool {
 	if n == "" || len(n) > 64 {
 		return false
@@ -354,7 +369,7 @@ func safeParamName(n string) bool {
 	return true
 }
 
-// PayloadURL 为单个位置构造带真实 payload 的 URL。
+// PayloadURL builds the URL carrying the real payload, for one single position.
 func PayloadURL(base string, s slot, value string) string {
 	clean := stripFragment(base)
 
@@ -378,9 +393,9 @@ func PayloadURL(base string, s slot, value string) string {
 	return clean
 }
 
-// encodeFragment 对片段内容做全字节百分号编码。
-// 浏览器对片段里的特殊字符处理不一致, 全部编码才能保证页面脚本
-// 拿到的就是我们写进去的那串内容。
+// encodeFragment percent-encodes every byte of the fragment content.
+// Browsers handle the special characters inside a fragment inconsistently, and only encoding
+// all of them guarantees that what the page script gets is exactly the string we wrote in.
 func encodeFragment(s string) string {
 	const hex = "0123456789ABCDEF"
 	out := make([]byte, 0, len(s)*3)
@@ -395,34 +410,41 @@ func encodeFragment(s string) string {
 	return string(out)
 }
 
-// domTargetParamKeep 是每个 DOM 目标最多保留的候选参数名个数。
+// domTargetParamKeep is the maximum number of candidate parameter names kept per DOM target.
 //
-// buildSlots 每页只取前 maxDOMParamsPerPage (12) 个: dedupeNames 先放页面 URL
-// 自带的名字 (至多 12 个), 再依次放清单里没出现过的, 取满为止。清单去重之后的
-// 前 K 个 (K >= 12) 里, 至多有"URL 自带的个数"个已经被放过, 所以永远还剩够用的 ——
-// 第 K 个之后的名字一个都轮不到。也就是说超出的部分留着只占内存: 原来每个目标
-// 都拷一份全站名字, 实测 8.5k 个页面 x 3k 个名字, 堆多出 442MB。
+// buildSlots only takes the first maxDOMParamsPerPage (12) of them per page: dedupeNames first
+// puts in the names the page URL carries itself (at most 12), then one by one the ones from
+// the list that have not appeared yet, until it is full. Among the first K (K >= 12) of the
+// deduplicated list, at most "the number the URL carries itself" have already been put in, so
+// there are always enough left over -- not one name past the Kth ever gets its turn. In other
+// words, keeping the excess only costs memory: it used to copy the site-wide names once per
+// target, measured at 8.5k pages x 3k names, which added 442MB to the heap.
 //
-// 取 64 是 12 的五倍多, 给页面自带名字与清单重名、清单里的空白项留足余量;
-// 截断保持行为的性质由 TestTruncationKeepsFirstTwelveIdentical 在随机输入上压过。
+// 64 is more than five times 12, which leaves plenty of room for names the page carries itself
+// that also appear in the list and for blank entries in the list; that truncation preserves
+// behaviour is held down by TestTruncationKeepsFirstTwelveIdentical over random inputs.
 const domTargetParamKeep = 64
 
-// BuildDOMTargets 把抓取结果整理成 DOM 检测目标。
+// BuildDOMTargets turns the crawl results into DOM detection targets.
 //
-// 目标不只是"抓到的页面"。表单的提交地址即使从没被爬虫访问过,
-// 也一样是前端脚本会读参数的页面 —— 真实案例里那个搜索页就是这么来的:
-// 首页上有个 action 指向它的表单, 参数名也写在表单里,
-// 但没有任何 a 标签链到它, 纯靠爬链接永远到不了。
+// A target is not only "a page that was fetched". A form's submit URL, even if the crawler
+// never visited it, is just as much a page whose front-end script reads parameters -- that is
+// exactly where the search page in the real case came from: the home page carried a form whose
+// action pointed at it, the parameter names were written in the form too, but no <a> tag
+// linked to it at all, so crawling links alone could never reach it.
 //
-// 参数名有三个来源, 按可信度排序:
-//  1. 该页面自身的查询串和表单字段, 最准
-//  2. 该页面脚本里挖出的名字, 覆盖那些只存在于前端的参数。
-//     挖掘时已经按信号强弱排好了名次, 这里保持原顺序, 不再按字母重排
-//  3. 全站出现过的名字。认得出的高价值名字 (q、url、redirect、lang 这一类,
-//     见 crawler.ParamNameScore) 在前, 同分的按出现在多少个页面上排,
-//     然后才是站点自造的名字, 同样按出现页数排
+// Parameter names come from three sources, ordered by how much they can be trusted:
+//  1. the page's own query string and form fields, the most accurate
+//  2. the names mined out of this page's scripts, covering the parameters that exist only in
+//     the front end. The mining has already ranked them by signal strength, that order is
+//     kept here, they are not re-sorted alphabetically
+//  3. the names that appeared anywhere on the site. Recognised high-value names (q, url,
+//     redirect, lang and the like, see crawler.ParamNameScore) come first, those with the
+//     same score are ordered by how many pages they appear on, and only then come the names
+//     the site invented itself, ordered by page count as well
 //
-// 每个目标只留前 domTargetParamKeep 个 (见该常量)。之后 dedupeNames 再补一份通用参数名兜底。
+// Only the first domTargetParamKeep of them are kept per target (see that constant).
+// dedupeNames then tops it up with a set of generic parameter names as a fallback.
 func BuildDOMTargets(pages []string, points []*model.InjectionPoint, jsParams map[string][]string, handlers map[string][]crawler.MessageHandler) []DOMTarget {
 	params := map[string]map[string]bool{}
 	order := []string{}
@@ -444,11 +466,14 @@ func BuildDOMTargets(pages []string, points []*model.InjectionPoint, jsParams ma
 			continue
 		}
 		key := touch(pt.Base.URL)
-		// 路径点的名字是内部伪名 (append / seg0..segN), 浏览器端脚本不可能读到
-		// 叫这个名字的参数; 放进来只会在每页 12 个名额里白占位置, 把真正挖出的
-		// 名字挤到后面。LocBrowser 同理 (名字是 window.name 之类的来源标签)。
-		// URL 本身上面的 touch 已经登记, DOM 目标不变。
-		// LocJSON 有意保留: 扁平的 JSON 字段名可能就是前端读的参数名。
+		// The name of a path point is an internal pseudo-name (append / seg0..segN), and a
+		// browser-side script can never read a parameter by that name; putting it in only
+		// wastes a place among the 12 slots each page has and pushes the genuinely mined
+		// names further back. The same goes for LocBrowser (its name is a source label such
+		// as window.name).
+		// The URL itself was already registered by the touch above, the DOM target is unchanged.
+		// LocJSON is kept on purpose: a flat JSON field name may be exactly the parameter
+		// name the front end reads.
 		if isPseudoNameLocation(pt.Location) {
 			continue
 		}
@@ -458,8 +483,10 @@ func BuildDOMTargets(pages []string, points []*model.InjectionPoint, jsParams ma
 		touch(pageURL)
 	}
 
-	// 全站出现过的参数名, 以及各自出现在多少个页面上。前端脚本常常在任意页面上
-	// 读同一批参数, 所以把它们作为每个页面的备选, 排在页面自有参数之后。
+	// The parameter names that appeared anywhere on the site, and how many pages each one
+	// appears on. Front-end scripts often read the same batch of parameters on any page at
+	// all, so they are taken as a fallback for every page, ordered after the page's own
+	// parameters.
 	freq := map[string]int{}
 	for _, m := range params {
 		for n := range m {
@@ -471,7 +498,7 @@ func BuildDOMTargets(pages []string, points []*model.InjectionPoint, jsParams ma
 		own := params[stripFragment(pageURL)]
 		clear(counted)
 		for _, n := range names {
-			// 同一个名字在同一个页面上只算一次 (页面自身的点里已经算过的也不再算)
+			// One name counts only once on one page (and the ones already counted among the page's own points are not counted again)
 			if counted[n] || own[n] {
 				continue
 			}
@@ -490,10 +517,11 @@ func BuildDOMTargets(pages []string, points []*model.InjectionPoint, jsParams ma
 		sort.Strings(own)
 
 		merged := mergeDOMNames(own, jsParams[key], globalNames, domTargetParamKeep)
-		// 这个页面上挖到的 message 处理器, 拼成能被接住的消息形状。
+		// The message handlers mined on this page, built into message shapes that can be
+		// caught.
 		//
-		// 污点值这里先留占位: 真正的污点在每次探测时才生成,
-		// 到 SourceTaintsFor 那一步再替换进去。
+		// The taint value is left as a placeholder here: the real taint is only generated at
+		// each probe, and is substituted in at the SourceTaintsFor step.
 		var shapes []map[string]string
 		if len(handlers) > 0 {
 			shapes = BuildMessageShapes(handlers[key], msgShapeTaintPlaceholder)
@@ -503,15 +531,19 @@ func BuildDOMTargets(pages []string, points []*model.InjectionPoint, jsParams ma
 	return out
 }
 
-// isPseudoNameLocation 判断该位置的 Name 是不是内部伪名而非 URL 参数名。
+// isPseudoNameLocation judges whether this location's Name is an internal pseudo-name rather
+// than a URL parameter name.
 func isPseudoNameLocation(l model.ParamLocation) bool {
 	return l == model.LocPath || l == model.LocBrowser
 }
 
-// rankGlobalNames 给全站的参数名排出先后: 认得出的高价值名字在前 (分高的先),
-// 其余站点自造的名字在后; 同一档里出现在越多页面上的越靠前, 最后按名字排, 结果可复现。
+// rankGlobalNames orders the site-wide parameter names: the recognised high-value names come
+// first (higher score first), the remaining names the site invented itself come after; within
+// one tier the ones appearing on more pages come earlier, and the name itself is the final
+// ordering, so the result is reproducible.
 //
-// 只排一次, 每个页面取它的前几个用 —— 不能每个页面各排一遍。
+// Sorted once only, with each page taking the first few of it -- it must not be sorted once
+// per page.
 func rankGlobalNames(freq map[string]int) []string {
 	names := make([]string, 0, len(freq))
 	tier := make(map[string]int, len(freq))
@@ -534,11 +566,13 @@ func rankGlobalNames(freq map[string]int) []string {
 	return names
 }
 
-// mergeDOMNames 把页面自身、页面脚本、全站三份名字按这个优先级并成一份,
-// 去掉重名和空白项, 最多留 limit 个。
+// mergeDOMNames merges the three name lists -- the page's own, the page's scripts, the
+// site-wide one -- into one in that order of priority, dropping duplicate names and blank
+// entries, and keeping at most limit of them.
 //
-// 去重规则和 dedupeNames 一致 (先去首尾空白), 所以对同样的 limit 它取出的结果
-// 跟"三份原样首尾相接"完全一样 —— 只是不再拷贝用不上的那一长串。
+// The deduplication rule is identical to dedupeNames' (trim the surrounding whitespace first),
+// so for the same limit what it takes out is exactly the same as "the three lists joined end
+// to end as they are" -- it just no longer copies that long stretch which will never be used.
 func mergeDOMNames(own, mined, globals []string, limit int) []string {
 	seen := map[string]bool{}
 	var out []string
@@ -558,41 +592,46 @@ func mergeDOMNames(own, mined, globals []string, limit int) []string {
 	return out
 }
 
-// DebugProbe 是调试用的探测 URL 描述。
+// DebugProbe is a description of a probe URL used for debugging.
 type DebugProbe struct {
 	URL    string
 	Prefix string
 	Slots  int
 }
 
-// ProbeURLForDebug 按正式流程构造一次片段探测 URL, 供排查使用。
+// ProbeURLForDebug builds one fragment probe URL by the real flow, for troubleshooting.
 func ProbeURLForDebug(t DOMTarget) DebugProbe {
 	prefix := "xqdebug01"
 	slots := buildSlots(t, prefix, maxDOMParamsPerPage)
 	return DebugProbe{URL: FragmentProbeURL(t.URL, FragmentSlots(slots)), Prefix: prefix, Slots: len(slots)}
 }
 
-// probeValue 是这个位置实际送出去的探针值。
+// probeValue is the probe value this position actually sends out.
 //
-// 污点本身只用来归因 (它是这个值的前缀, 所以归因逻辑不受影响),
-// 后面跟着的几个无害字符用来回答"尖括号活不活得下来"。
-// 不带这几个字符的话, 只能知道"数据流到了危险接口", 不知道它到底打不打得通 ——
-// 实测这正是一大类误报的来源。
+// The taint itself is only used for attribution (it is the prefix of this value, so the
+// attribution logic is unaffected), and the few harmless characters following it are there to
+// answer "do the angle brackets survive".
+// Without those characters, all that can be known is "the data flowed into a dangerous sink",
+// not whether it goes through at all -- measurement shows this is exactly the source of one
+// large class of false positives.
 func (s slot) probeValue() string { return s.taint + angleProbe }
 
-// maxMsgShapes 是单个页面最多构造几条消息。
+// maxMsgShapes is how many messages at most are built for one page.
 //
-// 每条都要多等一轮投递, 而一个页面上值得试的处理器就那么几个。
-// 设上界是为了不让某个装了几十个监听器的页面把时间耗光。
+// Each one means waiting for another round of delivery, while there are only a handful of
+// handlers worth trying on one page. The cap is there so that some page with dozens of
+// listeners installed cannot eat up all the time.
 const maxMsgShapes = 6
 
-// BuildMessageShapes 按挖出来的处理器拼出能被接住的消息。
+// BuildMessageShapes builds messages that can be caught, following the mined handlers.
 //
-// 规则: 门槛字段填它要求的值, 其余字段放污点。
-// 门槛字段本身不放污点 —— 放了就进不了那条分支, 整条构造白费。
+// The rule: a guard field is filled with the value it demands, every other field gets the
+// taint. A guard field itself never gets the taint -- with the taint in it that branch is
+// never entered and the whole construction is wasted.
 //
-// 只给不校验来源的处理器构造。校验来源的外站发不进去, 拼得再准也没用,
-// 白白多花投递时间。
+// Only handlers that do not check the origin get a construction. For one that checks the
+// origin, an off-site page cannot post into it, so however accurately the message is built it
+// is of no use and only spends more delivery time for nothing.
 func BuildMessageShapes(hs []crawler.MessageHandler, taint string) []map[string]string {
 	var out []map[string]string
 	seen := map[string]bool{}
@@ -610,7 +649,8 @@ func BuildMessageShapes(hs []crawler.MessageHandler, taint string) []map[string]
 			shape[f] = taint
 			tainted = true
 		}
-		// 每个字段都是门槛就没地方放污点了, 这条构造测不出任何数据流。
+		// When every field is a guard there is nowhere left to put the taint, and this
+		// construction tests no data flow at all.
 		if !tainted {
 			continue
 		}
@@ -624,13 +664,14 @@ func BuildMessageShapes(hs []crawler.MessageHandler, taint string) []map[string]
 	return out
 }
 
-// msgShapeTaintPlaceholder 是构造消息时的污点占位符。
+// msgShapeTaintPlaceholder is the taint placeholder used while building messages.
 //
-// 消息形状在抓取阶段就拼好了, 而污点是每次探测现生成的随机串,
-// 两者时机对不上。先放占位符, 投递前再替换成当次的污点。
+// The message shapes are built back in the crawl stage, while the taint is a random string
+// generated on the spot at each probe, so the timing of the two does not line up. The
+// placeholder goes in first and is replaced with this round's taint before delivery.
 const msgShapeTaintPlaceholder = "__RSCAN_MSG_TAINT__"
 
-// fillMessageShapes 把占位符换成本次探测真正用的污点。
+// fillMessageShapes replaces the placeholder with the taint this probe actually uses.
 func fillMessageShapes(shapes []map[string]string, taint string) []map[string]string {
 	if len(shapes) == 0 || taint == "" {
 		return nil

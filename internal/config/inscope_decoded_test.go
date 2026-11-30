@@ -2,9 +2,10 @@ package config
 
 import "testing"
 
-// 用户的 --exclude / --include 正则照"人读得懂的写法"写 (删除、name='x'), 而爬虫交过来的地址里
-// 非 ASCII 字节、引号、空格已经被 normalizeURL 编码成 %XX 了。InScope 要两种写法都试:
-// 排除是任一命中就排除, 包含是任一命中就算命中 —— 只会比只看原样多排除 / 多包含, 不会放过原来排除掉的地址。
+// The user's --exclude / --include regexes are written in "a human-readable form" (删除 ("delete"), name='x'), while in the URLs the
+// crawler hands over, the non-ASCII bytes, the quotes and the spaces have already been encoded into %XX by normalizeURL.
+// InScope has to try both forms: for exclude, any match excludes; for include, any match counts as a match -- that can
+// only exclude more / include more than looking at the raw form alone, it never lets through a URL that was excluded before.
 
 func compiled(t *testing.T, tune func(*Config)) *Config {
 	t.Helper()
@@ -23,19 +24,19 @@ func TestInScopeExcludeMatchesReadableAndEncodedForm(t *testing.T) {
 		url  string
 		want bool
 	}{
-		// 编码后的写法 (爬虫实际交来的): 按可读写法写的正则要能排除
+		// the encoded form (what the crawler actually hands over): a regex written in the readable form must be able to exclude it
 		{"https://ex.com/admin?op=%E5%88%A0%E9%99%A4&id=3", false},
 		{"https://ex.com/q?name=%27x%27", false},
 		{"https://ex.com/q?op=drop%20table", false},
-		{"https://ex.com/q?op=%64rop%20table", false}, // 字母也被编码的写法
-		// 原样写法: 和改动前一样照排
+		{"https://ex.com/q?op=%64rop%20table", false}, // a form where the letters are encoded too
+		// the raw form: excluded just as before the change
 		{"https://ex.com/admin?op=删除&id=3", false},
 		{"https://ex.com/q?name='x'", false},
-		// 混着裸百分号的地址 (url.PathUnescape 会整个报错): 其余合法转义照样解
+		// URLs mixing in a bare percent sign (url.PathUnescape errors out on the whole string): the other valid escapes are still decoded
 		{"https://ex.com/admin?q=100%&op=%E5%88%A0%E9%99%A4", false},
 		{"https://ex.com/admin?q=%zz&op=%E5%88%A0%E9%99%A4", false},
-		{"https://ex.com/admin?op=%E5%88%A", true}, // 不完整的转义不解, 也就匹配不上
-		// 对照: 无关地址不受影响
+		{"https://ex.com/admin?op=%E5%88%A", true}, // an incomplete escape is not decoded, so it does not match either
+		// control: unrelated URLs are unaffected
 		{"https://ex.com/admin?op=ok&id=4", true},
 		{"https://ex.com/q?name=%27y%27", true},
 		{"https://ex.com/a%20b?x=1", true},
@@ -43,19 +44,19 @@ func TestInScopeExcludeMatchesReadableAndEncodedForm(t *testing.T) {
 	}
 	for _, tc := range cases {
 		if got := c.InScope(tc.url); got != tc.want {
-			t.Errorf("InScope(%q) = %v, 期望 %v", tc.url, got, tc.want)
+			t.Errorf("InScope(%q) = %v, want %v", tc.url, got, tc.want)
 		}
 	}
 }
 
-// 用编码写法写的正则 (%E5%88%A0) 照旧有效: 原样匹配仍然试。
+// A regex written in the encoded form (%E5%88%A0) still works: the raw match is still tried.
 func TestInScopeExcludeWrittenInEncodedFormStillWorks(t *testing.T) {
 	c := compiled(t, func(c *Config) { c.ExcludeRe = []string{`%E5%88%A0%E9%99%A4`} })
 	if c.InScope("https://ex.com/admin?op=%E5%88%A0%E9%99%A4") {
-		t.Error("按编码写法写的排除正则应当照旧生效")
+		t.Error("an exclude regex written in the encoded form should still take effect")
 	}
 	if !c.InScope("https://ex.com/admin?op=ok") {
-		t.Error("对照: 无关地址应当在范围内")
+		t.Error("control: an unrelated URL should be in scope")
 	}
 }
 
@@ -65,34 +66,34 @@ func TestInScopeIncludeMatchesReadableAndEncodedForm(t *testing.T) {
 		url  string
 		want bool
 	}{
-		{"https://ex.com/s?kw=%E6%90%9C%E7%B4%A2", true}, // 编码形式靠解码后命中
-		{"https://ex.com/s?kw=搜索", true},                 // 原样命中
+		{"https://ex.com/s?kw=%E6%90%9C%E7%B4%A2", true}, // the encoded form matches via the decode
+		{"https://ex.com/s?kw=搜索", true},                 // the raw form matches
 		{"https://ex.com/news/1", true},
 		{"https://ex.com/other?kw=%E5%85%B6%E4%BB%96", false},
 		{"https://ex.com/other", false},
 	}
 	for _, tc := range cases {
 		if got := c.InScope(tc.url); got != tc.want {
-			t.Errorf("InScope(%q) = %v, 期望 %v", tc.url, got, tc.want)
+			t.Errorf("InScope(%q) = %v, want %v", tc.url, got, tc.want)
 		}
 	}
 }
 
-// 对照: 没配正则时不做任何多余的事 (范围判定与改动前完全一样), 主机白名单照旧是第一道闸。
+// control: with no regex configured nothing extra is done (the scope verdict is exactly as before the change), and the host allowlist is still the first gate.
 func TestInScopeWithoutRegexesUnchanged(t *testing.T) {
 	c := compiled(t, func(c *Config) {})
 	for _, u := range []string{"https://ex.com/a?x=%E4%B8%AD", "https://ex.com/a?x=%zz", "https://sub.ex.com/"} {
 		if !c.InScope(u) {
-			t.Errorf("InScope(%q) 应当为真", u)
+			t.Errorf("InScope(%q) should be true", u)
 		}
 	}
 	if c.InScope("https://evil.com/a?x=%E4%B8%AD") {
-		t.Error("不在白名单里的主机必须在范围外")
+		t.Error("a host not on the allowlist must be out of scope")
 	}
-	// 排除正则不能把"主机不在范围"翻成"在范围"
+	// an exclude regex must not flip "the host is out of scope" into "in scope"
 	c2 := compiled(t, func(c *Config) { c.ExcludeRe = []string{`zzz`} })
 	if c2.InScope("https://evil.com/%7A%7A%7A") {
-		t.Error("主机不在白名单里, 无论正则怎么匹配都不在范围内")
+		t.Error("when the host is not on the allowlist it is out of scope no matter how the regexes match")
 	}
 }
 
@@ -112,7 +113,7 @@ func TestPercentDecodeLenient(t *testing.T) {
 	}
 	for in, want := range cases {
 		if got := percentDecodeLenient(in); got != want {
-			t.Errorf("percentDecodeLenient(%q) = %q, 期望 %q", in, got, want)
+			t.Errorf("percentDecodeLenient(%q) = %q, want %q", in, got, want)
 		}
 	}
 }

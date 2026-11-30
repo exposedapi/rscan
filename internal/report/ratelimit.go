@@ -5,39 +5,46 @@ import (
 	"strings"
 )
 
-// 目标限速 (HTTP 429, 或带 Retry-After 的 503) 在报告里的呈现 (RL1L)。
+// How the target's rate limiting (HTTP 429, or a 503 carrying Retry-After) is presented in the
+// report (RL1L).
 //
-// 扫描器没有对限速做任何反应 (不等待、不重试、不降速 —— 发出的请求与没有这套呈现时完全一样),
-// 所以被限速的请求拿不到应用自己的输出: 对应的页面没有引出链接和参数、对应的探测点没有得出结论。
-// 这些既不是「没有漏洞」也不是「防护有效」, 结尾那句「未发现 XSS 漏洞」必须带上这个前提。
+// The scanner does not react to rate limiting in any way (it does not wait, does not retry, does
+// not slow down -- the requests it sends are exactly the same as they would be without this
+// presentation), so a rate-limited request never gets the application's own output back: the
+// matching page led to no link and no parameter, the matching probe point reached no conclusion.
+// That is neither "no vulnerability" nor "protection holds", and the closing sentence
+// "No XSS vulnerabilities found" must carry this precondition.
 
-// 判定"限速不是偶发"的两条线 (任一成立): 某个主机被拒不少于 20 次, 或被拒不少于 5 次且占该主机应答的 5% 以上。
-// 偶发的几个 429 什么都没丢, 不值得在报告里喊; 超过这两条线说明限速在持续, 使用者该知道并调整速率。
+// The two lines that decide "the rate limiting is not sporadic" (either one holds): some host was
+// refused no fewer than 20 times, or it was refused no fewer than 5 times and that is 5% or more of
+// the responses from that host.
+// A handful of sporadic 429s lost nothing and are not worth shouting about in the report; beyond
+// these two lines the rate limiting is sustained, and the user should know and adjust the rate.
 const (
 	RateLimitSustainedPct    = 5
 	RateLimitSustainedEvents = 20
-	// RateLimitSustainedMinEvents: 按比例判断时至少要有这么多次被拒, 免得一次零星的 429 加十九个正常应答就算"持续限速"。
+	// RateLimitSustainedMinEvents: when judging by proportion there must be at least this many refusals, so that one stray 429 plus nineteen normal responses does not count as "sustained rate limiting".
 	RateLimitSustainedMinEvents = 5
-	// rateLimitLargeSharePct: 无法判断的注入点占全部注入点、或被限速的页面占全部页面的比例达到它,
-	// 文本 / HTML 报告就不能再印干巴巴的「未发现 XSS 漏洞」(Trustworthy 为假, Warning 点明原因)。
+	// rateLimitLargeSharePct: once the inconclusive injection points reach this share of all injection points, or the rate-limited pages reach this share of all pages,
+	// the text / HTML report may no longer print a bare "No XSS vulnerabilities found" (Trustworthy is false, and Warning spells out the reason).
 	rateLimitLargeSharePct = 20
 )
 
-// RateLimitHost 是一个被限速主机的汇总 (host 可能是 "*": 超出跟踪上限的其余主机合并计)。
+// RateLimitHost is the summary for one rate-limited host (host may be "*": the other hosts beyond the tracking cap, merged).
 type RateLimitHost struct {
 	Host string `json:"host"`
-	// Count 是被拒的应答数; Requests 是发往它并拿到应答的请求总数 (含被拒的), 给「占比」做分母。
+	// Count is the number of refused responses; Requests is the total number of requests sent to it that got a response (the refused ones included), which is the denominator for the "share".
 	Count    int `json:"count"`
 	Requests int `json:"requests,omitempty"`
-	// Pages 是其中页面抓取被拒的次数; Inconclusive / Aux 是该主机上因限速无法判断的注入点 / 辅助探测数。
+	// Pages is how many of those were refused page fetches; Inconclusive / Aux are the injection points / auxiliary probes on that host left inconclusive by the rate limiting.
 	Pages        int `json:"pages,omitempty"`
 	Inconclusive int `json:"inconclusive,omitempty"`
 	Aux          int `json:"aux,omitempty"`
-	// RetryAfterSecs 是目标在限速响应里要求等待的最长秒数 (只是信息, 扫描器没有因此等待)。
+	// RetryAfterSecs is the longest wait in seconds the target asked for in its rate-limited responses (information only, the scanner did not wait because of it).
 	RetryAfterSecs int `json:"retry_after_s,omitempty"`
 }
 
-// Sustained 判断这个主机的限速是不是持续的 (见上)。
+// Sustained judges whether the rate limiting on this host is sustained (see above).
 func (h RateLimitHost) Sustained() bool {
 	if h.Count >= RateLimitSustainedEvents {
 		return true
@@ -45,13 +52,13 @@ func (h RateLimitHost) Sustained() bool {
 	return h.Count >= RateLimitSustainedMinEvents && h.Requests > 0 && h.Count*100 >= h.Requests*RateLimitSustainedPct
 }
 
-// RateLimitNotable 判断限速是否值得在报告里说: 持续限速, 或有探测因此没有结论。
-// 偶发的几个 429 (什么都没丢) 不算; 此时覆盖留档里也不带任何限速字段。
+// RateLimitNotable judges whether the rate limiting is worth saying in the report: it is sustained, or some probe reached no conclusion because of it.
+// A handful of sporadic 429s (nothing lost) do not count; the coverage ledger then carries no rate-limit field either.
 func (c *Coverage) RateLimitNotable() bool {
 	return c != nil && (c.RateLimitSustained || c.ProbesInconclusive > 0 || c.AuxInconclusive > 0)
 }
 
-// rateLimitLarge: 因限速没看到的部分占比大 (见 rateLimitLargeSharePct)。
+// rateLimitLarge: the share not seen because of rate limiting is large (see rateLimitLargeSharePct).
 func (s Summary) rateLimitLarge() bool {
 	c := s.Coverage
 	if c == nil {
@@ -68,46 +75,46 @@ func (s Summary) rateLimitLarge() bool {
 	return false
 }
 
-// RateLimitText 返回覆盖留档里关于限速的一段说明 (中文), 没有可说的返回空串。
+// RateLimitText returns the passage about rate limiting for the coverage ledger (in English); with nothing to say it returns an empty string.
 func (c *Coverage) RateLimitText() string {
 	if !c.RateLimitNotable() {
 		return ""
 	}
 	var b strings.Builder
-	b.WriteString("注意: 目标在限速 (HTTP 429)")
+	b.WriteString("Caution: the target is rate limiting (HTTP 429)")
 	if c.RateLimitedRequests > 0 {
-		fmt.Fprintf(&b, ": %d 个请求被拒", c.RateLimitedRequests)
+		fmt.Fprintf(&b, ": %d requests were refused", c.RateLimitedRequests)
 		if len(c.RateLimitedHosts) > 0 {
 			if h := c.RateLimitedHosts[0]; h.Requests > 0 && h.Count > 0 {
-				fmt.Fprintf(&b, " (占 %s 请求的 %s)", cleanHost(h.Host), pctText(h.Count, h.Requests))
+				fmt.Fprintf(&b, " (%s, %s of its requests)", cleanHost(h.Host), pctText(h.Count, h.Requests))
 			}
 		}
 	}
 	var lost []string
 	if c.ProbesInconclusive > 0 {
-		lost = append(lost, fmt.Sprintf("%d 个探测点因此无法判断 (不是「没有回显」)", c.ProbesInconclusive))
+		lost = append(lost, fmt.Sprintf("%d probe points are inconclusive because of it (this is not \"no reflection\")", c.ProbesInconclusive))
 	}
 	if c.AuxInconclusive > 0 {
-		lost = append(lost, fmt.Sprintf("%d 次辅助探测 (参数试探 / 组合 / 存储型 / 盲打) 同样没有结论", c.AuxInconclusive))
+		lost = append(lost, fmt.Sprintf("%d auxiliary probes (param discovery / combo / stored / blind) were inconclusive too", c.AuxInconclusive))
 	}
 	if c.RateLimitedPages > 0 {
-		lost = append(lost, fmt.Sprintf("%d 个页面抓取被拒, 没有引出链接和参数, 却照常占用了页数额度", c.RateLimitedPages))
+		lost = append(lost, fmt.Sprintf("%d page fetches were refused, so they yielded no links or parameters but still used up page quota", c.RateLimitedPages))
 	}
 	if c.PassiveRateLimited > 0 {
-		lost = append(lost, fmt.Sprintf("历史归档查询被限速 %d 次", c.PassiveRateLimited))
+		lost = append(lost, fmt.Sprintf("archive queries were rate limited %d times", c.PassiveRateLimited))
 	}
 	if len(lost) > 0 {
 		b.WriteString("; " + strings.Join(lost, "; "))
 	}
-	b.WriteString("。\n  限速的响应里没有应用自己的输出, 没取到、没判断的部分等于没有扫描, 不能据此认为它们没有问题。")
+	b.WriteString(".\n  A rate-limited response carries none of the application's own output, so whatever was not fetched and not judged is as good as not scanned, and must not be read as having no problem.")
 	if w := c.maxRetryAfter(); w > 0 {
-		fmt.Fprintf(&b, "\n  目标在响应里要求最长等待 %d 秒 (扫描器没有因此等待)。", w)
+		fmt.Fprintf(&b, "\n  the target asked for waits of up to %d s in its responses (the scanner did not wait because of it).", w)
 	}
-	b.WriteString("\n  想更全: 把每秒请求数降到 <= 3 (如 --rate 3)、并发降到 2~4, 或请目标方放行扫描来源 IP, 然后重扫。")
+	b.WriteString("\n  for fuller coverage: lower requests per second to <= 3 (e.g. --rate 3), lower concurrency to 2-4, or ask the owner to allow-list the scan source IP, then rescan.")
 	return b.String()
 }
 
-// maxRetryAfter 是各主机里目标要求的最长等待秒数; 都没有返回 0。
+// maxRetryAfter is the longest wait in seconds the target asked for across the hosts; with none of them asking it returns 0.
 func (c *Coverage) maxRetryAfter() int {
 	m := 0
 	for _, h := range c.RateLimitedHosts {
@@ -118,7 +125,7 @@ func (c *Coverage) maxRetryAfter() int {
 	return m
 }
 
-// pctText 把 n/total 写成百分数 (向下取整, 不足 1% 写「<1%」)。
+// pctText writes n/total as a percentage (rounded down, below 1% it writes "<1%").
 func pctText(n, total int) string {
 	if total <= 0 {
 		return "?"
@@ -129,7 +136,7 @@ func pctText(n, total int) string {
 	return "<1%"
 }
 
-// cleanHost: 主机名来自目标, 写进终端前把控制字符换成空格。
+// cleanHost: the hostname comes from the target, so control characters are replaced with spaces before it is written to the terminal.
 func cleanHost(h string) string {
 	return strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f {
@@ -139,12 +146,14 @@ func cleanHost(h string) string {
 	}, h)
 }
 
-// RateLimitNote 返回目标限速的说明 (中文), 没有可说的返回空串。
+// RateLimitNote returns the explanation of the target's rate limiting (in English); with nothing to say it returns an empty string.
 //
-// 说明总要让使用者看到: Warning 已经把同一段话说了就不重复 (缺口大且没有更靠前的告警压住它时);
-// 否则 (缺口不大; 或 Warning 被「一个页面都没抓到 / 被防护设备拦截」这类更靠前的告警占了) 单独成一段。
-// 缺口不大时结论仍然可信, 但仍要如实交代, 免得使用者不知道这次扫描撞过限速 ——
-// 单独成一段, 不改变「可信 => 没有告警」这条约定。
+// The explanation must always reach the user: when Warning has already said the same passage it is not repeated
+// (that is when the gap is large and no earlier warning has pushed it aside);
+// otherwise (the gap is not large; or Warning has been taken by an earlier warning of the
+// "not a single page was fetched / blocked by the WAF" kind) it becomes a paragraph of its own.
+// When the gap is not large the conclusion is still trustworthy, but it must still be stated honestly, so that the user is not left unaware that this scan ran into rate limiting --
+// a paragraph of its own does not change the convention "trustworthy => no warning".
 func (r *Report) RateLimitNote() string {
 	txt := r.Summary.Coverage.RateLimitText()
 	if txt == "" || strings.Contains(r.Warning(), txt) {
@@ -153,8 +162,8 @@ func (r *Report) RateLimitNote() string {
 	return txt
 }
 
-// rateLimitDominates: 一个页面都没取到时, 限速是不是主因 (限速的应答不少于被拦总数的一半)。
-// 又短又没标题的 429 同时也被判成了「被防护拦截」(Blocked), 所以被拦数里含有它们。
+// rateLimitDominates: when not a single page was fetched, whether rate limiting is the main cause (the rate-limited responses are no fewer than half the total blocked count).
+// A 429 that is short and has no title is at the same time judged "blocked by the WAF" (Blocked), so the blocked count contains them.
 func (s Summary) rateLimitDominates() bool {
 	c := s.Coverage
 	return c != nil && c.RateLimitedRequests > 0 && int64(c.RateLimitedRequests)*2 >= s.Blocked

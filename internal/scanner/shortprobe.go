@@ -7,23 +7,29 @@ import (
 	"github.com/r1s1226/rscan/internal/model"
 )
 
-// probeGroups 是短探针的分组。
+// probeGroups are the groups of the short probe.
 //
-// 全量探针两百多个字符, 真实站点上参数常有长度限制, 一截断后半截就问不出结论。
-// 分组之后每支只有六十来个字符, 能在同样的限制下把关键字符问清楚。
+// The full probe is over two hundred characters, and on a real site parameters often carry a length
+// limit, so once it is truncated the second half can yield no conclusion at all.
+// Grouped, each one is only some sixty characters, which can establish the key characters under the
+// very same limit.
 //
-// 分组顺序按"对判定可利用性的价值"排: 第一组四个字符就决定了大多数上下文
-// 到底能不能打穿, 所以它最短 (三十多个字符), 截断再狠也大概率能整支回来。
+// The groups are ordered by "their value for judging exploitability": the four characters of the
+// first group already decide whether most contexts can be broken through at all, so it is the
+// shortest (some thirty characters) and will most likely come back whole however hard the
+// truncation is.
 var probeGroups = [][]byte{
-	{'<', '>', 0x22, 0x27},                                   // 尖括号与两种引号: 决定绝大多数上下文
-	{'(', ')', '=', ' ', 0x60, ';'},                          // 构造事件处理器和调用所需
-	{'/', 0x5c, ':', '{', '}', '&', '$', '*', '-', '+', ','}, // 其余
+	{'<', '>', 0x22, 0x27},                                   // angle brackets and both kinds of quote: decides the great majority of contexts
+	{'(', ')', '=', ' ', 0x60, ';'},                          // what it takes to build an event handler and a call
+	{'/', 0x5c, ':', '{', '}', '&', '$', '*', '-', '+', ','}, // the rest
 }
 
-// resolved 判断某个字符在这处落点上有没有得出结论。
+// resolved judges whether a conclusion was reached for one character at this reflection site.
 //
-// Raw 只在成功定位到该字符的分段时才写入, 所以"键存在"就等于"问出了结论"。
-// 没问出结论和"被过滤"是两回事 —— 前者不该被当成防护有效。
+// Raw is written only when the segment for that character was located successfully, so "the key
+// exists" is the same as "a conclusion was reached".
+// Reaching no conclusion and being "filtered" are two different things -- the former must not be
+// taken for protection holding.
 func resolved(sv *detect.Survival, c byte) bool {
 	if sv == nil {
 		return false
@@ -32,7 +38,7 @@ func resolved(sv *detect.Survival, c byte) bool {
 	return ok
 }
 
-// unresolvedChars 返回这处落点上还没问出结论的字符。
+// unresolvedChars returns the characters at this reflection site for which no conclusion has been reached yet.
 func unresolvedChars(sv *detect.Survival) []byte {
 	var out []byte
 	for _, c := range detect.SpecialChars() {
@@ -43,10 +49,11 @@ func unresolvedChars(sv *detect.Survival) []byte {
 	return out
 }
 
-// fillWithShortProbes 用分组短探针补全一处落点的字符存活情况。
+// fillWithShortProbes fills in the character survival at one reflection site using the grouped short probes.
 //
-// 只在全量探针没回全的时候才调用, 而且只补还缺的那些字符 —— 缺得越少,
-// 需要补发的请求就越少。返回是否补到了新结论。
+// It is called only when the full probe did not come back whole, and it fills in only the characters
+// still missing -- the fewer are missing, the fewer follow-up requests are needed.
+// It returns whether any new conclusion was filled in.
 func (s *Scanner) fillWithShortProbes(ctx context.Context, p *model.InjectionPoint, sv *detect.Survival) bool {
 	missing := map[byte]bool{}
 	for _, c := range unresolvedChars(sv) {
@@ -61,7 +68,7 @@ func (s *Scanner) fillWithShortProbes(ctx context.Context, p *model.InjectionPoi
 		if ctx.Err() != nil {
 			return gained
 		}
-		// 只发还缺字符的那些组
+		// only send the groups that still have missing characters
 		var need []byte
 		for _, c := range group {
 			if missing[c] {
@@ -75,7 +82,7 @@ func (s *Scanner) fillWithShortProbes(ctx context.Context, p *model.InjectionPoi
 		pr := detect.NewProbeFor(need)
 		resp, err := s.cli.Do(ctx, inject(p, pr.Value))
 		if err == nil {
-			markRL(ctx, resp) // 限速: 这一组没问出结论, 汇进这个注入点的"无法判断"
+			markRL(ctx, resp) // rate limited: this group reached no conclusion, fold it into this injection point's "inconclusive"
 		}
 		if err != nil || resp.Blocked || !resp.IsHTML() {
 			continue
@@ -97,10 +104,11 @@ func (s *Scanner) fillWithShortProbes(ctx context.Context, p *model.InjectionPoi
 	return gained
 }
 
-// pickMatching 从一组落点里挑出上下文相同的那个。
+// pickMatching picks out the one reflection site with the same context from a group of them.
 //
-// 同一个参数可能回显在好几处。补测时要挑回同一个语法位置, 否则会把
-// 另一处的转义规则错安到这一处头上。找不到同上下文的就退回第一处完整的。
+// The same parameter may reflect in several places. The follow-up has to pick the same syntactic
+// position back, or another site's escaping rules get pinned wrongly on this one. When no site with
+// the same context is found, it falls back to the first complete one.
 func pickMatching(survs []detect.Survival, want model.Context) *detect.Survival {
 	for i := range survs {
 		if survs[i].Context == want {
@@ -118,10 +126,11 @@ func pickMatching(survs []detect.Survival, want model.Context) *detect.Survival 
 	return nil
 }
 
-// mostPromising 在一组落点里挑出最值得补测的那个。
+// mostPromising picks out the reflection site most worth a follow-up from a group of them.
 //
-// 挑的依据是上下文的可利用难度, 和 bestSurvival 一致 —— 同一个值可能
-// 既落在链接属性里又落在脚本字符串里, 后者离代码执行更近, 补测该优先花在它身上。
+// The basis for the choice is how hard the context is to exploit, identical to bestSurvival -- the
+// same value may land both in a link attribute and in a JS string, and the latter is closer to code
+// execution, so the follow-up should be spent on it first.
 func mostPromising(survs []detect.Survival) *detect.Survival {
 	var best *detect.Survival
 	rank := 1 << 30

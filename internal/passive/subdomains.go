@@ -9,10 +9,13 @@ import (
 	"strings"
 )
 
-// DefaultSubdomainSources 返回默认的子域来源。全部免费且无需 API key。
+// DefaultSubdomainSources returns the default subdomain sources. All of them are free and need no
+// API key.
 //
-// 子域发现能大幅扩大资产面。实测一个金融站点, 证书透明度里查出了
-// 预发布环境和内部接口域名 —— 这类资产往往防护更弱, 也更少被人扫过。
+// Subdomain discovery can widen the asset surface considerably. Measured on one financial site,
+// certificate transparency turned up the pre-release environment and the internal API domains --
+// assets of that kind often have weaker protection, and they have also been scanned by fewer
+// people.
 func DefaultSubdomainSources() []Source {
 	return []Source{
 		crtsh{},
@@ -21,7 +24,7 @@ func DefaultSubdomainSources() []Source {
 	}
 }
 
-// ---------- 证书透明度: crt.sh ----------
+// ---------- Certificate transparency: crt.sh ----------
 
 type crtsh struct{}
 
@@ -43,7 +46,7 @@ func (crtsh) Fetch(ctx context.Context, c *http.Client, domain string) ([]string
 
 	var out []string
 	for _, r := range recs {
-		// name_value 一条记录里可能含多个域名, 以换行分隔
+		// One name_value record may contain several domains, separated by newlines
 		for _, n := range strings.Split(r.NameValue, "\n") {
 			if h := cleanHost(n, domain); h != "" {
 				out = append(out, h)
@@ -56,7 +59,7 @@ func (crtsh) Fetch(ctx context.Context, c *http.Client, domain string) ([]string
 	return out, nil
 }
 
-// ---------- 证书透明度: CertSpotter ----------
+// ---------- Certificate transparency: CertSpotter ----------
 
 type certSpotter struct{}
 
@@ -88,7 +91,7 @@ func (certSpotter) Fetch(ctx context.Context, c *http.Client, domain string) ([]
 	return out, nil
 }
 
-// ---------- 被动 DNS: HackerTarget ----------
+// ---------- Passive DNS: HackerTarget ----------
 
 type hackerTarget struct{}
 
@@ -100,9 +103,9 @@ func (hackerTarget) Fetch(ctx context.Context, c *http.Client, domain string) ([
 	if err != nil {
 		return nil, err
 	}
-	// 免费额度用尽时返回的是一句提示而不是数据
+	// When the free quota is used up, what comes back is a message rather than data
 	if strings.Contains(body, "API count exceeded") || strings.Contains(body, "error") {
-		return nil, fmt.Errorf("免费额度已用尽")
+		return nil, fmt.Errorf("the free quota is exhausted")
 	}
 
 	var out []string
@@ -118,15 +121,17 @@ func (hackerTarget) Fetch(ctx context.Context, c *http.Client, domain string) ([
 	return out, nil
 }
 
-// cleanHost 规整并校验一个主机名, 只保留属于目标域的。
+// cleanHost normalises and validates a hostname, keeping only the ones that belong to the target
+// domain.
 //
-// 通配证书里的 *.example.com 要去掉星号; 证书上还常带着完全无关的域名
-// (同一张证书覆盖多个站点), 那些必须丢掉, 否则扫描会打到别人的资产上。
+// The asterisk in a wildcard certificate's *.example.com has to come off; certificates also often
+// carry completely unrelated domains (one certificate covering several sites), and those must be
+// dropped, otherwise the scan would hit somebody else's assets.
 func cleanHost(h, domain string) string {
 	h = strings.ToLower(strings.TrimSpace(h))
 	h = strings.TrimPrefix(h, "*.")
 	h = strings.TrimSuffix(h, ".")
-	// 主机名里出现空白、斜杠、反斜杠或 @ 都说明这不是一个干净的域名
+	// Whitespace, a slash, a backslash or an @ appearing in a hostname all mean this is not a clean domain
 	if h == "" || strings.ContainsAny(h, " \t/@") || strings.ContainsRune(h, 0x5c) {
 		return ""
 	}

@@ -20,10 +20,12 @@ func passiveCrawler(t *testing.T) *Crawler {
 	return New(cfg, httpx.New(cfg))
 }
 
-// TestAbsorbPassiveCollapsesTemplates 是归并的核心用例。
+// TestAbsorbPassiveCollapsesTemplates is the core case for the merging.
 //
-// 内容站点在归档里能有几万条记录, 绝大多数是同一段模板代码的不同实例。
-// 不归并的话, 请求预算会全部消耗在重复劳动上, 站点上真正不同的入口一个都轮不到。
+// A content site can have tens of thousands of records in the archives, the overwhelming majority of
+// them different instances of the same piece of template code.
+// Without merging, the request budget would be spent entirely on repeated labour and not one of the
+// genuinely distinct entries on the site would get its turn.
 func TestAbsorbPassiveCollapsesTemplates(t *testing.T) {
 	var raw []string
 	for i := 1; i <= 3000; i++ {
@@ -32,34 +34,36 @@ func TestAbsorbPassiveCollapsesTemplates(t *testing.T) {
 	_, st := passiveCrawler(t).AbsorbPassive(raw)
 
 	if st.Distinct != 1 {
-		t.Errorf("三千个详情页走同一段模板, 应当归并成 1 个端点, 实际 %d", st.Distinct)
+		t.Errorf("three thousand detail pages go through the same template, they should merge into 1 endpoint, got %d", st.Distinct)
 	}
 	if st.Seeds > maxPassivePerEndpoint {
-		t.Errorf("同一端点最多保留 %d 个实例, 实际 %d", maxPassivePerEndpoint, st.Seeds)
+		t.Errorf("at most %d instances are kept per endpoint, got %d", maxPassivePerEndpoint, st.Seeds)
 	}
 }
 
-// TestAbsorbPassivePrefersParameterized 验证超出上限时优先保住带参数的端点。
+// TestAbsorbPassivePrefersParameterized checks that the endpoints with parameters are saved first
+// when the cap is exceeded.
 //
-// 归档条数远超预算时必然要丢掉一部分。按遇到的先后丢等于随机取样,
-// 而带参数的端点才是能注入的地方, 必须优先保住。
+// When the archive item count far exceeds the budget a part of it inevitably has to be dropped.
+// Dropping in the order encountered amounts to random sampling, and the endpoints with parameters
+// are the places that can be injected, so they must be saved first.
 func TestAbsorbPassivePrefersParameterized(t *testing.T) {
 	c := passiveCrawler(t)
 	c.MaxPassiveEndpoints = 10
 
 	var raw []string
-	// 先放一批无参数的静态页, 让它们在遍历顺序上占先
+	// First put in a batch of static pages with no parameters, so they come first in traversal order
 	for i := 0; i < 200; i++ {
 		raw = append(raw, fmt.Sprintf("https://example.com/page-%c%c", 'a'+byte(i/26), 'a'+byte(i%26)))
 	}
-	// 再放少量带参数的
+	// Then put in a small number with parameters
 	for i := 0; i < 5; i++ {
 		raw = append(raw, fmt.Sprintf("https://example.com/search-%d?q=x&lang=fr", i))
 	}
 
 	seeds, st := c.AbsorbPassive(raw)
 	if st.Endpoints != 10 {
-		t.Fatalf("应当采纳 10 个端点, 实际 %d", st.Endpoints)
+		t.Fatalf("should adopt 10 endpoints, got %d", st.Endpoints)
 	}
 	withQ := 0
 	for _, s := range seeds {
@@ -68,15 +72,15 @@ func TestAbsorbPassivePrefersParameterized(t *testing.T) {
 		}
 	}
 	if withQ < 5 {
-		t.Errorf("带参数的端点应当全部保住, 实际只留下 %d 个种子", withQ)
+		t.Errorf("the endpoints with parameters should all be saved, got only %d seeds left", withQ)
 	}
 	if st.Points == 0 {
-		t.Error("带参数的归档地址应当产出注入点")
+		t.Error("an archive URL with parameters should produce injection points")
 	}
 }
 
-// TestAbsorbPassiveRespectsScope 验证超出授权范围的地址被丢弃。
-// 归档里返回什么不代表有权扫描它。
+// TestAbsorbPassiveRespectsScope checks that URLs outside the authorised scope are dropped.
+// Whatever the archives return does not mean there is a right to scan it.
 func TestAbsorbPassiveRespectsScope(t *testing.T) {
 	raw := []string{
 		"https://example.com/a?x=1",
@@ -86,11 +90,11 @@ func TestAbsorbPassiveRespectsScope(t *testing.T) {
 	}
 	seeds, st := passiveCrawler(t).AbsorbPassive(raw)
 	if st.OutOfScope != 2 {
-		t.Errorf("应当丢弃 2 条越界地址, 实际 %d", st.OutOfScope)
+		t.Errorf("should drop 2 out-of-scope URLs, got %d", st.OutOfScope)
 	}
 	for _, s := range seeds {
 		if strings.Contains(s, "evil.com") || strings.Contains(s, "notexample.com") {
-			t.Errorf("越界地址不应进入种子: %s", s)
+			t.Errorf("an out-of-scope URL should not get into the seeds: %s", s)
 		}
 	}
 }
@@ -105,10 +109,10 @@ func TestAbsorbPassiveDropsStaticAndDangerous(t *testing.T) {
 	}
 	_, st := passiveCrawler(t).AbsorbPassive(raw)
 	if st.Static != 3 {
-		t.Errorf("应当丢弃 3 条静态资源, 实际 %d", st.Static)
+		t.Errorf("should drop 3 static resources, got %d", st.Static)
 	}
 	if st.Dangerous != 1 {
-		t.Errorf("应当丢弃 1 条破坏性地址, 实际 %d", st.Dangerous)
+		t.Errorf("should drop 1 destructive URL, got %d", st.Dangerous)
 	}
 }
 
@@ -125,12 +129,12 @@ func TestNormalizePassive(t *testing.T) {
 	}
 	for in, want := range cases {
 		if got := normalizePassive(in); got != want {
-			t.Errorf("normalizePassive(%q) = %q, 期望 %q", in, got, want)
+			t.Errorf("normalizePassive(%q) = %q, want %q", in, got, want)
 		}
 	}
 }
 
-// TestPathNormalizationCollapsesIDs 验证路径里的各类 ID 都被归一。
+// TestPathNormalizationCollapsesIDs checks that every kind of ID in a path is normalised.
 func TestPathNormalizationCollapsesIDs(t *testing.T) {
 	sigs := map[string]bool{}
 	for _, u := range []string{
@@ -142,37 +146,37 @@ func TestPathNormalizationCollapsesIDs(t *testing.T) {
 		sigs[endpointSignature("GET", u, nil)] = true
 	}
 	if len(sigs) != 2 {
-		t.Errorf("数字 ID 与 UUID 应当各归并成一个端点, 实际产生 %d 个签名", len(sigs))
+		t.Errorf("numeric IDs and UUIDs should each merge into one endpoint, got %d signatures", len(sigs))
 	}
 
 	if !isUUID("7f629960-1917-4c4c-9d56-a6d84ea6d1a1") {
-		t.Error("应当识别标准 UUID")
+		t.Error("a standard UUID should be recognised")
 	}
 	if isUUID("7f629960-1917-4c4c-9d56-a6d84ea6d1az") {
-		t.Error("含非十六进制字符的不是 UUID")
+		t.Error("one containing a non-hex character is not a UUID")
 	}
 	if !looksRandom("zpbVRn2YlB") {
-		t.Error("大小写数字混排的长串应当判为随机令牌")
+		t.Error("a long run mixing upper case, lower case and digits should be judged a random token")
 	}
 	for _, s := range []string{"credit-pret", "products", "my_account", "AB"} {
 		if looksRandom(s) {
-			t.Errorf("%q 是正常路径段, 不应判为随机令牌", s)
+			t.Errorf("%q is a normal path segment, it should not be judged a random token", s)
 		}
 	}
 }
 
-// TestPassiveSubdomainsRespectScope 验证子域同样要过作用域闸门。
-// 证书透明度里查出来的域名不等于有权扫描它。
+// TestPassiveSubdomainsRespectScope checks that subdomains go through the scope gate just the same.
+// A domain name turned up in certificate transparency does not mean there is a right to scan it.
 func TestPassiveSubdomainsRespectScope(t *testing.T) {
 	c := passiveCrawler(t)
 	seeds, dropped := c.PassiveSubdomains([]string{
 		"api.example.com", "www.example.com", "evil.com", "api.example.com",
 	})
 	if len(seeds) != 2 {
-		t.Errorf("应当接受 2 个作用域内子域, 实际 %d", len(seeds))
+		t.Errorf("should accept 2 in-scope subdomains, got %d", len(seeds))
 	}
 	if dropped != 1 {
-		t.Errorf("应当丢弃 1 个越界子域, 实际 %d", dropped)
+		t.Errorf("should drop 1 out-of-scope subdomain, got %d", dropped)
 	}
 }
 
@@ -190,12 +194,13 @@ func TestPassiveParamNames(t *testing.T) {
 			}
 		}
 		if !hit {
-			t.Errorf("应当挖出参数名 %s, 实际 %v", want, names)
+			t.Errorf("should mine out the parameter name %s, got %v", want, names)
 		}
 	}
 }
 
-// TestWildcardTargetParsing 验证通配符目标的识别与域名提取。
+// TestWildcardTargetParsing checks the recognition of a wildcard target and the extraction of its
+// domain name.
 func TestWildcardTargetParsing(t *testing.T) {
 	wildcards := map[string]string{
 		"*.example.com":         "example.com",
@@ -205,10 +210,10 @@ func TestWildcardTargetParsing(t *testing.T) {
 	}
 	for in, want := range wildcards {
 		if !IsWildcard(in) {
-			t.Errorf("%q 应当识别为通配符目标", in)
+			t.Errorf("%q should be recognised as a wildcard target", in)
 		}
 		if got := WildcardDomain(in); got != want {
-			t.Errorf("WildcardDomain(%q) = %q, 期望 %q", in, got, want)
+			t.Errorf("WildcardDomain(%q) = %q, want %q", in, got, want)
 		}
 	}
 
@@ -216,15 +221,15 @@ func TestWildcardTargetParsing(t *testing.T) {
 		"example.com", "https://example.com/", "https://a.example.com/path?x=1",
 	} {
 		if IsWildcard(in) {
-			t.Errorf("%q 不是通配符目标", in)
+			t.Errorf("%q is not a wildcard target", in)
 		}
 	}
 }
 
-// TestPerHostPageCap 验证单个主机的页数上限。
+// TestPerHostPageCap checks the page cap for a single host.
 //
-// 通配符扫描下几十个主机共用一份全局页数预算, 其中随便一个内容站点
-// 就能把预算吃光, 剩下的主机连首页都轮不到。
+// Under a wildcard scan dozens of hosts share one global page budget, and any one content site among
+// them can eat the budget up, leaving the remaining hosts without a turn even at their home page.
 func TestPerHostPageCap(t *testing.T) {
 	cfg := config.Default()
 	cfg.Targets = []string{"https://example.com/"}
@@ -251,10 +256,10 @@ func TestPerHostPageCap(t *testing.T) {
 		perHost[hostOfURL(u)]++
 	}
 	if perHost["big.example.com"] > 3 {
-		t.Errorf("单个主机最多 3 页, 实际 %d", perHost["big.example.com"])
+		t.Errorf("a single host gets at most 3 pages, got %d", perHost["big.example.com"])
 	}
 	if perHost["small.example.com"] == 0 {
-		t.Error("大站点吃光额度后, 其他主机应当仍有机会被抓到")
+		t.Error("after a large site eats up the quota, the other hosts should still have a chance of being fetched")
 	}
 }
 
@@ -272,6 +277,6 @@ func TestPerHostCapDisabledByDefault(t *testing.T) {
 		links = append(links, fmt.Sprintf("https://a.example.com/p%d", i))
 	}
 	if n := len(c.collect(links)); n < 20 {
-		t.Errorf("未设置按主机上限时不应限量, 实际只留下 %d 条", n)
+		t.Errorf("with no per-host cap set there should be no limiting, only %d were left", n)
 	}
 }

@@ -13,12 +13,15 @@ import (
 	"github.com/r1s1226/rscan/internal/model"
 )
 
-// 被截断的回显不能当成"防护有效"。
+// A truncated reflection must not be taken for "protection holds".
 //
-// 这条守的是一次真实失败: 五个赏金目标一共 684 处回显, 100% 被判成
-// "已正确转义", 报告给出 0 条发现。查下来根因是判定把两件事混成了一件 ——
-// "探针没完整回来"(我们没看清) 和"字符被转义了"(防护做对了)。
-// 真实站点上参数有长度限制太常见, 两百多字符的全量探针经常回不全。
+// This one guards against a real failure: five bounty targets had 684 reflections in total, 100%
+// of them judged "encoded", and the report gave 0 findings. Tracing it down, the root cause was
+// that the verdict had merged two separate things --
+// "the probe did not come back whole" (we did not see clearly) and "the characters were encoded"
+// (the protection did its job).
+// Length limits on parameters are far too common on real sites, and the full probe of over two
+// hundred characters often does not come back in full.
 func TestTruncatedReflectionStillReported(t *testing.T) {
 	truncate := func(n int) func(string) string {
 		return func(q string) string {
@@ -53,10 +56,10 @@ func TestTruncatedReflectionStillReported(t *testing.T) {
 		wantFeasible bool
 		wantPartial  bool
 	}{
-		{"原样回显", func(q string) string { return q }, true, false},
-		{"截断到 40 字符", truncate(40), true, false},
-		{"截断到 100 字符", truncate(100), true, false},
-		{"全部实体编码", entity, false, false},
+		{"reflected verbatim", func(q string) string { return q }, true, false},
+		{"truncated to 40 characters", truncate(40), true, false},
+		{"truncated to 100 characters", truncate(100), true, false},
+		{"all entity-encoded", entity, false, false},
 	}
 
 	for _, c := range cases {
@@ -85,14 +88,14 @@ func TestTruncatedReflectionStillReported(t *testing.T) {
 
 			res := sc.probePoint(ctx, p)
 			if res.reflected == 0 {
-				t.Fatal("应当检测到回显")
+				t.Fatal("should have detected a reflection")
 			}
 			if res.feasible != c.wantFeasible {
-				t.Errorf("可利用判定 = %v, 期望 %v (判词: %s)",
+				t.Errorf("exploitability verdict = %v, want %v (verdict text: %s)",
 					res.feasible, c.wantFeasible, describeRecon(res))
 			}
 			if res.partial != c.wantPartial {
-				t.Errorf("未完整回显判定 = %v, 期望 %v", res.partial, c.wantPartial)
+				t.Errorf("incomplete-reflection verdict = %v, want %v", res.partial, c.wantPartial)
 			}
 			t.Logf("%s -> %s", c.name, describeRecon(res))
 		})

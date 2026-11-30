@@ -20,7 +20,7 @@ import (
 	"github.com/r1s1226/rscan/internal/httpx"
 )
 
-// c2Hits 记录测试服务端见到的每一个请求 (路径 + 查询串)。
+// c2Hits records every single request the test server saw (path + query string).
 type c2Hits struct {
 	mu   sync.Mutex
 	uris []string
@@ -38,13 +38,14 @@ func (h *c2Hits) list() []string {
 	return append([]string(nil), h.uris...)
 }
 
-// c2Crawl 用真实的客户端对给定目标跑一遍完整抓取。
+// c2Crawl runs one complete crawl against the given targets with a real client.
 func c2Crawl(t *testing.T, targets []string, tune func(*config.Config)) *Crawler {
 	t.Helper()
 	return c2CrawlHook(t, targets, tune, nil)
 }
 
-// c2CrawlHook 同 c2Crawl, 但允许在开跑前对爬虫本身做设置 (比如接日志)。
+// c2CrawlHook is the same as c2Crawl, but it allows the crawler itself to be set up before the run
+// starts (hooking up the log, for instance).
 func c2CrawlHook(t *testing.T, targets []string, tune func(*config.Config), hook func(*Crawler)) *Crawler {
 	t.Helper()
 	cfg := config.Default()
@@ -56,7 +57,7 @@ func c2CrawlHook(t *testing.T, targets []string, tune func(*config.Config), hook
 		tune(cfg)
 	}
 	if err := cfg.Compile(); err != nil {
-		t.Fatalf("配置编译失败: %v", err)
+		t.Fatalf("config compile failed: %v", err)
 	}
 	c := New(cfg, httpx.New(cfg))
 	if hook != nil {
@@ -65,12 +66,13 @@ func c2CrawlHook(t *testing.T, targets []string, tune func(*config.Config), hook
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	if err := c.Run(ctx); err != nil {
-		t.Fatalf("抓取失败: %v", err)
+		t.Fatalf("crawl failed: %v", err)
 	}
 	return c
 }
 
-// c2PointKeys 把注入点规整成"方法 位置:名字 地址"的集合, 便于两次抓取互相比对。
+// c2PointKeys tidies the injection points into a set of "method location:name URL", so that two
+// crawls can be compared against each other.
 func c2PointKeys(c *Crawler) map[string]bool {
 	out := map[string]bool{}
 	for _, p := range c.Points() {
@@ -84,15 +86,16 @@ var (
 	c2AspRe = regexp.MustCompile(`/\(S\([^)]*\)\)`)
 )
 
-// c2SessionSite 模拟"会话 ID 写进 URL"的站点: n 个真实页面, 每个页面都链向全部页面,
-// 而每条链接上都带一个此前没出现过的全新令牌 (爬虫没有 Cookie 罐, 容器就每次重发)。
+// c2SessionSite simulates a site that "writes the session ID into the URL": n real pages, every
+// page links to all of the pages, and every single link carries a brand-new token that has not
+// appeared before (the crawler has no cookie jar, so the container re-issues one every time).
 //
-// mode 取值:
+// mode takes:
 //
-//	jsessionid  /p3;jsessionid=<新令牌>
-//	aspnet      /(S(<新令牌>))/p3.aspx
-//	plain-js    /p3        (jsessionid 站点的对照: 同一批页面, 链接不带令牌)
-//	plain-asp   /p3.aspx   (aspnet 站点的对照)
+//	jsessionid  /p3;jsessionid=<new token>
+//	aspnet      /(S(<new token>))/p3.aspx
+//	plain-js    /p3        (the control for the jsessionid site: the same batch of pages, links with no token)
+//	plain-asp   /p3.aspx   (the control for the aspnet site)
 func c2SessionSite(t *testing.T, mode string, n int) (*httptest.Server, *c2Hits) {
 	t.Helper()
 	hits := &c2Hits{}
@@ -145,7 +148,8 @@ func c2NewCrawler(t *testing.T, target string) *Crawler {
 	return New(cfg, httpx.New(cfg))
 }
 
-// TestStripSessionTokens 逐条给出会被去掉的写法, 和绝不能动的写法。
+// TestStripSessionTokens gives, one by one, the variants that get stripped and the variants that
+// must never be touched.
 func TestStripSessionTokens(t *testing.T) {
 	strip := map[string]string{
 		"https://a.com/list;jsessionid=8F3A9C":               "https://a.com/list",
@@ -169,42 +173,43 @@ func TestStripSessionTokens(t *testing.T) {
 	}
 	for in, want := range strip {
 		if got := stripSessionTokens(in); got != want {
-			t.Errorf("stripSessionTokens(%q) = %q, 期望 %q", in, got, want)
+			t.Errorf("stripSessionTokens(%q) = %q, want %q", in, got, want)
 		}
 	}
 
-	// 下面这些一个字节都不能变。
+	// Not a single byte of the ones below may change.
 	keep := []string{
 		"https://a.com/",
 		"https://a.com/list?q=1&page=2",
-		"https://a.com/a;b=c",                        // 通用的矩阵参数, 是业务自己的语义
-		"https://a.com/a;v=1;lang=en/b",              // 同上
-		"https://a.com/a;matrix=jsessionid",          // 名字里出现 jsessionid 不算令牌
-		"https://a.com/sessionid=1",                  // 没有分号前缀, 不是路径参数
-		"https://a.com/x?a=1;jsessionid=zzz&b=2",     // 查询串里的不是路径参数, 也不能连带吃掉后面的 &b=2
-		"https://a.com/x?redirect=/y;jsessionid=zzz", // 同上
-		"https://a.com/x#a;jsessionid=zzz",           // 片段
-		"https://a.com/wiki/Foo_(bar)",               // 普通括号
-		"https://a.com/a/(b)/c",                      // 括号里不是 (S|A|F|X)(...) 结构
-		"https://a.com/(S)/x",                        // 同上
-		"https://a.com/(s(abc))/x",                   // ASP.NET 只发大写, 小写的不是它
-		"https://a.com/(Y(abc))/x",                   // 不认识的标记
-		"https://a.com/math/(S(1+2)3)",               // 括号没有闭合成 (S(..)) 后再跟 ), 不是令牌
-		"https://a.com/a;jsess=1",                    // 相近但不是已知会话名
-		"https://a.com/a;xjsessionid=1",              // 名字前多了字符, 是另一个参数
-		"https://a.com/%3Bjsessionid%3DAAA",          // 已编码的分号是普通字符
-		"https://a.com/dir;p=1/file;jsessionidx=2",   // 名字后多了字符
+		"https://a.com/a;b=c",                        // a generic matrix parameter, semantics of the application's own
+		"https://a.com/a;v=1;lang=en/b",              // as above
+		"https://a.com/a;matrix=jsessionid",          // jsessionid turning up in the name does not make it a token
+		"https://a.com/sessionid=1",                  // no semicolon prefix, so not a path parameter
+		"https://a.com/x?a=1;jsessionid=zzz&b=2",     // one in the query string is not a path parameter, and it must not swallow the trailing &b=2 along with it
+		"https://a.com/x?redirect=/y;jsessionid=zzz", // as above
+		"https://a.com/x#a;jsessionid=zzz",           // a fragment
+		"https://a.com/wiki/Foo_(bar)",               // ordinary parentheses
+		"https://a.com/a/(b)/c",                      // what is inside the parentheses is not an (S|A|F|X)(...) structure
+		"https://a.com/(S)/x",                        // as above
+		"https://a.com/(s(abc))/x",                   // ASP.NET only issues uppercase, a lowercase one is not it
+		"https://a.com/(Y(abc))/x",                   // a marker it does not recognise
+		"https://a.com/math/(S(1+2)3)",               // the parentheses do not close as (S(..)) followed by another ), so not a token
+		"https://a.com/a;jsess=1",                    // close to one, but not a known session name
+		"https://a.com/a;xjsessionid=1",              // an extra character in front of the name makes it another parameter
+		"https://a.com/%3Bjsessionid%3DAAA",          // an encoded semicolon is an ordinary character
+		"https://a.com/dir;p=1/file;jsessionidx=2",   // an extra character after the name
 		"not a url",
 		"",
 	}
 	for _, in := range keep {
 		if got := stripSessionTokens(in); got != in {
-			t.Errorf("stripSessionTokens(%q) = %q, 必须原样返回", in, got)
+			t.Errorf("stripSessionTokens(%q) = %q, must be returned unchanged", in, got)
 		}
 	}
 }
 
-// 归档里同一个页面带着各种会话 ID 存了很多份, 归并之后应当只剩一个端点。
+// The archives store many copies of one and the same page carrying all sorts of session IDs; after
+// the merge only one endpoint should be left.
 func TestAbsorbPassiveCollapsesSessionVariants(t *testing.T) {
 	c := c2NewCrawler(t, "https://example.com/")
 	var raw []string
@@ -214,19 +219,21 @@ func TestAbsorbPassiveCollapsesSessionVariants(t *testing.T) {
 	}
 	seeds, st := c.AbsorbPassive(raw)
 	if st.Distinct != 2 {
-		t.Errorf("两个页面各存了 200 份不同令牌的变体, 应当归并成 2 个端点, 实际 %d", st.Distinct)
+		t.Errorf("two pages each stored as 200 variants with different tokens should merge into 2 endpoints, got %d", st.Distinct)
 	}
 	for _, s := range seeds {
 		if strings.Contains(s, "jsessionid") || strings.Contains(s, "/(S(") {
-			t.Errorf("种子里不该有会话令牌: %s", s)
+			t.Errorf("there should be no session token in a seed: %s", s)
 		}
 	}
 }
 
-// 对照: normalizeURL 的输出与"会话令牌改动之前"的实现逐字节相同 —— 不管地址带不带令牌。
-// 令牌只参与去重键 (sessionKey), 不能改写任何要抓取、要登记的地址; 剥令牌只留给归档地址。
+// control: the output of normalizeURL is byte for byte the same as the implementation "before the
+// session-token change" -- whether or not the URL carries a token.
+// The token takes part in the dedup key (sessionKey) only; it must not rewrite any URL that is to
+// be fetched or registered. Stripping tokens is reserved for archive URLs.
 func TestNormalizeURLUnchangedForEveryInput(t *testing.T) {
-	// old 是改动前 normalizeURL 的原样拷贝。
+	// old is a verbatim copy of normalizeURL from before the change.
 	old := func(raw string) string {
 		u, err := url.Parse(raw)
 		if err != nil {
@@ -244,22 +251,23 @@ func TestNormalizeURLUnchangedForEveryInput(t *testing.T) {
 	corpus := append(c2TokenlessCorpus(), c2TokenisedCorpus()...)
 	for _, in := range corpus {
 		if got, want := normalizeURL(in), old(in); got != want {
-			t.Errorf("normalizeURL(%q) = %q, 改动前是 %q", in, got, want)
+			t.Errorf("normalizeURL(%q) = %q, before the change it was %q", in, got, want)
 		}
 	}
 	for _, in := range c2TokenlessCorpus() {
 		if got := stripSessionTokens(in); got != in {
-			t.Errorf("stripSessionTokens 改动了无令牌地址 %q -> %q", in, got)
+			t.Errorf("stripSessionTokens changed the token-free URL %q -> %q", in, got)
 		}
 		if got := sessionKey(in); got != in {
-			t.Errorf("sessionKey 改动了无令牌地址 %q -> %q", in, got)
+			t.Errorf("sessionKey changed the token-free URL %q -> %q", in, got)
 		}
 	}
-	t.Logf("对照 %d 条地址", len(corpus))
+	t.Logf("control over %d URLs", len(corpus))
 }
 
-// c2TokenisedCorpus 造一批带会话令牌的地址 (路径参数、ASP.NET 无 Cookie 段、
-// 令牌出现在查询串和片段里的迷惑写法)。
+// c2TokenisedCorpus builds a batch of URLs carrying session tokens (path parameters, ASP.NET
+// cookieless segments, and the confusing forms where the token turns up in the query string and in
+// the fragment).
 func c2TokenisedCorpus() []string {
 	hosts := []string{"a.com", "a.com:80", "www.a.com:8443"}
 	paths := []string{
@@ -282,26 +290,31 @@ func c2TokenisedCorpus() []string {
 	return out
 }
 
-// 热路径: collect 对每条链接、takeParam 对每个参数都要算一次键。
-// 几乎所有 URL 都没有令牌, 这时必须直接返回原串 —— 不进正则, 不分配。
+// The hot path: collect has to compute a key once for every link, takeParam once for every
+// parameter.
+// Almost no URL has a token, and in that case the original string must be returned directly -- no
+// regex, no allocation.
 func TestSessionKeyDoesNotAllocateForTokenlessURLs(t *testing.T) {
 	for _, u := range []string{
 		"https://a.com/news/12345.html?id=7&page=2",
 		"https://a.com/wiki/Foo_(bar)",
-		"https://a.com/x?redirect=/y;jsessionid=zzz", // 令牌在查询串里, 不归它管
+		"https://a.com/x?redirect=/y;jsessionid=zzz", // the token is in the query string, which is none of its business
 		"/a/b/c",
 	} {
 		if n := testing.AllocsPerRun(50, func() { _ = sessionKey(u) }); n != 0 {
-			t.Errorf("sessionKey(%q) 分配了 %v 次, 期望 0", u, n)
+			t.Errorf("sessionKey(%q) allocated %v times, want 0", u, n)
 		}
 	}
 }
 
-// TestSessionKey 逐条给出"取值被抹掉"的写法, 和必须原样返回的写法。
+// TestSessionKey gives, one by one, the variants whose "value gets wiped out" and the variants that
+// must be returned unchanged.
 //
-// 键的两个性质是整套去重的地基:
-//  1. 令牌取值不同、其余相同的两个地址, 键相同 (同一个页面的令牌变体只算一个);
-//  2. 带令牌的写法和不带令牌的写法, 键不同 (不带令牌的请求没有会话, 顶替不了带令牌的)。
+// The two properties of the key are the foundation of the whole dedup:
+//  1. two URLs that differ in the token value and are otherwise the same have the same key (the
+//     token variants of one and the same page count as one);
+//  2. a variant with a token and a variant without one have different keys (a request without a
+//     token has no session, so it cannot stand in for one with a token).
 func TestSessionKey(t *testing.T) {
 	for in, want := range map[string]string{
 		"https://a.com/list;jsessionid=8F3A9C":               "https://a.com/list;jsessionid=",
@@ -316,21 +329,21 @@ func TestSessionKey(t *testing.T) {
 		"/x;jsessionid=X":                                    "/x;jsessionid=",
 	} {
 		if got := sessionKey(in); got != want {
-			t.Errorf("sessionKey(%q) = %q, 期望 %q", in, got, want)
+			t.Errorf("sessionKey(%q) = %q, want %q", in, got, want)
 		}
 	}
 
-	// 性质 1: 换令牌, 键不变
+	// property 1: swap the token, the key does not change
 	for _, pair := range [][2]string{
 		{"https://a.com/list;jsessionid=AAA?q=1", "https://a.com/list;jsessionid=BBBBBB?q=1"},
 		{"https://a.com/(S(aaa))/x.aspx", "https://a.com/(S(bbb))/x.aspx"},
 		{"https://a.com/(S(aaa))/x.aspx", "https://a.com/(A(bbb))/x.aspx"},
 	} {
 		if sessionKey(pair[0]) != sessionKey(pair[1]) {
-			t.Errorf("令牌不同的变体键应当相同: %q vs %q", pair[0], pair[1])
+			t.Errorf("variants with different tokens should have the same key: %q vs %q", pair[0], pair[1])
 		}
 	}
-	// 性质 2: 有令牌与没有令牌, 键不同; 令牌之外不同的页面, 键也不同
+	// property 2: with a token and without one, the keys differ; pages that differ outside the token have different keys too
 	for _, pair := range [][2]string{
 		{"https://a.com/list;jsessionid=AAA", "https://a.com/list"},
 		{"https://a.com/(S(aaa))/x.aspx", "https://a.com/x.aspx"},
@@ -338,11 +351,11 @@ func TestSessionKey(t *testing.T) {
 		{"https://a.com/list;jsessionid=AAA?p=1", "https://a.com/list;jsessionid=AAA?p=2"},
 	} {
 		if sessionKey(pair[0]) == sessionKey(pair[1]) {
-			t.Errorf("不该被归成一个键: %q vs %q", pair[0], pair[1])
+			t.Errorf("these should not be folded into one key: %q vs %q", pair[0], pair[1])
 		}
 	}
 
-	// 下面这些一个字节都不能变 (和 stripSessionTokens 的 keep 清单同一批)。
+	// Not a single byte of the ones below may change (the same batch as stripSessionTokens's keep list).
 	for _, in := range []string{
 		"https://a.com/", "https://a.com/list?q=1&page=2", "https://a.com/a;b=c", "https://a.com/a;v=1;lang=en/b",
 		"https://a.com/a;matrix=jsessionid", "https://a.com/sessionid=1",
@@ -350,15 +363,16 @@ func TestSessionKey(t *testing.T) {
 		"https://a.com/x#a;jsessionid=zzz", "https://a.com/wiki/Foo_(bar)", "https://a.com/a/(b)/c",
 		"https://a.com/(s(abc))/x", "https://a.com/(Y(abc))/x", "https://a.com/a;jsess=1",
 		"https://a.com/a;xjsessionid=1", "https://a.com/%3Bjsessionid%3DAAA", "not a url", "",
-		"https://a.com/list;jsessionid=", // 取值本来就是空的: 已经是键的写法
+		"https://a.com/list;jsessionid=", // the value was empty to begin with: already in the form of a key
 	} {
 		if got := sessionKey(in); got != in {
-			t.Errorf("sessionKey(%q) = %q, 必须原样返回", in, got)
+			t.Errorf("sessionKey(%q) = %q, must be returned unchanged", in, got)
 		}
 	}
 }
 
-// c2TokenlessCorpus 造一批形态各异、但都不含会话令牌的地址。
+// c2TokenlessCorpus builds a batch of URLs of all different shapes, none of which contains a
+// session token.
 func c2TokenlessCorpus() []string {
 	hosts := []string{"a.com", "www.a.com:8080", "a.com:80", "a.com:443", "[::1]:9000", "u:p@a.com", "x.a.com."}
 	paths := []string{
@@ -382,20 +396,21 @@ func c2TokenlessCorpus() []string {
 	return out
 }
 
-// c2EachRealArchive 对真实站点归档导出的每份 URL 列表调用一次 fn。
+// c2EachRealArchive calls fn once for every URL list exported from a real site's archive.
 //
-// 语料是从真实站点归档里导出的几万条 URL, 不随仓库分发:
-// 用 RSCAN_REAL_URLS 指到存放 *.txt 的目录 (每行一条), 没给就跳过。
-// 目录里不是 URL 的行 (日志之类) 会被忽略。
+// The corpus is tens of thousands of URLs exported from real site archives and is not distributed
+// with the repository: point RSCAN_REAL_URLS at the directory holding the *.txt files (one per
+// line); without it the test is skipped.
+// Lines in the directory that are not URLs (logs and the like) are ignored.
 func c2EachRealArchive(t *testing.T, fn func(name string, urls []string)) {
 	t.Helper()
 	dir := os.Getenv("RSCAN_REAL_URLS")
 	if dir == "" {
-		t.Skip("没给 RSCAN_REAL_URLS, 跳过")
+		t.Skip("RSCAN_REAL_URLS was not given, skipping")
 	}
 	files, _ := filepath.Glob(filepath.Join(dir, "*.txt"))
 	if len(files) == 0 {
-		t.Skipf("%s 下没有 *.txt", dir)
+		t.Skipf("no *.txt under %s", dir)
 	}
 	for _, f := range files {
 		fh, err := os.Open(f)
@@ -418,8 +433,9 @@ func c2EachRealArchive(t *testing.T, fn func(name string, urls []string)) {
 	}
 }
 
-// 真实归档里 0 条地址会被 stripSessionTokens 改动, 去重键 sessionKey 也和地址本身一模一样 ——
-// 也就是说对没有令牌的站点, "按键去重"和"按地址去重"逐条等价。
+// Not one URL in the real archives is changed by stripSessionTokens, and the dedup key sessionKey
+// is exactly the same as the URL itself -- which is to say that for a site without tokens, "dedup
+// by key" and "dedup by URL" are equivalent one by one.
 func TestSessionTokenNoChangeOnRealArchives(t *testing.T) {
 	total, changed, keyDiff := 0, 0, 0
 	c2EachRealArchive(t, func(name string, urls []string) {
@@ -428,19 +444,19 @@ func TestSessionTokenNoChangeOnRealArchives(t *testing.T) {
 			if got := stripSessionTokens(line); got != line {
 				changed++
 				if changed <= 10 {
-					t.Logf("被改动: %s -> %s", line, got)
+					t.Logf("changed: %s -> %s", line, got)
 				}
 			}
 			if got := sessionKey(line); got != line {
 				keyDiff++
 				if keyDiff <= 10 {
-					t.Logf("键和地址不同: %s -> %s", line, got)
+					t.Logf("the key differs from the URL: %s -> %s", line, got)
 				}
 			}
 		}
 	})
-	t.Logf("真实归档 %d 条地址, 被改动 %d 条, 键不同 %d 条", total, changed, keyDiff)
+	t.Logf("real archives: %d URLs, %d changed, %d with a different key", total, changed, keyDiff)
 	if changed != 0 || keyDiff != 0 {
-		t.Errorf("%d 条真实地址被 stripSessionTokens 改动, %d 条的键和地址不同, 期望都是 0", changed, keyDiff)
+		t.Errorf("%d real URLs were changed by stripSessionTokens, %d have a key that differs from the URL, want 0 for both", changed, keyDiff)
 	}
 }

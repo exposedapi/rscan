@@ -15,11 +15,13 @@ import (
 	"time"
 )
 
-// noSuchHost 只认"域名确定不存在": DNSError 且 IsNotFound, 不带 IsTimeout / IsTemporary。
-// 其余一律不是定论, 按老办法重试 —— 尤其不能靠错误文字猜。
+// noSuchHost only accepts "the domain definitely does not exist": a DNSError with IsNotFound, and
+// without IsTimeout / IsTemporary.
+// Everything else is no definitive conclusion at all and is retried the old way -- and above all it must
+// never be guessed from the error text.
 func TestNoSuchHostClassification(t *testing.T) {
 	wrap := func(err error) error {
-		// 与 http.Client 实际返回的层次一致: url.Error -> net.OpError -> DNSError
+		// the same layering http.Client actually returns: url.Error -> net.OpError -> DNSError
 		return &url.Error{Op: "Get", URL: "http://x.test/", Err: &net.OpError{Op: "dial", Net: "tcp", Err: err}}
 	}
 	cases := []struct {
@@ -30,26 +32,26 @@ func TestNoSuchHostClassification(t *testing.T) {
 	}{
 		{"nil", nil, false, ""},
 		{"NXDOMAIN", wrap(&net.DNSError{Err: "no such host", Name: "Gone.Example.TEST.", IsNotFound: true}), true, "gone.example.test"},
-		{"NXDOMAIN 没带主机名仍是定论", wrap(&net.DNSError{Err: "no such host", IsNotFound: true}), true, ""},
-		{"NXDOMAIN 裸错误", &net.DNSError{Err: "no such host", Name: "a.test", IsNotFound: true}, true, "a.test"},
-		{"NXDOMAIN 被 fmt.Errorf 再包一层", fmt.Errorf("抓取失败: %w", wrap(&net.DNSError{Name: "a.test", IsNotFound: true})), true, "a.test"},
-		{"不存在但标了超时", wrap(&net.DNSError{Name: "a.test", IsNotFound: true, IsTimeout: true}), false, ""},
-		{"不存在但标了临时", wrap(&net.DNSError{Name: "a.test", IsNotFound: true, IsTemporary: true}), false, ""},
-		{"临时错误", wrap(&net.DNSError{Err: "server misbehaving", Name: "a.test", IsTemporary: true}), false, ""},
-		{"DNS 超时", wrap(&net.DNSError{Err: "i/o timeout", Name: "a.test", IsTimeout: true}), false, ""},
-		{"DNSError 什么标志都没有", wrap(&net.DNSError{Err: "no such host", Name: "a.test"}), false, ""},
-		{"只有文字的 no such host", errors.New("lookup a.test: no such host"), false, ""},
+		{"NXDOMAIN with no hostname is still a definitive conclusion", wrap(&net.DNSError{Err: "no such host", IsNotFound: true}), true, ""},
+		{"bare NXDOMAIN error", &net.DNSError{Err: "no such host", Name: "a.test", IsNotFound: true}, true, "a.test"},
+		{"NXDOMAIN wrapped once more by fmt.Errorf", fmt.Errorf("crawl failed: %w", wrap(&net.DNSError{Name: "a.test", IsNotFound: true})), true, "a.test"},
+		{"does not exist but flagged as a timeout", wrap(&net.DNSError{Name: "a.test", IsNotFound: true, IsTimeout: true}), false, ""},
+		{"does not exist but flagged as temporary", wrap(&net.DNSError{Name: "a.test", IsNotFound: true, IsTemporary: true}), false, ""},
+		{"temporary error", wrap(&net.DNSError{Err: "server misbehaving", Name: "a.test", IsTemporary: true}), false, ""},
+		{"DNS timeout", wrap(&net.DNSError{Err: "i/o timeout", Name: "a.test", IsTimeout: true}), false, ""},
+		{"DNSError with no flag at all", wrap(&net.DNSError{Err: "no such host", Name: "a.test"}), false, ""},
+		{"no such host in the text only", errors.New("lookup a.test: no such host"), false, ""},
 		{"ECONNREFUSED", wrap(syscall.ECONNREFUSED), false, ""},
-		{"连接被重置", wrap(syscall.ECONNRESET), false, ""},
+		{"connection reset by peer", wrap(syscall.ECONNRESET), false, ""},
 		{"EOF", wrap(io.EOF), false, ""},
-		{"TLS 记录头错误", wrap(tls.RecordHeaderError{Msg: "first record does not look like a TLS handshake"}), false, ""},
-		{"证书校验错误", wrap(&tls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}}), false, ""},
-		{"拨号超时", wrap(&net.OpError{Op: "dial", Err: timeoutErr{}}), false, ""},
+		{"TLS record header error", wrap(tls.RecordHeaderError{Msg: "first record does not look like a TLS handshake"}), false, ""},
+		{"certificate verification error", wrap(&tls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}}), false, ""},
+		{"dial timeout", wrap(&net.OpError{Op: "dial", Err: timeoutErr{}}), false, ""},
 	}
 	for _, tc := range cases {
 		name, ok := noSuchHost(tc.err)
 		if ok != tc.wantOK || name != tc.wantName {
-			t.Errorf("%s: 得到 (%q, %v), 期望 (%q, %v)", tc.name, name, ok, tc.wantName, tc.wantOK)
+			t.Errorf("%s: got (%q, %v), want (%q, %v)", tc.name, name, ok, tc.wantName, tc.wantOK)
 		}
 	}
 }
@@ -62,33 +64,35 @@ func (timeoutErr) Temporary() bool { return true }
 
 var _ net.Error = timeoutErr{}
 
-// 已确认不存在的域名集合必须有界: 满了就不再登记新的 (不淘汰旧的),
-// 超出的域名只是失去"后续请求直接失败"这一层加速, 内存始终有界。
+// The set of domains confirmed non-existent must be bounded: once it is full no new one is registered
+// (and no old one is evicted), a domain beyond that only loses the "later requests fail outright"
+// layer of speed-up, and memory stays bounded throughout.
 func TestDeadHostSetIsBounded(t *testing.T) {
 	var d deadHosts
 	if d.has("a.test") {
-		t.Fatal("空集合不该命中")
+		t.Fatal("an empty set must not match")
 	}
 	for i := 0; i < maxDeadHosts+500; i++ {
 		d.add(fmt.Sprintf("h%d.example.test", i))
 	}
 	if n := d.size(); n != maxDeadHosts {
-		t.Fatalf("集合大小应封顶在 %d, 实际 %d", maxDeadHosts, n)
+		t.Fatalf("the set size should be capped at %d, got %d", maxDeadHosts, n)
 	}
 	if !d.has("h0.example.test") || !d.has(fmt.Sprintf("h%d.example.test", maxDeadHosts-1)) {
-		t.Error("满之前登记的域名应保留")
+		t.Error("the domains registered before it was full should be kept")
 	}
 	if d.has(fmt.Sprintf("h%d.example.test", maxDeadHosts)) {
-		t.Error("满之后的域名不该被登记")
+		t.Error("a domain after it is full must not be registered")
 	}
-	// 重复登记已有的不改变大小
+	// registering one that is already there again does not change the size
 	d.add("h1.example.test")
 	if n := d.size(); n != maxDeadHosts {
-		t.Errorf("重复登记后大小应不变, 实际 %d", n)
+		t.Errorf("the size should not change after a repeat registration, got %d", n)
 	}
 }
 
-// fakeClock 是可以手动拨动的时钟, 让"到期"的断言不用真等。
+// fakeClock is a clock that can be moved by hand, so the "expired" assertions do not have to really
+// wait.
 type fakeClock struct {
 	mu sync.Mutex
 	t  time.Time
@@ -108,35 +112,37 @@ func (c *fakeClock) Advance(d time.Duration) {
 
 func newFakeClock() *fakeClock { return &fakeClock{t: time.Unix(1_700_000_000, 0)} }
 
-// 记忆是有期限的: 假的 NXDOMAIN (网络抖动、DNS 不可达时在 Windows 上很常见)
-// 不能把存活主机在整轮扫描里一直丢掉, 到期后要重新给它一次机会。
+// The memory has a lifetime: a false NXDOMAIN (very common on Windows when the network jitters or DNS
+// is unreachable) must not drop a live host for a whole scan round, so once it expires the host has to
+// be given another chance.
 func TestDeadHostEntriesExpire(t *testing.T) {
 	clk := newFakeClock()
 	d := deadHosts{now: clk.Now}
 	d.add("a.example.test")
 	clk.Advance(deadHostTTL - time.Second)
 	if !d.has("a.example.test") {
-		t.Error("有效期内应命中")
+		t.Error("it should match while it is still valid")
 	}
 	clk.Advance(2 * time.Second)
 	if d.has("a.example.test") {
-		t.Error("过期后不该再命中")
+		t.Error("it must not match any more once expired")
 	}
 	if d.size() != 0 {
-		t.Errorf("过期条目应被清掉, 集合大小 %d", d.size())
+		t.Errorf("an expired entry should be cleared out, set size %d", d.size())
 	}
 
-	// 重新确认会刷新有效期
+	// confirming it again refreshes the lifetime
 	d.add("b.example.test")
 	clk.Advance(deadHostTTL - time.Second)
 	d.add("b.example.test")
 	clk.Advance(deadHostTTL - time.Second)
 	if !d.has("b.example.test") {
-		t.Error("重新登记应刷新有效期")
+		t.Error("registering it again should refresh the lifetime")
 	}
 }
 
-// 集合满了之后, 已过期的条目要让位给新的, 否则老条目会把名额永久占住。
+// Once the set is full, expired entries have to make way for new ones, or old entries would hold their
+// slots for ever.
 func TestDeadHostFullSetEvictsOnlyExpired(t *testing.T) {
 	clk := newFakeClock()
 	d := deadHosts{now: clk.Now}
@@ -145,19 +151,20 @@ func TestDeadHostFullSetEvictsOnlyExpired(t *testing.T) {
 	}
 	d.add("fresh.example.test")
 	if d.has("fresh.example.test") {
-		t.Fatal("集合满且没有过期条目时, 新域名不该挤掉旧的")
+		t.Fatal("with the set full and no expired entry, a new domain must not squeeze out an old one")
 	}
 	clk.Advance(deadHostTTL + time.Second)
 	d.add("fresh.example.test")
 	if !d.has("fresh.example.test") {
-		t.Error("旧条目过期后, 新域名应能登记")
+		t.Error("once the old entries expire, a new domain should be able to register")
 	}
 	if n := d.size(); n != 1 {
-		t.Errorf("过期条目应在登记时清掉, 集合大小应为 1, 实际 %d", n)
+		t.Errorf("expired entries should be cleared out on registration, the set size should be 1, got %d", n)
 	}
 }
 
-// 多个协程同时登记和查询: 不能崩 (并发写 map 会直接 fatal), 也不能超出上限。
+// Several goroutines registering and querying at the same time: it must not crash (a concurrent map
+// write is an outright fatal) and must not go over the cap either.
 func TestDeadHostSetConcurrentUse(t *testing.T) {
 	var d deadHosts
 	var wg sync.WaitGroup
@@ -175,23 +182,24 @@ func TestDeadHostSetConcurrentUse(t *testing.T) {
 	}
 	wg.Wait()
 	if n := d.size(); n != maxDeadHosts {
-		t.Errorf("16×500 个不同域名并发登记后应恰好封顶在 %d, 实际 %d", maxDeadHosts, n)
+		t.Errorf("after 16×500 different domains are registered concurrently it should be capped at exactly %d, got %d", maxDeadHosts, n)
 	}
 }
 
-// 空集合的查询走无锁快路径, 不能因为多了这道检查拖慢没有死域名的常规扫描。
+// A query on an empty set takes the lock-free fast path: this extra check must not slow down the
+// ordinary scan that has no dead domains at all.
 func TestDeadHostEmptySetIsCheap(t *testing.T) {
 	var d deadHosts
 	allocs := testing.AllocsPerRun(1000, func() { _ = d.has("a.example.test") })
 	if allocs != 0 {
-		t.Errorf("空集合查询不该有分配, 实际 %v", allocs)
+		t.Errorf("a query on an empty set should not allocate, got %v", allocs)
 	}
 	start := time.Now()
 	for i := 0; i < 1_000_000; i++ {
 		_ = d.has("a.example.test")
 	}
 	if el := time.Since(start); el > 2*time.Second {
-		t.Errorf("100 万次空集合查询耗时 %v, 快路径失效了", el)
+		t.Errorf("1 million queries on an empty set took %v, the fast path is broken", el)
 	}
 }
 
@@ -203,12 +211,13 @@ func TestNormHost(t *testing.T) {
 		".":                  "",
 	} {
 		if got := normHost(in); got != want {
-			t.Errorf("normHost(%q) = %q, 期望 %q", in, got, want)
+			t.Errorf("normHost(%q) = %q, want %q", in, got, want)
 		}
 	}
 }
 
-// requestHost 从请求地址里取规范化的主机名; 解析不了就没有主机名, 走原来的路径。
+// requestHost takes the normalised hostname out of the request URL; if that cannot be parsed there is
+// no hostname and the original path is taken.
 func TestRequestHost(t *testing.T) {
 	for in, want := range map[string]string{
 		"http://Gone.Example.test:8080/a?b=1": "gone.example.test",
@@ -218,13 +227,15 @@ func TestRequestHost(t *testing.T) {
 		"":                                    "",
 	} {
 		if got := requestHost(in); got != want {
-			t.Errorf("requestHost(%q) = %q, 期望 %q", in, got, want)
+			t.Errorf("requestHost(%q) = %q, want %q", in, got, want)
 		}
 	}
 }
 
-// 假的 NXDOMAIN 造成的空窗由探针收窄: 网络恢复之后, 第一个到了探测时间的请求就把主机捡回来,
-// 不必等记忆到期。(刚建立记忆时允许立刻探一次, 所以恢复得恰好在确认之后的情形也马上能用。)
+// The blind window a false NXDOMAIN opens is narrowed by the probe: once the network recovers, the
+// first request that reaches the probe time picks the host back up, with no need to wait for the
+// memory to expire. (A freshly built memory is allowed one probe at once, so the case where recovery
+// lands right after the confirmation is usable immediately too.)
 func TestDeadHostRecoversAtTheProbeNotAtTTLExpiry(t *testing.T) {
 	live := liveServer(t)
 	var dials dialLog
@@ -238,26 +249,28 @@ func TestDeadHostRecoversAtTheProbeNotAtTTLExpiry(t *testing.T) {
 	}), nil)
 	clk := simulate(c)
 
-	confirmDead(t, c, clk, "blip.example.test") // 网络抖动期间: 两次完整的确认, 跨过宽限期被记上
-	// 抖动过去了, 记忆离到期还很远 (钟一秒都没走): 第一个后来的请求就是探针, 捡回主机
+	confirmDead(t, c, clk, "blip.example.test") // while the network jitters: two full confirmations, crossing the grace period and being recorded
+	// the jitter is over and the memory is far from expiring (the clock has not moved a second): the
+	// first later request is the probe and picks the host back up
 	down.Store(false)
 	resp, err := c.Do(t.Context(), getReq("http://blip.example.test/"))
 	if err != nil || resp.Text() != "<html>live</html>" {
-		t.Fatalf("恢复后的第一个请求 (探针) 应成功: %v", err)
+		t.Fatalf("the first request after recovery (the probe) should succeed: %v", err)
 	}
 	if c.dead.size() != 0 {
-		t.Error("探针应答之后记忆应被忘掉")
+		t.Error("once the probe is answered the memory should be forgotten")
 	}
 	if !c.answered.has("blip.example.test") {
-		t.Error("探针应答之后应记为应答过的主机")
+		t.Error("once the probe is answered it should be recorded as a host that answered")
 	}
 	if got := dials.get("blip.example.test"); got != 7 {
-		t.Errorf("整个过程应拨号 7 次 (两次确认各 3 次失败 + 探针 1 次), 实际 %d", got)
+		t.Errorf("the whole run should dial 7 times (3 failures for each of the two confirmations + 1 probe), got %d", got)
 	}
 }
 
-// 到期后确认它确实还不存在: 跟第一次一样付满三次尝试 (退避重试照旧), 而且宽限期重新计:
-// 要再有两次跨过宽限期的完整确认才重新记住。
+// Confirming after expiry that it really still does not exist: it pays the full three attempts just
+// like the first time (backoff retries as usual), and the grace period starts over: it takes two more
+// full confirmations crossing the grace period before it is remembered again.
 func TestDeadHostReconfirmationRetriesLikeTheFirstTime(t *testing.T) {
 	var dials dialLog
 	c := newDeadHostClient(t, failingDial(&dials, "", func(h string) error { return nxdomain(h) }), nil)
@@ -267,29 +280,30 @@ func TestDeadHostReconfirmationRetriesLikeTheFirstTime(t *testing.T) {
 	clk.Advance(deadHostTTL + time.Second)
 	_, err := c.Do(t.Context(), getReq("http://gone.example.test/"))
 	if errors.Is(err, ErrHostUnresolvable) {
-		t.Fatalf("到期后应重新去问一次, 而不是仍快速失败: %v", err)
+		t.Fatalf("after expiry it should go and ask once more instead of still failing fast: %v", err)
 	}
 	if c.Sent() != 9 || c.Failures() != 9 || dials.get("gone.example.test") != 9 {
-		t.Errorf("重新确认应跟第一次一样花 3 次尝试: sent=%d failures=%d dials=%d", c.Sent(), c.Failures(), dials.get("gone.example.test"))
+		t.Errorf("re-confirmation should cost 3 attempts just like the first time: sent=%d failures=%d dials=%d", c.Sent(), c.Failures(), dials.get("gone.example.test"))
 	}
 	if c.dead.has("gone.example.test") {
-		t.Error("到期后的第一次确认只是嫌疑 (宽限期重新计), 不该立刻又被记上")
+		t.Error("the first confirmation after expiry is only a suspect (the grace period starts over), it must not be recorded again straight away")
 	}
-	// 再一次跨过宽限期的完整确认: 重新被记住。之后第一个请求是探针 (一次尝试), 再之后快速失败、不再拨号
+	// one more full confirmation crossing the grace period: remembered again. The first request after
+	// that is the probe (one attempt), and the ones after that fail fast and no longer dial
 	clk.Advance(deadHostGrace)
 	if _, err := c.Do(t.Context(), getReq("http://gone.example.test/")); errors.Is(err, ErrHostUnresolvable) {
-		t.Fatalf("宽限期内的确认仍是完整的真实请求: %v", err)
+		t.Fatalf("a confirmation inside the grace period is still a full real request: %v", err)
 	}
 	if !c.dead.has("gone.example.test") {
-		t.Fatal("重新确认跨过宽限期之后应再次被记住")
+		t.Fatal("once re-confirmation crosses the grace period it should be remembered again")
 	}
 	if _, err := c.Do(t.Context(), getReq("http://gone.example.test/")); errors.Is(err, ErrHostUnresolvable) {
-		t.Errorf("重新确认之后的第一个请求应是探针: %v", err)
+		t.Errorf("the first request after re-confirmation should be the probe: %v", err)
 	}
 	if _, err := c.Do(t.Context(), getReq("http://gone.example.test/")); !errors.Is(err, ErrHostUnresolvable) {
-		t.Errorf("重新确认之后应再次被记住: %v", err)
+		t.Errorf("after re-confirmation it should be remembered again: %v", err)
 	}
 	if got := dials.get("gone.example.test"); got != 13 {
-		t.Errorf("被记住之后不该再拨号 (9 次确认 + 3 次重新确认 + 1 个探针), 累计 %d 次", got)
+		t.Errorf("once remembered it should not dial any more (9 for the confirmations + 3 for the re-confirmation + 1 probe), %d in total", got)
 	}
 }

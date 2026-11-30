@@ -17,21 +17,28 @@ import (
 	"github.com/r1s1226/rscan/internal/model"
 )
 
-// 重放测试: 把真实站点 (某门户的两次扫描) 和生成站点的"抓取事件流"喂给真实的并行 DOM 代码
-// (索引、闸门、悔恨闸、提前检测、续测、收尾阶段补缺), 数浏览器访问次数, 对比默认流程。
+// Replay test: the "crawl event streams" of a real site (two scans of a portal) and of
+// generated sites are fed to the real parallel DOM code (the index, the gate, the regret
+// governor, early detection, carrying rounds on, topping up gaps in the wrap-up stage); the
+// number of browser visits is counted and compared with the default flow.
 //
-// 浏览器是假的 (只数访问), 调度被同步地一步步驱动 (放行 -> 马上做完), 相当于"DOM 一侧算力无限":
-// 这是对提前检测额外成本的上界 —— 现实里 DOM 一侧更慢, 放行的页面更少, 额外成本也更小。
+// The browser is fake (it only counts visits) and the scheduling is driven synchronously step
+// by step (released -> finished at once), which amounts to "unlimited compute on the DOM
+// side": this is an upper bound on the extra cost of early detection -- in reality the DOM
+// side is slower, fewer pages are released, and the extra cost is smaller too.
 //
-// 数据来自 testdata/replay: 两份真实抓取事件流 (一条一行: P 页面 / Q 注入点), 页面脚本挖出的名字
-// 用四份真实打包产物挖出的名字清单顶替 (按主机取一份), 以及三次扫描里最大的几个主机的注入点序列。
-// 访问次数按"第一轮 + 补缺 + 消息 + 查询串批次"计, 不含原型链污染探测 (每页固定 6 次, 两种流程相同)。
+// The data comes from testdata/replay: two real crawl event streams (one per line: P page /
+// Q injection point), with the names mined from a page's scripts substituted by the name
+// lists mined from four real bundles (one taken per host), plus the injection-point sequences
+// of the largest few hosts across three scans. The visit count is reckoned as "the first
+// round + topping up + messages + query string batches", excluding prototype-chain pollution
+// probes (a fixed 6 per page, the same in both flows).
 
 type rEv struct {
 	page  bool
 	key   string
-	name  string   // 注入点: 参数名
-	mined []string // 页面: 脚本挖出的名字
+	name  string   // injection point: the parameter name
+	mined []string // page: the names mined from the scripts
 }
 
 func loadBundles(t *testing.T) [][]string {
@@ -66,7 +73,9 @@ func loadEvents(t *testing.T, name string, bundles [][]string) []rEv {
 		if len(p) != 3 {
 			continue
 		}
-		// 爬虫登记页面事件时已经去掉了地址里的片段 (stripFragmentURL); 录下来的数据里还带着, 这里补上同样的处理
+		// When the crawler registers a page event it has already stripped the fragment from the URL
+		// (stripFragmentURL); the recorded data still carries it, so the same handling is applied
+		// here
 		p[1] = stripFragment(p[1])
 		if p[0] == "Q" {
 			evs = append(evs, rEv{key: p[1], name: p[2]})
@@ -84,8 +93,9 @@ func loadEvents(t *testing.T, name string, bundles [][]string) []rEv {
 	return evs
 }
 
-// loadHostSlices 读各主机的注入点序列, 每个目标地址当作一个"没有脚本的页面",
-// 在它的第一个注入点出现时完成 (真实的名字动态 + 合成的页面结构; 全是依赖排名的页面, 最坏情形)。
+// loadHostSlices reads the injection-point sequence of each host, treats every target URL as
+// a "page with no scripts", and completes it when its first injection point appears (real name
+// dynamics + a synthetic page structure; every page depends on the ranking, the worst case).
 func loadHostSlices(t *testing.T, name string) map[string][]rEv {
 	f, err := os.Open("testdata/replay/" + name)
 	if err != nil {
@@ -131,11 +141,13 @@ func (r replayResult) earlyPct() float64 {
 }
 
 func (r replayResult) String() string {
-	return fmt.Sprintf("提前 %4d/%4d 页 (%.0f%%; 独立 %d 依赖 %d) | 访问 默认 %6d 并行 %6d 多 %+.2f%% | 补缺口 %d 跳过 %d 整页 %d | 悔恨闸 %v",
+	return fmt.Sprintf("early %4d/%4d pages (%.0f%%; independent %d dependent %d) | visits default %6d parallel %6d more %+.2f%% | topped up %d skipped %d whole page %d | regret governor %v",
 		r.early, r.pages, r.earlyPct(), r.indep, r.dep, r.offLoads, r.onLoads, r.extraPct(), r.finalDelta, r.finalSkipped, r.finalFresh, r.latched)
 }
 
-// countLoads 数假浏览器收到的、属于"第一轮 / 补缺 / 消息 / 查询串"的访问 (不含污染探测和载荷确认)。
+// countLoads counts the visits the fake browser received that belong to "the first round /
+// topping up / messages / the query string" (excluding pollution probes and payload
+// confirmations).
 func countLoads(f *fakeDOM) int {
 	n := 0
 	for _, c := range f.callLog() {
@@ -147,7 +159,8 @@ func countLoads(f *fakeDOM) int {
 	return n
 }
 
-// replay 按事件流驱动一遍并行 DOM, 再和默认流程比。
+// replay drives parallel DOM once through the event stream, then compares it with the default
+// flow.
 func replay(t *testing.T, evs []rEv, gate GateParams, tune func(*DOMStreamOptions)) replayResult {
 	t.Helper()
 	feed := &fakeFeed{}
@@ -163,7 +176,7 @@ func replay(t *testing.T, evs []rEv, gate GateParams, tune func(*DOMStreamOption
 		tune(&opt)
 	}
 	d := s.newDOMStream(context.Background(), opt)
-	d.noWorkers = true // 同步驱动, 不要后台协程
+	d.noWorkers = true // driven synchronously, no background goroutines
 
 	var res replayResult
 	pageKeys := map[string]bool{}
@@ -183,12 +196,12 @@ func replay(t *testing.T, evs []rEv, gate GateParams, tune func(*DOMStreamOption
 		}
 		pageKeys[e.key] = true
 		feed.page(e.key, e.mined, nil)
-		clock += 3 // 悔恨闸每 2 秒最多查一次: 每个页面事件让时钟走 3 秒, 相当于每页都查
+		clock += 3 // the regret governor checks at most once every 2 seconds: letting the clock advance 3 seconds per page event amounts to checking on every page
 		d.absorb()
 		drain()
 	}
 	d.absorb()
-	o1 := d.Stats() // 抓取期间 (重叠期) 提前测过的页面数
+	o1 := d.Stats() // the number of pages tested early during the crawl (the overlap)
 	d.CrawlEnded()
 	drain()
 	d.Stop()
@@ -206,14 +219,16 @@ func replay(t *testing.T, evs []rEv, gate GateParams, tune func(*DOMStreamOption
 	gs := newTestScanner(g)
 	gs.ScanDOM(context.Background(), targets)
 	res.offLoads = countLoads(g)
-	// 并行流程探测过的 (页面, 位置, 名字) 必须是默认流程的超集
+	// The (page, location, name) triples the parallel flow probed must be a superset of the
+	// default flow's
 	if miss := diffKeys(g.probed(), f.probed()); len(miss) > 0 {
-		t.Errorf("探测集合缺 %d 项, 例如 %v", len(miss), miss[:min(3, len(miss))])
+		t.Errorf("the probe set is missing %d items, e.g. %v", len(miss), miss[:min(3, len(miss))])
 	}
 	return res
 }
 
-// 真实站点 (某门户) 的两份事件流: 提前检测覆盖一半左右的页面, 而总访问次数几乎不变。
+// The two event streams from the real site (a portal): early detection covers about half the
+// pages, while the total number of visits barely changes.
 func TestReplayRealStreams(t *testing.T) {
 	bundles := loadBundles(t)
 	for _, c := range []struct {
@@ -221,9 +236,12 @@ func TestReplayRealStreams(t *testing.T) {
 		minEarly  float64
 		maxExtraP float64
 	}{
-		// live2: 抓取后期全站参数名排名还在漂, 提前测过的依赖页面几乎都要补一次精确位置的片段探针
-		// (保留名单不再算覆盖, 见 fragCovered): 实测 +2.73%。旧规则 (保留名单算覆盖) 下是 +0.0x%, 代价换来的是
-		// "只读片段前缀的页面也不漏" 的覆盖保证。live.ev 排名稳定, 代价 +0.29%。
+		// live2: late in the crawl the site-wide parameter-name ranking is still drifting, so almost
+		// every dependent page tested early needs one more fragment probe at the exact position (the
+		// reserve list no longer counts as coverage, see fragCovered): measured at +2.73%. Under the
+		// old rule (the reserve list counting as coverage) it was +0.0x%; what the cost buys is the
+		// coverage guarantee that "a page which reads only the fragment prefix is not missed either".
+		// live.ev has a stable ranking, cost +0.29%.
 		{"live2.ev.tsv", 50, 3.0},
 		{"live.ev.tsv", 45, 0.5},
 	} {
@@ -232,21 +250,24 @@ func TestReplayRealStreams(t *testing.T) {
 			r := replay(t, evs, DefaultGate, nil)
 			t.Logf("%s: %s", c.file, r)
 			if r.earlyPct() < c.minEarly {
-				t.Errorf("提前检测的页面应当不少于 %.0f%%: %.1f%%", c.minEarly, r.earlyPct())
+				t.Errorf("the pages detected early should be no fewer than %.0f%%: %.1f%%", c.minEarly, r.earlyPct())
 			}
 			if r.extraPct() > c.maxExtraP {
-				t.Errorf("额外的浏览器访问应当不超过 %.1f%%: %.2f%%", c.maxExtraP, r.extraPct())
+				t.Errorf("the extra browser visits should be no more than %.1f%%: %.2f%%", c.maxExtraP, r.extraPct())
 			}
 			if r.onLoads < r.offLoads {
-				t.Errorf("并行流程的访问不该比默认流程还少 (那就是少测了): %d < %d", r.onLoads, r.offLoads)
+				t.Errorf("the parallel flow should not visit less than the default flow (that would mean testing less): %d < %d", r.onLoads, r.offLoads)
 			}
 		})
 	}
 }
 
-// 单主机切片: 每个目标都是依赖全站排名的页面 (没有脚本名字可凑数), 最坏情形。
-// 默认闸门 (预热 60 页 + 150 页稳定) 下额外访问要有界 (不超过 1%); 把闸门放低到 30/60 只当压力观察:
-// 记录数字、检查探测集合仍是超集, 不卡阈值 (放低闸门就是在拿额外访问换更早的开始)。
+// Single-host slices: every target is a page that depends on the site-wide ranking (it has no
+// script names to make up the numbers), the worst case.
+// Under the default gate (warm-up 60 pages + 150 pages stable) the extra visits must be
+// bounded (no more than 1%); lowering the gate to 30/60 is only a stress observation: record
+// the numbers, check that the probe set is still a superset, and enforce no threshold
+// (lowering the gate is exactly trading extra visits for an earlier start).
 func TestReplaySingleHostDependentOnly(t *testing.T) {
 	stress := GateParams{Warmup: 30, Stable: 60}
 	for _, name := range []string{"host_live.tsv", "host_live2.tsv", "host_live3.tsv"} {
@@ -258,22 +279,22 @@ func TestReplaySingleHostDependentOnly(t *testing.T) {
 		sort.Strings(hs)
 		for _, h := range hs {
 			r := replay(t, hosts[h], DefaultGate, nil)
-			t.Logf("%s %s (默认闸门): %s", name, h, r)
+			t.Logf("%s %s (default gate): %s", name, h, r)
 			if r.extraPct() > 1.0 {
-				t.Errorf("%s %s (默认闸门): 额外访问 %.2f%% 超过 1%%", name, h, r.extraPct())
+				t.Errorf("%s %s (default gate): extra visits %.2f%% exceed 1%%", name, h, r.extraPct())
 			}
 			rs := replay(t, hosts[h], stress, nil)
-			t.Logf("%s %s (压力: 闸门 30/60): %s", name, h, rs)
+			t.Logf("%s %s (stress: gate 30/60): %s", name, h, rs)
 		}
 	}
 }
 
-// ---- 生成站点 ----
+// ---- generated sites ----
 
 type lateHV struct {
 	name string
-	at   float64 // 在抓取进行到这个比例时第一次出现
-	on   int     // 出现后有几个端点 (表单) 带着它
+	at   float64 // first appears when the crawl has reached this fraction
+	on   int     // how many endpoints (forms) carry it once it has appeared
 }
 
 type siteSpec struct {
@@ -411,31 +432,32 @@ func genScenarios() []siteSpec {
 		hvEarly: []string{"q", "search", "url", "redirect", "lang", "tab", "page", "returnUrl"}}
 	mk := func(name string, f func(*siteSpec)) siteSpec { s := base; s.name = name; f(&s); return s }
 	return []siteSpec{
-		mk("S1 模板站点, 六成页面共用脚本, 高价值名字都在前期", func(s *siteSpec) { s.bundleFrac = 0.6; s.bundle = junkBundle }),
-		mk("S2 同 S1, 三个高价值名字在 30%/60%/90% 处才出现", func(s *siteSpec) {
+		mk("S1 template-based site, six tenths of the pages share a script, the high-value names are all early", func(s *siteSpec) { s.bundleFrac = 0.6; s.bundle = junkBundle }),
+		mk("S2 same as S1, three high-value names appear only at 30%/60%/90%", func(s *siteSpec) {
 			s.bundleFrac = 0.6
 			s.bundle = junkBundle
 			s.late = []lateHV{{"callback", 0.3, 3}, {"msg", 0.6, 3}, {"jumpUrl", 0.9, 2}}
 		}),
-		mk("S3 站点自造名字很多 (3000 个, 重复少), 无脚本", func(s *siteSpec) { s.siteNames = 3000; s.zipfS = 1.2; s.hvEarly = []string{"q", "url"} }),
-		mk("S4 表单为主, 无脚本, 300 个自造名字, 高价值名字在前期", func(s *siteSpec) { s.bundleFrac = 0 }),
-		mk("S5 表单为主, 无脚本, 高价值名字每 8% 出现一个", func(s *siteSpec) {
+		mk("S3 many names the site invents itself (3000 of them, few repeats), no scripts", func(s *siteSpec) { s.siteNames = 3000; s.zipfS = 1.2; s.hvEarly = []string{"q", "url"} }),
+		mk("S4 mostly forms, no scripts, 300 names it invents itself, the high-value names are early", func(s *siteSpec) { s.bundleFrac = 0 }),
+		mk("S5 mostly forms, no scripts, one high-value name appears every 8%", func(s *siteSpec) {
 			s.bundleFrac = 0
 			s.hvEarly = []string{"q"}
 			s.late = []lateHV{{"search", 0.08, 2}, {"url", 0.16, 2}, {"redirect", 0.24, 2}, {"next", 0.32, 2}, {"lang", 0.4, 2},
 				{"tab", 0.48, 2}, {"page", 0.56, 2}, {"title", 0.64, 2}, {"msg", 0.72, 2}, {"callback", 0.8, 2}, {"jumpUrl", 0.88, 2}, {"name", 0.96, 2}}
 		}),
-		mk("S5b 同 S5, 但晚到的名字是后缀型 (不在静态名单里)", func(s *siteSpec) {
+		mk("S5b same as S5, but the late names are suffix-style (not in the static list)", func(s *siteSpec) {
 			s.bundleFrac = 0
 			s.hvEarly = []string{"q"}
 			s.late = []lateHV{{"jumpUrl", 0.08, 2}, {"backUrl", 0.16, 2}, {"imgUrl", 0.24, 2}, {"postUrl", 0.32, 2}, {"nextLink", 0.4, 2}, {"fooRedirect", 0.48, 2}, {"cbUrl", 0.56, 2}}
 		}),
-		mk("S6 小站点, 40 页", func(s *siteSpec) { s.pages = 40; s.templates = 12; s.bundleFrac = 0.5; s.bundle = junkBundle }),
-		mk("S7 脚本为主的单页应用, 九成页面带脚本", func(s *siteSpec) { s.bundleFrac = 0.9; s.bundle = junkBundle }),
+		mk("S6 small site, 40 pages", func(s *siteSpec) { s.pages = 40; s.templates = 12; s.bundleFrac = 0.5; s.bundle = junkBundle }),
+		mk("S7 a script-heavy single-page app, nine tenths of the pages carry a script", func(s *siteSpec) { s.bundleFrac = 0.9; s.bundle = junkBundle }),
 	}
 }
 
-// 生成站点的最坏情形: 额外访问不超过 4% (超过 5% 直接判错)。
+// The worst case on the generated sites: extra visits of no more than 4% (over 5% is an
+// outright failure).
 func TestReplayGeneratedSites(t *testing.T) {
 	var mu sync.Mutex
 	worst := 0.0
@@ -447,26 +469,28 @@ func TestReplayGeneratedSites(t *testing.T) {
 			worst = math.Max(worst, r.extraPct())
 			mu.Unlock()
 			if r.extraPct() > 4 {
-				t.Errorf("额外访问 %.2f%% 超过 4%%", r.extraPct())
+				t.Errorf("extra visits %.2f%% exceed 4%%", r.extraPct())
 			}
 			if r.extraPct() > 5 {
-				t.Fatalf("额外访问 %.2f%% 超过硬上限 5%%", r.extraPct())
+				t.Fatalf("extra visits %.2f%% exceed the hard cap of 5%%", r.extraPct())
 			}
 			if r.onLoads < r.offLoads {
-				t.Errorf("并行流程的访问不该比默认少: %d < %d", r.onLoads, r.offLoads)
+				t.Errorf("the parallel flow should not visit less than the default: %d < %d", r.onLoads, r.offLoads)
 			}
 		})
 	}
-	t.Logf("生成站点里最坏的额外访问: %.2f%%", worst)
+	t.Logf("the worst extra visits across the generated sites: %.2f%%", worst)
 }
 
-// 乱序 Seq / 重复页面键的事件流: 索引仍与 BuildDOMTargets 一致 (在 domstream_index_test.go 里),
-// 这里验证整条流水线在这种流上依然覆盖全部 (探测集合是默认流程的超集)。
+// An event stream with out-of-order Seq / duplicate page keys: the index still agrees with
+// BuildDOMTargets (that is covered in domstream_index_test.go); here we verify that the whole
+// pipeline still covers everything on such a stream (the probe set is a superset of the
+// default flow's).
 func TestReplayDuplicateKeysAndOutOfOrderSeq(t *testing.T) {
 	rng := newRand(5)
 	var evs []rEv
 	for i := 0; i < 400; i++ {
-		key := fmt.Sprintf("http://dup.test/p%d", rng.Intn(120)) // 大量重复的页面键
+		key := fmt.Sprintf("http://dup.test/p%d", rng.Intn(120)) // a great many duplicate page keys
 		var mined []string
 		for k := rng.Intn(14); k > 0; k-- {
 			mined = append(mined, fmt.Sprintf("n%02d", rng.Intn(40)))
@@ -477,8 +501,8 @@ func TestReplayDuplicateKeysAndOutOfOrderSeq(t *testing.T) {
 		evs = append(evs, rEv{page: true, key: key, mined: mined})
 	}
 	r := replay(t, evs, GateParams{Warmup: 20, Stable: 30}, nil)
-	t.Logf("重复键: %s", r)
+	t.Logf("duplicate keys: %s", r)
 	if r.onLoads < r.offLoads {
-		t.Errorf("并行流程的访问不该比默认少: %d < %d", r.onLoads, r.offLoads)
+		t.Errorf("the parallel flow should not visit less than the default: %d < %d", r.onLoads, r.offLoads)
 	}
 }

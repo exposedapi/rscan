@@ -17,9 +17,11 @@ import (
 	"github.com/r1s1226/rscan/internal/testapp"
 )
 
-// 真浏览器的取消测试 (短模式跳过, 只在加锁的单独运行里跑):
-// 引擎在并行 DOM 开启的状态下被取消 -- 返回要及时, 回调过的发现数等于报告里的发现数,
-// 返回之后不再有回调, 不留 goroutine, 不留这次运行建出来的浏览器临时目录。
+// The cancellation test with a real browser (skipped in short mode, run only in a locked run of its
+// own): the engine is cancelled while parallel DOM is on -- the return must be prompt, the number
+// of findings called back equals the number of findings in the report, there are no more callbacks
+// after the return, no goroutine is left behind, and no browser temp directory built by this run is
+// left behind.
 
 type countSink struct {
 	logs     atomic.Int64
@@ -59,14 +61,14 @@ func chromedpDirs() map[string]bool {
 
 func TestParallelDOMCancelWithRealBrowser(t *testing.T) {
 	if testing.Short() {
-		t.Skip("需要启动 Chrome, 跳过短模式")
+		t.Skip("needs to start Chrome, skipping in short mode")
 	}
 	for _, c := range []struct {
 		name  string
 		after time.Duration
 	}{
-		{"抓取期间取消", 25 * time.Second},
-		{"抓取结束之后取消", 70 * time.Second},
+		{"cancelled during the crawl", 25 * time.Second},
+		{"cancelled after the crawl has ended", 70 * time.Second},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			app := testapp.New()
@@ -100,18 +102,18 @@ func TestParallelDOMCancelWithRealBrowser(t *testing.T) {
 				t.Fatalf("Run: %v", err)
 			}
 			if over := elapsed - c.after; over > 25*time.Second {
-				t.Fatalf("取消之后 %v 才返回", over)
+				t.Fatalf("returned only %v after the cancel", over)
 			}
-			t.Logf("取消于 %v, 返回于 %v (多 %v); 回调 %d 条发现, 报告 %d 条", c.after, elapsed.Round(time.Millisecond), (elapsed - c.after).Round(time.Millisecond), sink.findings.Load(), len(res.Report.Findings))
+			t.Logf("cancelled at %v, returned at %v (%v more); %d findings called back, %d in the report", c.after, elapsed.Round(time.Millisecond), (elapsed - c.after).Round(time.Millisecond), sink.findings.Load(), len(res.Report.Findings))
 			if !res.Interrupted {
-				t.Errorf("应当标记为被中断")
+				t.Errorf("it should be marked as interrupted")
 			}
 			time.Sleep(500 * time.Millisecond)
 			if sink.late.Load() != 0 {
-				t.Errorf("返回之后还有 %d 条发现被回调", sink.late.Load())
+				t.Errorf("%d findings were still called back after the return", sink.late.Load())
 			}
 			if int(sink.findings.Load()) != len(res.Report.Findings) {
-				t.Errorf("回调 %d 条, 报告 %d 条", sink.findings.Load(), len(res.Report.Findings))
+				t.Errorf("%d called back, %d in the report", sink.findings.Load(), len(res.Report.Findings))
 			}
 			deadline := time.Now().Add(15 * time.Second)
 			for runtime.NumGoroutine() > base+4 && time.Now().Before(deadline) {
@@ -123,17 +125,17 @@ func TestParallelDOMCancelWithRealBrowser(t *testing.T) {
 				buf = buf[:runtime.Stack(buf, true)]
 				for _, marker := range []string{"(*DOMStream)", "scanDOMIncremental", "ScanDOMResume", "verify.(*Browser)"} {
 					if strings.Contains(string(buf), marker) {
-						t.Errorf("取消之后还有 %s 相关的协程:\n%s", marker, buf)
+						t.Errorf("there are still goroutines related to %s after the cancel:\n%s", marker, buf)
 						break
 					}
 				}
-				t.Logf("goroutine %d (基线 %d): 多出来的多半是 HTTP 空闲连接", n, base)
+				t.Logf("goroutine %d (baseline %d): the extra ones are most likely idle HTTP connections", n, base)
 			}
-			// 这次运行建出来的浏览器临时目录应当已经删掉
+			// The browser temp directories built by this run should already have been deleted
 			time.Sleep(2 * time.Second)
 			for d := range chromedpDirs() {
 				if !before[d] {
-					t.Errorf("取消之后还留着本次建出的浏览器临时目录: %s", d)
+					t.Errorf("a browser temp directory built by this run is still there after the cancel: %s", d)
 				}
 			}
 		})

@@ -18,21 +18,22 @@ func liveSample(param string) *model.Finding {
 		Confidence: model.ConfInjectable, URL: "https://t.example.com/s?q=1",
 		Method: "GET", Location: model.LocQuery, Param: param,
 		Context: model.CtxScriptString, Kept: `<>"'/();=`,
-		Filtered:    `\ -> (删除)`,
+		Filtered:    `\ -> (deleted)`,
 		Suggested:   []string{`";alert(1);//`, `"-alert(1)-"`},
 		ProbeURL:    "https://t.example.com/s?q=probe",
 		CURL:        "curl -i -sk 'https://t.example.com/s?q=probe'",
 		Evidence:    `var x = "probe";`,
-		Remediation: "改用 JSON 序列化。",
+		Remediation: "Use JSON serialisation instead.",
 		DetectedAt:  time.Now(),
 	}
 }
 
-// TestLiveWriterEachLineStandsAlone 是即时落档的核心性质。
+// TestLiveWriterEachLineStandsAlone is the core property of live-writing.
 //
-// 每写一条就得是一条完整可解析的记录。扫描随时可能中断, 到那时文件里
-// 已有的内容必须仍然能读 —— 这正是用 JSONL 而不是 JSON 数组的原因:
-// 数组要等到结尾的方括号才算合法, 中断一次整份文件就废了。
+// Every record written has to be a complete, parsable record on its own. The scan may be cut off
+// at any moment, and at that point whatever is already in the file must still be readable -- which
+// is exactly why JSONL is used rather than a JSON array: an array is only legal once the closing
+// bracket is there, so one interruption wastes the whole file.
 func TestLiveWriterEachLineStandsAlone(t *testing.T) {
 	dir := t.TempDir()
 	w, err := NewLiveWriter(dir, "https://t.example.com/")
@@ -42,16 +43,16 @@ func TestLiveWriterEachLineStandsAlone(t *testing.T) {
 
 	for i := 1; i <= 5; i++ {
 		if err := w.Write(liveSample("p"+string(rune('a'+i))), i); err != nil {
-			t.Fatalf("第 %d 条落档失败: %v", i, err)
+			t.Fatalf("live-writing record %d failed: %v", i, err)
 		}
-		// 每写一条就立刻校验文件, 模拟"此刻中断"
+		// Check the file right after each record is written, simulating "cut off at this moment"
 		jp, _ := w.Paths()
 		got := countValidLines(t, jp)
 		if got != i {
-			t.Fatalf("写了 %d 条之后, 文件里应有 %d 条完整记录, 实际 %d 条", i, i, got)
+			t.Fatalf("after writing %d records the file should hold %d complete records, got %d", i, i, got)
 		}
 	}
-	w.Close("结束")
+	w.Close("finished")
 }
 
 func countValidLines(t *testing.T, path string) int {
@@ -72,18 +73,19 @@ func countValidLines(t *testing.T, path string) int {
 		}
 		var fd model.Finding
 		if err := json.Unmarshal([]byte(line), &fd); err != nil {
-			t.Errorf("存在无法解析的行: %v", err)
+			t.Errorf("there is a line that cannot be parsed: %v", err)
 			continue
 		}
 		if fd.ID == "" || fd.Param == "" {
-			t.Error("记录缺少关键字段")
+			t.Error("the record is missing a key field")
 		}
 		n++
 	}
 	return n
 }
 
-// TestLiveWriterTextIsActionable 验证文本落档足以让人直接接手。
+// TestLiveWriterTextIsActionable checks that the text live-write file is enough for a person to
+// take over directly.
 func TestLiveWriterTextIsActionable(t *testing.T) {
 	dir := t.TempDir()
 	w, err := NewLiveWriter(dir, "https://t.example.com/")
@@ -93,7 +95,7 @@ func TestLiveWriterTextIsActionable(t *testing.T) {
 	if err := w.Write(liveSample("q"), 1); err != nil {
 		t.Fatal(err)
 	}
-	w.Close("共 1 条")
+	w.Close("1 record in total")
 
 	_, tp := w.Paths()
 	data, err := os.ReadFile(tp)
@@ -103,16 +105,17 @@ func TestLiveWriterTextIsActionable(t *testing.T) {
 	text := string(data)
 
 	for _, want := range []string{
-		"t.example.com", "参数", "脚本字符串", "存活",
-		`";alert(1);//`, "探针", "复现", "abc12345", "共 1 条",
+		"t.example.com", "parameter", "JS string", "kept",
+		`";alert(1);//`, "probe", "reproduce", "abc12345", "1 record in total",
 	} {
 		if !strings.Contains(text, want) {
-			t.Errorf("文本落档缺少内容: %q", want)
+			t.Errorf("the text live-write file is missing content: %q", want)
 		}
 	}
 }
 
-// TestLiveWriterAppendsNotTruncates 验证重复打开不会冲掉已有结果。
+// TestLiveWriterAppendsNotTruncates checks that reopening does not flush away results already
+// there.
 func TestLiveWriterAppendsNotTruncates(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "pre.jsonl")
@@ -128,7 +131,7 @@ func TestLiveWriterAppendsNotTruncates(t *testing.T) {
 
 	data, _ := os.ReadFile(path)
 	if !strings.Contains(string(data), "old") {
-		t.Error("追加模式不应冲掉已有内容")
+		t.Error("append mode should not flush away content already there")
 	}
 }
 
@@ -141,24 +144,24 @@ func TestSafeNameHandlesMessyTargets(t *testing.T) {
 	}
 	for in, want := range cases {
 		if got := safeName(in); got != want {
-			t.Errorf("safeName(%q) = %q, 期望 %q", in, got, want)
+			t.Errorf("safeName(%q) = %q, want %q", in, got, want)
 		}
 	}
 	long := safeName("https://" + strings.Repeat("a", 200) + ".com/")
 	if len(long) > 48 {
-		t.Errorf("文件名应当截短, 实际 %d 字符", len(long))
+		t.Errorf("the file name should be truncated, got %d characters", len(long))
 	}
 }
 
 func TestRenderFindingBriefIsCompact(t *testing.T) {
 	out := RenderFindingBrief(liveSample("q"), 3)
 	if !strings.Contains(out, "#3") {
-		t.Error("紧凑提示应当带编号")
+		t.Error("the compact notice should carry the number")
 	}
 	if n := strings.Count(out, "\n"); n > 8 {
-		t.Errorf("终端提示应当紧凑, 实际 %d 行", n)
+		t.Errorf("the terminal notice should be compact, got %d lines", n)
 	}
-	if !strings.Contains(out, "存活字符") {
-		t.Error("终端提示应当包含存活字符, 那是判断能否利用的关键")
+	if !strings.Contains(out, "chars kept") {
+		t.Error("the terminal notice should contain the chars kept, that is the key to whether it can be exploited")
 	}
 }

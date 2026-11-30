@@ -18,7 +18,7 @@ import (
 
 const c2WPMarkup = `<html><head><link rel="stylesheet" href="/wp-content/themes/x/style.css"></head><body>blog</body></html>`
 
-// c2LogSink 收集爬虫打出的日志行。
+// c2LogSink collects the log lines the crawler prints.
 type c2LogSink struct {
 	mu    sync.Mutex
 	lines []string
@@ -42,7 +42,7 @@ func (l *c2LogSink) count(sub string) int {
 	return n
 }
 
-// c2QueryPoints 返回落在某个主机前缀下的查询注入点, 形如 "/wp-login.php redirect_to"。
+// c2QueryPoints returns the query injection points that fall under a given host prefix, in the form "/wp-login.php redirect_to".
 func c2QueryPoints(c *Crawler, hostPrefix string) []string {
 	var out []string
 	seen := map[string]bool{}
@@ -69,10 +69,11 @@ func c2WPResponse() *httpx.Response {
 	}
 }
 
-// 同一个产品摆在同一次扫描的三个主机上: 每个主机都该登记它的已知入口。
+// The same product sits on three hosts in one scan: every host should register its known entries.
 //
-// 原来 noteTech 按产品名一次性去重, 入口只在第一个主机上登记 ——
-// 而每个主机是各自独立部署的一套, 其余两个主机上的 wp-login.php 从来没人问过。
+// noteTech used to deduplicate by product name once and for all, so the entries were registered on
+// the first host only -- yet each host is its own independent deployment, and nobody ever asked for
+// the wp-login.php on the other two hosts.
 func TestTechEntriesRegisteredOnEveryHost(t *testing.T) {
 	mk := func() *httptest.Server {
 		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -101,28 +102,28 @@ func TestTechEntriesRegisteredOnEveryHost(t *testing.T) {
 	for name, srv := range map[string]*httptest.Server{"A": a, "B": b, "C": c3} {
 		got := c2QueryPoints(cw, srv.URL)
 		if strings.Join(got, "|") != strings.Join(want, "|") {
-			t.Errorf("主机 %s 上的入口注入点 = %v, 期望 %v", name, got, want)
+			t.Errorf("entry injection points on host %s = %v, want %v", name, got, want)
 		}
 	}
 
-	// Techs 是按产品名的报告, 口径不变: 三个主机也只有一条。
+	// Techs is the report keyed by product name and its basis is unchanged: three hosts still give just one row.
 	techs := cw.Techs()
 	if len(techs) != 1 || techs["WordPress"] == "" {
-		t.Errorf("Techs() 应当只有 WordPress 一项, 实际 %v", techs)
+		t.Errorf("Techs() should have the WordPress item only, got %v", techs)
 	}
-	// 日志只在第一次认出时打一条, 不随主机数重复。
-	if n := sink.count("识别到 WordPress"); n != 1 {
-		t.Errorf("\"识别到 WordPress\" 应当只打 1 次, 实际 %d 次: %v", n, sink.lines)
+	// The log prints one line only the first time something is identified, it does not repeat with the number of hosts.
+	if n := sink.count("identified WordPress"); n != 1 {
+		t.Errorf("\"identified WordPress\" should be printed 1 time only, got %d times: %v", n, sink.lines)
 	}
 }
 
-// c2CrawlWith 和 c2Crawl 一样, 只是在跑之前接上日志。
+// c2CrawlWith is the same as c2Crawl, only it hooks up the log before the run.
 func c2CrawlWith(t *testing.T, targets []string, tune func(*config.Config), logf func(string, ...any)) *Crawler {
 	t.Helper()
 	return c2CrawlHook(t, targets, tune, func(c *Crawler) { c.Log = logf })
 }
 
-// 单主机对照: 同一个主机上再多几个页面命中同一个产品, 不该重复登记, 也不该重复打日志。
+// Single-host control: a few more pages on the same host matching the same product should not be registered again, and should not be logged again either.
 func TestTechEntriesRegisteredOncePerHost(t *testing.T) {
 	c := c2NewCrawler(t, "https://example.com/")
 	var sink c2LogSink
@@ -131,26 +132,26 @@ func TestTechEntriesRegisteredOncePerHost(t *testing.T) {
 	base := mustURLC2(t, "https://a.example.com/blog/1")
 	first := c.noteTech(base, c2WPResponse())
 	if len(first) != len(fingerprint.EntriesFor("WordPress")) {
-		t.Fatalf("第一次应当返回 WordPress 的全部 %d 个入口, 实际 %v", len(fingerprint.EntriesFor("WordPress")), first)
+		t.Fatalf("the first time should return all %d WordPress entries, got %v", len(fingerprint.EntriesFor("WordPress")), first)
 	}
 	pointsAfterFirst := len(c.Points())
 	if pointsAfterFirst == 0 {
-		t.Fatal("带参数的入口应当登记成注入点")
+		t.Fatal("entries with parameters should be registered as injection points")
 	}
 
-	// 同一主机的另一个页面 (路径不同, 主机相同) 再命中
+	// another page on the same host (different path, same host) matches again
 	if again := c.noteTech(mustURLC2(t, "https://a.example.com/blog/2"), c2WPResponse()); len(again) != 0 {
-		t.Errorf("同一主机上不该重复登记入口, 又返回了 %v", again)
+		t.Errorf("entries should not be registered again on the same host, yet %v came back", again)
 	}
 	if n := len(c.Points()); n != pointsAfterFirst {
-		t.Errorf("同一主机上注入点数变了: %d -> %d", pointsAfterFirst, n)
+		t.Errorf("the injection point count changed on the same host: %d -> %d", pointsAfterFirst, n)
 	}
-	if n := sink.count("识别到 WordPress"); n != 1 {
-		t.Errorf("日志应当只打 1 次, 实际 %d 次", n)
+	if n := sink.count("identified WordPress"); n != 1 {
+		t.Errorf("the log should be printed 1 time only, got %d times", n)
 	}
 }
 
-// 直接调用版: 不同主机各登记一次, 报告里仍只有一项, 日志仍只有一条。
+// Direct-call version: each host registers once, the report still has one item only, the log still has one line only.
 func TestTechEntriesPerHostDirect(t *testing.T) {
 	c := c2NewCrawler(t, "https://example.com/")
 	var sink c2LogSink
@@ -160,46 +161,46 @@ func TestTechEntriesPerHostDirect(t *testing.T) {
 	for _, h := range []string{"a.example.com", "b.example.com", "c.example.com"} {
 		got := c.noteTech(mustURLC2(t, "https://"+h+"/"), c2WPResponse())
 		if len(got) != entries {
-			t.Errorf("%s: 应当返回 %d 个入口, 实际 %d", h, entries, len(got))
+			t.Errorf("%s: should return %d entries, got %d", h, entries, len(got))
 		}
 		for _, u := range got {
 			if !strings.HasPrefix(u, "https://"+h+"/") {
-				t.Errorf("%s: 入口地址应当落在本主机上, 实际 %s", h, u)
+				t.Errorf("%s: the entry address should land on this host, got %s", h, u)
 			}
 		}
 		if pts := c2QueryPoints(c, "https://"+h); len(pts) != 6 {
-			t.Errorf("%s: 应当有 6 个入口查询注入点, 实际 %v", h, pts)
+			t.Errorf("%s: should have 6 entry query injection points, got %v", h, pts)
 		}
 	}
 	if techs := c.Techs(); len(techs) != 1 {
-		t.Errorf("Techs() 应当只有 1 项, 实际 %v", techs)
+		t.Errorf("Techs() should have 1 item only, got %v", techs)
 	}
-	if n := sink.count("识别到"); n != 1 {
-		t.Errorf("\"识别到\" 应当只打 1 条, 实际 %d 条: %v", n, sink.lines)
+	if n := sink.count("identified"); n != 1 {
+		t.Errorf("\"identified\" should be printed 1 line only, got %d lines: %v", n, sink.lines)
 	}
-	// 判定依据保留的是第一次见到时的那一条
+	// the evidence kept is the one from the first sighting
 	if !strings.Contains(c.Techs()["WordPress"], "wp-content") {
-		t.Errorf("判定依据应当被保留, 实际 %q", c.Techs()["WordPress"])
+		t.Errorf("the evidence should have been kept, got %q", c.Techs()["WordPress"])
 	}
 }
 
-// 端口不同就是不同的服务, 各自登记。
+// A different port is a different service, each registers on its own.
 func TestTechEntriesPerHostIncludesPort(t *testing.T) {
 	c := c2NewCrawler(t, "https://example.com/")
 	entries := len(fingerprint.EntriesFor("WordPress"))
 	if n := len(c.noteTech(mustURLC2(t, "https://a.example.com:8443/"), c2WPResponse())); n != entries {
-		t.Errorf(":8443 应当登记 %d 个入口, 实际 %d", entries, n)
+		t.Errorf(":8443 should register %d entries, got %d", entries, n)
 	}
 	if n := len(c.noteTech(mustURLC2(t, "https://a.example.com/"), c2WPResponse())); n != entries {
-		t.Errorf("默认端口的同名主机是另一个服务, 应当登记 %d 个入口, 实际 %d", entries, n)
+		t.Errorf("the same-named host on the default port is another service, should register %d entries, got %d", entries, n)
 	}
-	// 主机名大小写不影响
+	// hostname case makes no difference
 	if n := len(c.noteTech(mustURLC2(t, "https://A.Example.com/"), c2WPResponse())); n != 0 {
-		t.Errorf("主机名大小写不同不该算新主机, 却返回了 %d 个入口", n)
+		t.Errorf("a difference in hostname case should not count as a new host, yet %d entries came back", n)
 	}
 }
 
-// 同一主机上先后认出不同产品: 每个产品各自登记, 互不占用对方的名额。
+// Different products identified one after another on the same host: each product registers on its own, neither takes the other's slots.
 func TestTechEntriesDistinctProductsOnSameHost(t *testing.T) {
 	c := c2NewCrawler(t, "https://example.com/")
 	base := mustURLC2(t, "https://a.example.com/")
@@ -211,17 +212,17 @@ func TestTechEntriesDistinctProductsOnSameHost(t *testing.T) {
 		Body:   []byte("<html></html>"), ContentType: "text/html",
 	})
 	if len(wp) != len(fingerprint.EntriesFor("WordPress")) {
-		t.Errorf("WordPress 入口数 %d", len(wp))
+		t.Errorf("WordPress entry count %d", len(wp))
 	}
 	if len(drupal) != len(fingerprint.EntriesFor("Drupal")) {
-		t.Errorf("Drupal 入口数 %d, 期望 %d", len(drupal), len(fingerprint.EntriesFor("Drupal")))
+		t.Errorf("Drupal entry count %d, want %d", len(drupal), len(fingerprint.EntriesFor("Drupal")))
 	}
 	if techs := c.Techs(); len(techs) != 2 {
-		t.Errorf("Techs() 应当有 2 项, 实际 %v", techs)
+		t.Errorf("Techs() should have 2 items, got %v", techs)
 	}
 }
 
-// 对照: 被拦截的响应、关闭指纹的爬虫、没有命中的响应, 依然什么都不做。
+// Control: a blocked response, a crawler with fingerprinting turned off, and a response with no match still do nothing at all.
 func TestNoteTechStillNoOpWhenExpected(t *testing.T) {
 	base := mustURLC2(t, "https://a.example.com/")
 
@@ -229,36 +230,38 @@ func TestNoteTechStillNoOpWhenExpected(t *testing.T) {
 	blocked.Blocked = true
 	c := c2NewCrawler(t, "https://example.com/")
 	if got := c.noteTech(base, blocked); got != nil {
-		t.Errorf("被拦截的响应不该做识别: %v", got)
+		t.Errorf("a blocked response should not be identified: %v", got)
 	}
 
 	c = c2NewCrawler(t, "https://example.com/")
 	c.NoFingerprint = true
 	if got := c.noteTech(base, c2WPResponse()); got != nil || len(c.Techs()) != 0 {
-		t.Errorf("NoFingerprint 时不该做识别: %v %v", got, c.Techs())
+		t.Errorf("nothing should be identified when NoFingerprint is set: %v %v", got, c.Techs())
 	}
 
 	c = c2NewCrawler(t, "https://example.com/")
 	plain := &httpx.Response{Status: 200, Header: http.Header{}, Body: []byte("<html>hello</html>"), ContentType: "text/html"}
 	if got := c.noteTech(base, plain); got != nil || len(c.Techs()) != 0 {
-		t.Errorf("没有命中时不该有任何产出: %v %v", got, c.Techs())
+		t.Errorf("there should be nothing produced when there is no match: %v %v", got, c.Techs())
 	}
 }
 
-// 入口表里单个产品的代价上限。
+// The cost cap for a single product in the entry table.
 //
-// 这几个数是"宽松的上限", 不是入口表现状的拷贝: 现在最大的产品 (WSO2) 是 8 页 19 个点,
-// 这里留了余量。以后往 fingerprint 表里加更大一点的产品不该让这条测试莫名其妙地红;
-// 只有出现一个"每多一个命中主机就多抓十几页、注入几十个点"的产品时, 才值得停下来
-// 想想通配符扫描下它会被乘以多少个主机。
+// These numbers are "loose caps", not a copy of the entry table's current state: the largest
+// product today (WSO2) is 8 pages and 19 points, so some headroom was left here. Adding a slightly
+// larger product to the fingerprint table later should not make this test go red for no apparent
+// reason; only when a product shows up that "fetches a dozen more pages and injects dozens more
+// points for every extra matching host" is it worth stopping to think about how many hosts a
+// wildcard scan would multiply it by.
 const (
-	sanePagesPerProduct  = 12 // 每个命中主机为一个产品多抓的页面数 (= 入口数)
-	saneParamsPerEntry   = 8  // 单个入口上登记的参数个数
-	sanePointsPerProduct = 30 // 每个命中主机为一个产品多登记的查询注入点数
+	sanePagesPerProduct  = 12 // the extra pages one product makes each matching host fetch (= the entry count)
+	saneParamsPerEntry   = 8  // the number of parameters registered on a single entry
+	sanePointsPerProduct = 30 // the extra query injection points one product registers on each matching host
 )
 
-// 每个产品在每个命中主机上的额外代价必须有界, 上限见上面的常量。
-// 逐产品的实际数字打在日志里, noteTech 注释里引用的数字 (WSO2 最多) 以这张表为准。
+// The extra cost of each product on each matching host must be bounded, the caps are the constants above.
+// The actual per-product numbers are printed in the log; for the numbers quoted in noteTech's comment (WSO2 is the largest) this table is authoritative.
 func TestKnownEntriesCostBounds(t *testing.T) {
 	var rows []string
 	for _, tech := range fingerprint.KnownTechs() {
@@ -267,19 +270,19 @@ func TestKnownEntriesCostBounds(t *testing.T) {
 		for _, e := range es {
 			params += len(e.Params)
 			if len(e.Params) > saneParamsPerEntry {
-				t.Errorf("%s 的入口 %s 有 %d 个参数, 超过上限 %d", tech, e.Path, len(e.Params), saneParamsPerEntry)
+				t.Errorf("%s entry %s has %d parameters, over the cap %d", tech, e.Path, len(e.Params), saneParamsPerEntry)
 			}
 		}
 		if len(es) > sanePagesPerProduct {
-			t.Errorf("%s 有 %d 个入口, 每多一个命中主机就多抓这么多页, 超过上限 %d", tech, len(es), sanePagesPerProduct)
+			t.Errorf("%s has %d entries, that many extra pages are fetched for every extra matching host, over the cap %d", tech, len(es), sanePagesPerProduct)
 		}
 		if params > sanePointsPerProduct {
-			t.Errorf("%s 合计 %d 个查询注入点, 超过上限 %d", tech, params, sanePointsPerProduct)
+			t.Errorf("%s has %d query injection points in total, over the cap %d", tech, params, sanePointsPerProduct)
 		}
-		rows = append(rows, fmt.Sprintf("%s: %d 个入口 (每多一个命中主机多抓 %d 页), %d 个查询注入点", tech, len(es), len(es), params))
+		rows = append(rows, fmt.Sprintf("%s: %d entries (%d extra pages fetched per extra matching host), %d query injection points", tech, len(es), len(es), params))
 	}
 	sort.Strings(rows)
-	t.Logf("每个命中主机的额外代价:\n  %s", strings.Join(rows, "\n  "))
+	t.Logf("the extra cost per matching host:\n  %s", strings.Join(rows, "\n  "))
 }
 
 func mustURLC2(t *testing.T, raw string) *url.URL {

@@ -34,13 +34,15 @@ func rlGet(t *testing.T, c *Client, u string) *Response {
 	t.Helper()
 	r, err := c.Do(context.Background(), &model.Request{Method: http.MethodGet, URL: u})
 	if err != nil {
-		t.Fatalf("请求失败: %v", err)
+		t.Fatalf("request failed: %v", err)
 	}
 	return r
 }
 
-// 响应上的限速标记: 429、带 Retry-After 的 503 算; 无头的 503、别的状态码上的 Retry-After 不算。
-// Blocked 的判定不受影响 (又短又没标题的 429 照旧是 Blocked, 同时 RateLimited 也为真)。
+// The rate-limit flags on a response: a 429 counts, and so does a 503 carrying Retry-After; a 503
+// with no header, and a Retry-After on any other status code, do not count.
+// The Blocked verdict is unaffected (a 429 that is both short and title-less is still Blocked, and
+// RateLimited is true at the same time).
 func TestResponseRateLimitedFlags(t *testing.T) {
 	long := "<html><head><title>x</title></head><body>" + strings.Repeat("z", 1600) + "</body></html>"
 	mux := http.NewServeMux()
@@ -54,8 +56,8 @@ func TestResponseRateLimitedFlags(t *testing.T) {
 			_, _ = w.Write([]byte(body))
 		})
 	}
-	reply("/429-short", 429, "", "<html><body>slow down</body></html>") // 又短又没标题: 同时是 Blocked
-	reply("/429-long", 429, "12", long)                                 // 带标题的大页面: 不是 Blocked
+	reply("/429-short", 429, "", "<html><body>slow down</body></html>") // short and title-less: Blocked as well
+	reply("/429-long", 429, "12", long)                                 // a large page with a title: not Blocked
 	reply("/429-date", 429, time.Now().Add(90*time.Second).UTC().Format(http.TimeFormat), long)
 	reply("/429-garbage", 429, "soon", long)
 	reply("/503-plain", 503, "", long)
@@ -75,35 +77,36 @@ func TestResponseRateLimitedFlags(t *testing.T) {
 		retryMax    time.Duration
 		description string
 	}{
-		{"/429-short", true, true, 0, 0, "又短又没标题的 429: 两个标记都为真"},
-		{"/429-long", true, false, 12 * time.Second, 12 * time.Second, "带标题的 429: 只是限速"},
-		{"/429-date", true, false, 80 * time.Second, 90 * time.Second, "HTTP 日期"},
-		{"/429-garbage", true, false, 0, 0, "取值写坏: 仍是限速, RetryAfter 为 0"},
-		{"/503-plain", false, false, 0, 0, "无头的 503 是普通故障"},
-		{"/503-ra", true, false, 30 * time.Second, 30 * time.Second, "带 Retry-After 的 503"},
-		{"/503-ra-garbage", true, false, 0, 0, "503 + 写坏的 Retry-After"},
-		{"/200-ra", false, false, 0, 0, "200 上的 Retry-After 不算限速"},
+		{"/429-short", true, true, 0, 0, "a 429 that is both short and title-less: both flags are true"},
+		{"/429-long", true, false, 12 * time.Second, 12 * time.Second, "a 429 with a title: only rate limited"},
+		{"/429-date", true, false, 80 * time.Second, 90 * time.Second, "HTTP date"},
+		{"/429-garbage", true, false, 0, 0, "the value is malformed: still rate limited, RetryAfter is 0"},
+		{"/503-plain", false, false, 0, 0, "a 503 with no header is an ordinary failure"},
+		{"/503-ra", true, false, 30 * time.Second, 30 * time.Second, "a 503 with Retry-After"},
+		{"/503-ra-garbage", true, false, 0, 0, "503 + a malformed Retry-After"},
+		{"/200-ra", false, false, 0, 0, "a Retry-After on a 200 does not count as rate limited"},
 		{"/404", false, false, 0, 0, "404"},
 	}
 	for _, tc := range cases {
 		r := rlGet(t, c, srv.URL+tc.path)
 		if r.RateLimited != tc.limited || r.Blocked != tc.blocked {
-			t.Errorf("%s (%s): RateLimited=%v Blocked=%v, 应为 %v %v", tc.path, tc.description, r.RateLimited, r.Blocked, tc.limited, tc.blocked)
+			t.Errorf("%s (%s): RateLimited=%v Blocked=%v, should be %v %v", tc.path, tc.description, r.RateLimited, r.Blocked, tc.limited, tc.blocked)
 		}
 		if tc.limited && (r.RetryAfter < tc.retryMin || r.RetryAfter > tc.retryMax) {
-			t.Errorf("%s: RetryAfter = %v, 应在 [%v, %v]", tc.path, r.RetryAfter, tc.retryMin, tc.retryMax)
+			t.Errorf("%s: RetryAfter = %v, should be in [%v, %v]", tc.path, r.RetryAfter, tc.retryMin, tc.retryMax)
 		}
 		if !tc.limited && r.RetryAfter != 0 {
-			t.Errorf("%s: 没限速时 RetryAfter 应为 0, 实际 %v", tc.path, r.RetryAfter)
+			t.Errorf("%s: RetryAfter should be 0 when not rate limited, got %v", tc.path, r.RetryAfter)
 		}
 	}
-	// 被拦的计数照旧只数 Blocked 的那一个。
+	// The blocked counter still counts only the one that is Blocked.
 	if c.Blocked() != 1 {
-		t.Errorf("Blocked() = %d, 应为 1 (只有 /429-short)", c.Blocked())
+		t.Errorf("Blocked() = %d, should be 1 (only /429-short)", c.Blocked())
 	}
 }
 
-// 限速不改变任何请求: 429 不重试、不等待 (一次 Do 恰好一次传输), 预算只扣一个, 失败计数不动。
+// Rate limiting changes nothing about a request: a 429 is not retried and not waited on (one Do is
+// exactly one transfer), only one unit of budget is charged, and the failure count does not move.
 func TestRateLimitedResponseIsNotRetriedOrWaited(t *testing.T) {
 	var hits atomic.Int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -115,23 +118,24 @@ func TestRateLimitedResponseIsNotRetriedOrWaited(t *testing.T) {
 	defer srv.Close()
 	c := rlClient(t, srv, func(cfg *config.Config) { cfg.Retries = 3; cfg.MaxRequests = 100 })
 	c.sleep = func(ctx context.Context, d time.Duration) error {
-		t.Errorf("限速的应答不该引起任何等待, 却等了 %v", d)
+		t.Errorf("a rate limited response should not cause any wait, yet it waited %v", d)
 		return nil
 	}
 	start := time.Now()
 	r := rlGet(t, c, srv.URL+"/x")
 	if !r.RateLimited || r.Status != 429 {
-		t.Fatalf("应当拿到限速响应: %+v", r)
+		t.Fatalf("should get a rate limited response: %+v", r)
 	}
 	if hits.Load() != 1 || c.Sent() != 1 || c.Failures() != 0 {
-		t.Errorf("一次 Do 应恰好一次传输、一个预算、零失败: hits=%d sent=%d failures=%d", hits.Load(), c.Sent(), c.Failures())
+		t.Errorf("one Do should be exactly one transfer, one budget unit, zero failures: hits=%d sent=%d failures=%d", hits.Load(), c.Sent(), c.Failures())
 	}
 	if time.Since(start) > 2*time.Second {
-		t.Errorf("不该等 Retry-After 的 5 秒")
+		t.Errorf("should not wait the 5 seconds of Retry-After")
 	}
 }
 
-// 逐主机计数: 主机名转小写、不含端口; 总数、逐主机数、Retry-After 最大值都对; 没有限速时全是零。
+// Per-host counting: the hostname is lower-cased and carries no port; the total, the per-host counts
+// and the Retry-After max value are all correct; everything is zero when there is no rate limiting.
 func TestRateStatsPerHost(t *testing.T) {
 	var n atomic.Int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -146,7 +150,7 @@ func TestRateStatsPerHost(t *testing.T) {
 	c := rlClient(t, srv, nil)
 
 	if s := c.RateStats(); s.Requests != 0 || s.RateLimited != 0 || len(s.Hosts) != 0 {
-		t.Fatalf("没发请求时快照应全空: %+v", s)
+		t.Fatalf("the snapshot should be entirely empty when no request has been sent: %+v", s)
 	}
 	host := strings.TrimPrefix(srv.URL, "http://") // 127.0.0.1:port
 	for i := 0; i < 9; i++ {
@@ -154,16 +158,16 @@ func TestRateStatsPerHost(t *testing.T) {
 	}
 	s := c.RateStats()
 	if s.Requests != 9 || s.RateLimited != 3 || s.Tracked != 1 {
-		t.Fatalf("总数不对: %+v", s)
+		t.Fatalf("the totals are wrong: %+v", s)
 	}
 	if len(s.Hosts) != 1 || s.Hosts[0].Host != "127.0.0.1" || s.Hosts[0].Requests != 9 || s.Hosts[0].RateLimited != 3 {
-		t.Fatalf("逐主机明细不对 (主机名应不含端口 %q): %+v", host, s.Hosts)
+		t.Fatalf("the per-host breakdown is wrong (the hostname should carry no port %q): %+v", host, s.Hosts)
 	}
 	if s.Hosts[0].RetryAfterMax != 9*time.Second {
-		t.Errorf("RetryAfterMax = %v, 应为 9s", s.Hosts[0].RetryAfterMax)
+		t.Errorf("RetryAfterMax = %v, should be 9s", s.Hosts[0].RetryAfterMax)
 	}
 
-	// 对照: 不限速的服务, 快照里没有任何主机条目。
+	// control: with a server that does not rate limit, the snapshot has no host entry at all.
 	ok := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("<html></html>")) }))
 	defer ok.Close()
 	c2 := rlClient(t, ok, nil)
@@ -171,11 +175,11 @@ func TestRateStatsPerHost(t *testing.T) {
 		rlGet(t, c2, ok.URL+"/")
 	}
 	if s := c2.RateStats(); s.Requests != 5 || s.RateLimited != 0 || len(s.Hosts) != 0 {
-		t.Errorf("没有限速时不该有主机条目: %+v", s)
+		t.Errorf("there should be no host entry when there is no rate limiting: %+v", s)
 	}
 }
 
-// 主机名大小写不同的请求算同一个主机。
+// Requests whose hostname differs only in case count as the same host.
 func TestRateStatsHostNameIsLowerCased(t *testing.T) {
 	var c Client
 	c.rate.note("a.example.com", true, 0)
@@ -186,7 +190,8 @@ func TestRateStatsHostNameIsLowerCased(t *testing.T) {
 	}
 }
 
-// 计数有界: 超过 1024 个主机后并进"其余主机"桶, 总数仍然准确, 快照不会无限长。
+// Counting is bounded: beyond 1024 hosts they are merged into the "the other hosts" bucket, the
+// totals are still accurate, and the snapshot never grows without limit.
 func TestRateCountersBounded(t *testing.T) {
 	var r rateCounters
 	const hosts = 5000
@@ -204,13 +209,13 @@ func TestRateCountersBounded(t *testing.T) {
 	wg.Wait()
 	s := r.snapshot()
 	if s.Requests != 2*hosts || s.RateLimited != hosts {
-		t.Fatalf("总数必须准确: %+v", struct{ R, L int64 }{s.Requests, s.RateLimited})
+		t.Fatalf("the totals must be accurate: %+v", struct{ R, L int64 }{s.Requests, s.RateLimited})
 	}
 	if s.Tracked > maxRateHosts-1 {
-		t.Errorf("逐个跟踪的主机数 %d 超过上限 %d", s.Tracked, maxRateHosts-1)
+		t.Errorf("the number of individually tracked hosts %d exceeds the cap %d", s.Tracked, maxRateHosts-1)
 	}
 	if len(s.Hosts) > maxRateHosts {
-		t.Errorf("快照里的主机条目 %d 超过 %d", len(s.Hosts), maxRateHosts)
+		t.Errorf("the host entries in the snapshot %d exceed %d", len(s.Hosts), maxRateHosts)
 	}
 	var sumL, sumR int64
 	var overflow *HostRate
@@ -222,21 +227,22 @@ func TestRateCountersBounded(t *testing.T) {
 		}
 	}
 	if sumL != hosts || sumR != 2*hosts {
-		t.Errorf("各主机条目 (含其余主机桶) 之和应等于总数: %d/%d", sumL, sumR)
+		t.Errorf("the sum of the per-host entries (including the other hosts bucket) should equal the totals: %d/%d", sumL, sumR)
 	}
 	if overflow == nil || overflow.RateLimited != int64(hosts-(maxRateHosts-1)) {
-		t.Errorf("其余主机桶应收下超出的 %d 个主机: %+v", hosts-(maxRateHosts-1), overflow)
+		t.Errorf("the other hosts bucket should take in the %d hosts that overflowed: %+v", hosts-(maxRateHosts-1), overflow)
 	}
-	// 排序: 被拒多的在前, 同数按主机名。
+	// Ordering: the ones refused most come first, ties by hostname.
 	for i := 1; i < len(s.Hosts); i++ {
 		a, b := s.Hosts[i-1], s.Hosts[i]
 		if a.RateLimited < b.RateLimited || (a.RateLimited == b.RateLimited && a.Host > b.Host) {
-			t.Fatalf("快照应按被拒数降序、同数按主机名: %v 在 %v 前", a.Host, b.Host)
+			t.Fatalf("the snapshot should be in descending order of refusals, ties by hostname: %v before %v", a.Host, b.Host)
 		}
 	}
 }
 
-// 每个应答多出来的开销: 一次叶子锁下的 map 更新 (记在这里是为了让"不比以前慢"有数字可看)。
+// The extra cost per response: one map update under a leaf lock (recorded here so that "no slower
+// than before" has a number to show).
 func BenchmarkRateNoteParallel(b *testing.B) {
 	var r rateCounters
 	hosts := []string{"a.example.com", "b.example.com", "c.example.com", "d.example.com"}
@@ -249,7 +255,8 @@ func BenchmarkRateNoteParallel(b *testing.B) {
 	})
 }
 
-// 对照: 每个请求本来就要花的一次本机往返 (限速计数在它面前可以忽略)。
+// control: the one local round trip every request has to pay for anyway (rate-limit counting is
+// negligible next to it).
 func BenchmarkDoLocalRoundTrip(b *testing.B) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("<html></html>")) }))
 	defer srv.Close()

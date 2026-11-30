@@ -12,46 +12,49 @@ import (
 	"testing"
 )
 
-// 新增辅助函数的单元测试。走 seedWellKnown 的行为测试在 wellknown_test.go 里。
+// Unit tests for the newly added helper functions. The behaviour tests that go through
+// seedWellKnown live in wellknown_test.go.
 
 func TestGunzipSitemapByMagicBytes(t *testing.T) {
 	plain := []byte(wktURLSet("http://a.example.com/x"))
 
-	// 不是 gzip 的原样返回, 不动一个字节
+	// Anything that is not gzip comes back as it is, without a single byte changed
 	if got, ok := gunzipSitemap(plain); !ok || !bytes.Equal(got, plain) {
-		t.Errorf("明文应原样返回, ok=%v", ok)
+		t.Errorf("plain text should come back as it is, ok=%v", ok)
 	}
 	if got, ok := gunzipSitemap([]byte{0x1f}); !ok || len(got) != 1 {
-		t.Errorf("只有一个字节不是 gzip, 应原样返回")
+		t.Errorf("a single byte is not gzip, it should come back as it is")
 	}
 
 	got, ok := gunzipSitemap(wktGz(string(plain)))
 	if !ok || !bytes.Equal(got, plain) {
-		t.Errorf("gzip 应解出原文, ok=%v got=%q", ok, got)
+		t.Errorf("gzip should decompress to the original, ok=%v got=%q", ok, got)
 	}
 
-	// 魔数对、内容是垃圾: 不能 panic, 不能把垃圾当明文
+	// The magic bytes match but the content is rubbish: it must not panic, and it must not pass
+	// the rubbish off as plain text
 	if _, ok := gunzipSitemap([]byte{0x1f, 0x8b, 0x08, 0x00, 0xde, 0xad, 0xbe, 0xef}); ok {
-		t.Error("损坏的 gzip 应当返回 false")
+		t.Error("a corrupt gzip should return false")
 	}
-	// 合法的 gzip、内容为空
+	// A valid gzip whose content is empty
 	if _, ok := gunzipSitemap(wktGz("")); ok {
-		t.Error("解出来是空的应当返回 false")
+		t.Error("decompressing to nothing should return false")
 	}
 }
 
-// 压缩炸弹: 一个几十 KB 的压缩包能撑成几十上百 MB (真实的炸弹是几个 GB)。
-// 解压必须按字节数封顶, 而不是把它全解出来再说。
+// A compression bomb: an archive of a few dozen KB can expand into dozens or hundreds of MB (a
+// real bomb is several GB). Decompression has to be capped by byte count rather than decompressing
+// the whole thing first and asking questions afterwards.
 func TestGunzipSitemapBombIsCapped(t *testing.T) {
 	var buf bytes.Buffer
 	zw := gzip.NewWriter(&buf)
 	chunk := make([]byte, 1<<20)
-	for i := 0; i < 96; i++ { // 96MB 的零
+	for i := 0; i < 96; i++ { // 96MB of zeros
 		zw.Write(chunk)
 	}
 	zw.Close()
 	if buf.Len() > 1<<20 {
-		t.Fatalf("测试前提: 压缩包应当很小, 实际 %d 字节", buf.Len())
+		t.Fatalf("test precondition: the archive should be very small, got %d bytes", buf.Len())
 	}
 
 	var before, after runtime.MemStats
@@ -60,15 +63,17 @@ func TestGunzipSitemapBombIsCapped(t *testing.T) {
 	runtime.ReadMemStats(&after)
 
 	if !ok || len(got) != maxSitemapBytes {
-		t.Errorf("解压结果应恰好封在 %d 字节, 实际 ok=%v len=%d", maxSitemapBytes, ok, len(got))
+		t.Errorf("the decompression result should be capped at exactly %d bytes, got ok=%v len=%d", maxSitemapBytes, ok, len(got))
 	}
-	// 分配量是封顶的: 读 8MB 只会有 ReadAll 的几次扩容, 远小于 96MB
+	// The allocation is capped too: reading 8MB only costs the few growth steps of ReadAll, far
+	// less than 96MB
 	if alloc := after.TotalAlloc - before.TotalAlloc; alloc > 64<<20 {
-		t.Errorf("解压分配了 %d MB, 说明没有按上限截断", alloc>>20)
+		t.Errorf("decompression allocated %d MB, which means it was not truncated at the cap", alloc>>20)
 	}
 }
 
-// 压缩流被截断 (下载到 8MB 上限就断了) 时, 保留已解出的部分。
+// When the compressed stream is truncated (the download was cut off at the 8MB cap), keep the part
+// that was already decompressed.
 func TestGunzipSitemapTruncatedKeepsPartial(t *testing.T) {
 	var locs []string
 	for i := 0; i < 2000; i++ {
@@ -79,15 +84,15 @@ func TestGunzipSitemapTruncatedKeepsPartial(t *testing.T) {
 
 	data, ok := gunzipSitemap(cut)
 	if !ok || len(data) == 0 {
-		t.Fatalf("截断的压缩流应解出前半段, ok=%v len=%d", ok, len(data))
+		t.Fatalf("a truncated compressed stream should decompress to the first part, ok=%v len=%d", ok, len(data))
 	}
 	doc := parseSitemap(data)
 	if len(doc.locs) == 0 || len(doc.locs) >= 2000 {
-		t.Fatalf("应读出一部分地址 (不是 0, 也不是全部), 实际 %d", len(doc.locs))
+		t.Fatalf("it should read out some of the URLs (not 0, and not all of them), got %d", len(doc.locs))
 	}
 	for i, l := range doc.locs {
 		if want := fmt.Sprintf("http://a.example.com/p/%d", i); l != want {
-			t.Fatalf("第 %d 条被截断处的残尾污染了: %q", i, l)
+			t.Fatalf("entry %d is contaminated by the partial tail at the cut: %q", i, l)
 		}
 	}
 }
@@ -96,54 +101,56 @@ func TestSitemapRootName(t *testing.T) {
 	for _, tc := range []struct{ name, in, want string }{
 		{"urlset", `<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">`, "urlset"},
 		{"sitemapindex", `<?xml version="1.0"?><sitemapindex xmlns="x">`, "sitemapindex"},
-		{"BOM 加声明加样式表加注释", "\xef\xbb\xbf<?xml version=\"1.0\"?>\n<?xml-stylesheet type=\"text/xsl\" href=\"s.xsl\"?>\n<!-- generated <urlset> by x -->\n<sitemapindex>", "sitemapindex"},
-		{"命名空间前缀", `<sm:sitemapindex xmlns:sm="x">`, "sitemapindex"},
-		{"大写", `<URLSET>`, "urlset"},
-		{"根元素后直接换行", "<urlset\nxmlns=\"x\">", "urlset"},
-		{"自闭合", `<urlset/>`, "urlset"},
-		{"订阅源", `<?xml version="1.0"?><rss version="2.0">`, "rss"},
-		{"HTML 错误页", `<!DOCTYPE html><html><head>`, "html"},
-		{"带内部子集的 DOCTYPE 放弃", `<!DOCTYPE urlset [<!ENTITY x "y">]><urlset>`, ""},
-		{"注释没有结束", `<!-- <urlset>`, ""},
-		{"声明没有结束", `<?xml version="1.0"`, ""},
-		{"纯文本", "http://a.example.com/x\nhttp://a.example.com/y\n", ""},
-		{"空", "", ""},
+		{"BOM plus declaration plus stylesheet plus comment", "\xef\xbb\xbf<?xml version=\"1.0\"?>\n<?xml-stylesheet type=\"text/xsl\" href=\"s.xsl\"?>\n<!-- generated <urlset> by x -->\n<sitemapindex>", "sitemapindex"},
+		{"namespace prefix", `<sm:sitemapindex xmlns:sm="x">`, "sitemapindex"},
+		{"upper case", `<URLSET>`, "urlset"},
+		{"a newline right after the root element", "<urlset\nxmlns=\"x\">", "urlset"},
+		{"self-closing", `<urlset/>`, "urlset"},
+		{"feed", `<?xml version="1.0"?><rss version="2.0">`, "rss"},
+		{"HTML error page", `<!DOCTYPE html><html><head>`, "html"},
+		{"a DOCTYPE with an internal subset gives up", `<!DOCTYPE urlset [<!ENTITY x "y">]><urlset>`, ""},
+		{"the comment is never closed", `<!-- <urlset>`, ""},
+		{"the declaration is never closed", `<?xml version="1.0"`, ""},
+		{"plain text", "http://a.example.com/x\nhttp://a.example.com/y\n", ""},
+		{"empty", "", ""},
 	} {
 		if got := sitemapRootName([]byte(tc.in)); got != tc.want {
-			t.Errorf("%s: sitemapRootName = %q, 期望 %q", tc.name, got, tc.want)
+			t.Errorf("%s: sitemapRootName = %q, want %q", tc.name, got, tc.want)
 		}
 	}
-	// 只看开头一小段: 远处才出现的元素不该被当成根
+	// Only the first short stretch is examined: an element that appears only far in must not be
+	// taken for the root
 	far := strings.Repeat("x", 20<<10) + "<urlset>"
 	if got := sitemapRootName([]byte(far)); got != "" {
-		t.Errorf("根元素不在开头一段里, 不该认出来, 实际 %q", got)
+		t.Errorf("the root element is not in the first stretch, it should not be recognised, got %q", got)
 	}
 }
 
 func TestParseSitemap(t *testing.T) {
 	idx := parseSitemap([]byte(wktIndex("http://a/x.xml", "http://a/y.php?t=1")))
 	if !idx.index || len(idx.locs) != 2 {
-		t.Errorf("索引应标记为 index 并读出 2 条, 实际 %+v", idx)
+		t.Errorf("an index should be marked as index and read out 2 entries, got %+v", idx)
 	}
 
 	set := parseSitemap([]byte("<urlset><url><loc>\n  http://a/p1  \n</loc></url><url><loc>http://a/p2</loc></url></urlset>"))
 	if set.index || !reflect.DeepEqual(set.locs, []string{"http://a/p1", "http://a/p2"}) {
-		t.Errorf("urlset 应读出去掉空白的 2 条, 实际 %+v", set)
+		t.Errorf("a urlset should read out 2 entries with the whitespace stripped, got %+v", set)
 	}
 
 	text := parseSitemap([]byte("\xef\xbb\xbfhttp://a/t1\r\nhttp://a/t2\nnot a url\n   https://a/t3?q=1   \n"))
 	if text.index || !reflect.DeepEqual(text.locs, []string{"http://a/t1", "http://a/t2", "https://a/t3?q=1"}) {
-		t.Errorf("文本 sitemap 读出的地址不对: %+v", text)
+		t.Errorf("the URLs read out of a text sitemap are wrong: %+v", text)
 	}
 
-	// 订阅源、HTML 不是 sitemap 也不是文本: 沿用 <loc> 正则, 没有就是没有
+	// A feed and HTML are neither a sitemap nor text: it keeps using the <loc> regex, and if there
+	// is none there is none
 	for _, in := range []string{`<rss><channel><item><link>http://a/x</link></item></channel></rss>`, `<html><a href="http://a/x">x</a></html>`} {
 		if d := parseSitemap([]byte(in)); len(d.locs) != 0 || d.index {
-			t.Errorf("%q 不该读出地址: %+v", in, d)
+			t.Errorf("%q should not read out any URL: %+v", in, d)
 		}
 	}
 
-	// 单个文件最多读 3000 条 (老上限)
+	// At most 3000 entries are read out of a single file (the old cap)
 	var b strings.Builder
 	b.WriteString("<urlset>")
 	for i := 0; i < 3500; i++ {
@@ -151,34 +158,36 @@ func TestParseSitemap(t *testing.T) {
 	}
 	b.WriteString("</urlset>")
 	if d := parseSitemap([]byte(b.String())); len(d.locs) != 3000 {
-		t.Errorf("单个文件应最多读 3000 条, 实际 %d", len(d.locs))
+		t.Errorf("a single file should read out at most 3000 entries, got %d", len(d.locs))
 	}
 }
 
 func TestPickRoundRobin(t *testing.T) {
-	key := func(s string) string { return s[:1] } // 首字母分组
+	key := func(s string) string { return s[:1] } // group by first letter
 	urls := []string{"a1", "a2", "a3", "b1", "c1", "c2"}
 
-	// 不超过上限: 原样返回, 顺序不变
+	// Within the cap: returned as they are, order unchanged
 	if got := pickRoundRobin(urls, 6, key); !reflect.DeepEqual(got, urls) {
-		t.Errorf("不超上限应原样返回, 实际 %v", got)
+		t.Errorf("within the cap it should return the input as is, got %v", got)
 	}
 	if got := pickRoundRobin(urls, 100, key); !reflect.DeepEqual(got, urls) {
-		t.Errorf("不超上限应原样返回, 实际 %v", got)
+		t.Errorf("within the cap it should return the input as is, got %v", got)
 	}
-	// 超过上限: 每组轮流取一个, 组按首次出现排, 组内按文档顺序
+	// Over the cap: one taken from each group in turn, groups ordered by first appearance, members
+	// within a group in document order
 	if got, want := pickRoundRobin(urls, 5, key), []string{"a1", "b1", "c1", "a2", "c2"}; !reflect.DeepEqual(got, want) {
-		t.Errorf("轮转结果 %v, 期望 %v", got, want)
+		t.Errorf("round-robin result %v, want %v", got, want)
 	}
 	if got, want := pickRoundRobin(urls, 3, key), []string{"a1", "b1", "c1"}; !reflect.DeepEqual(got, want) {
-		t.Errorf("轮转结果 %v, 期望 %v", got, want)
+		t.Errorf("round-robin result %v, want %v", got, want)
 	}
 	if got := pickRoundRobin(urls, 0, key); got != nil {
-		t.Errorf("上限为 0 应返回 nil, 实际 %v", got)
+		t.Errorf("a cap of 0 should return nil, got %v", got)
 	}
 }
 
-// 组数不超过上限时, 没有任何一个组会被整个丢掉。这是"不饿死"的核心保证。
+// As long as the number of groups is within the cap, no group is dropped entirely. This is the
+// core guarantee of "no starvation".
 func TestPickRoundRobinNeverDropsAGroup(t *testing.T) {
 	var urls []string
 	for i := 0; i < 400; i++ {
@@ -188,26 +197,27 @@ func TestPickRoundRobinNeverDropsAGroup(t *testing.T) {
 		urls = append(urls, fmt.Sprintf("small%02d-0", g), fmt.Sprintf("small%02d-1", g))
 	}
 	key := func(s string) string { return strings.SplitN(s, "-", 2)[0] }
-	// 一个 400 个成员的大组 + 99 个各 2 个成员的小组。上限 200 恰好够每组取两轮
+	// One big group with 400 members + 99 small groups of 2 members each. A cap of 200 is exactly
+	// enough for two rounds of one per group
 	got := pickRoundRobin(urls, 200, key)
 	if len(got) != 200 {
-		t.Fatalf("应恰好挑 200 个, 实际 %d", len(got))
+		t.Fatalf("it should pick exactly 200, got %d", len(got))
 	}
 	groups := map[string]int{}
 	seen := map[string]bool{}
 	for _, u := range got {
 		groups[key(u)]++
 		if seen[u] {
-			t.Fatalf("重复挑了 %s", u)
+			t.Fatalf("picked %s twice", u)
 		}
 		seen[u] = true
 	}
 	if len(groups) != 100 {
-		t.Errorf("100 个组一个都不该少, 实际 %d 个", len(groups))
+		t.Errorf("not one of the 100 groups should be missing, got %d", len(groups))
 	}
 	for g := 0; g < 99; g++ {
 		if groups[fmt.Sprintf("small%02d", g)] != 2 {
-			t.Errorf("小组 %02d 的两个成员都应保留 (总共才 2 个), 实际 %d", g, groups[fmt.Sprintf("small%02d", g)])
+			t.Errorf("both members of small group %02d should be kept (there are only 2 in all), got %d", g, groups[fmt.Sprintf("small%02d", g)])
 		}
 	}
 }
@@ -216,15 +226,15 @@ func TestShapeKey(t *testing.T) {
 	same := [][2]string{
 		{"http://h/blog/post-1000", "http://h/blog/post-1007"},
 		{"http://h/p/123?a=1&b=2", "http://h/p/456?b=9&a=8"},
-		{"http://h/a/b/c/d", "http://h/a/b/x/y"}, // 只看前两段
+		{"http://h/a/b/c/d", "http://h/a/b/x/y"}, // only the first two segments are looked at
 		{"http://h/item/12345", "http://h/item/9999999"},
-		{"http://h/x/a3f9c1e07b", "http://h/x/00ff00ff00"}, // 十六进制串
+		{"http://h/x/a3f9c1e07b", "http://h/x/00ff00ff00"}, // hex strings
 		{"http://H/Blog/Post-1", "http://h/blog/post-1"},
 		{"http://h/news/2023-05-12-title", "http://h/news/2024-01-02-title"},
 	}
 	for _, p := range same {
 		if a, b := shapeKey(p[0]), shapeKey(p[1]); a != b {
-			t.Errorf("应同形状:\n %s -> %s\n %s -> %s", p[0], a, p[1], b)
+			t.Errorf("should be the same shape:\n %s -> %s\n %s -> %s", p[0], a, p[1], b)
 		}
 	}
 	diff := [][2]string{
@@ -233,14 +243,14 @@ func TestShapeKey(t *testing.T) {
 		{"http://h/s?q=1", "http://h/s?q=1&page=2"},
 		{"http://h/s", "http://h/s?q=1"},
 		{"http://a/x", "http://b/x"},
-		{"http://h/api/v1/a", "http://h/api/v2/a"}, // 单个数字不折叠: 版本不同
+		{"http://h/api/v1/a", "http://h/api/v2/a"}, // a single digit does not fold: different versions
 		{"http://h/blog/post-1", "http://h/blog/tag-1"},
-		{"http://h/about-us", "http://h/pricing"}, // 根目录单页各自一个形状
+		{"http://h/about-us", "http://h/pricing"}, // single pages at the root each get their own shape
 		{"http://h/", "http://h/about-us"},
 	}
 	for _, p := range diff {
 		if a, b := shapeKey(p[0]), shapeKey(p[1]); a == b {
-			t.Errorf("应不同形状: %s 与 %s 都是 %s", p[0], p[1], a)
+			t.Errorf("should be different shapes: %s and %s are both %s", p[0], p[1], a)
 		}
 	}
 }
@@ -259,31 +269,33 @@ func TestFoldShapeSegment(t *testing.T) {
 		"":                                     "",
 	} {
 		if got := foldShapeSegment(in); got != want {
-			t.Errorf("foldShapeSegment(%q) = %q, 期望 %q", in, got, want)
+			t.Errorf("foldShapeSegment(%q) = %q, want %q", in, got, want)
 		}
 	}
 }
 
-// 第一段路径归组: 已发现主机只采纳十几个入口, 要分散在不同的顶层目录上。
+// Grouping by the first path segment: a discovered host adopts only a dozen or so entries, and
+// they have to be spread across different top-level directories.
 func TestFirstSegmentKey(t *testing.T) {
 	if firstSegmentKey("http://h/blog/a") != firstSegmentKey("http://h/blog/b/c?q=1") {
-		t.Error("同一个顶层目录应同组")
+		t.Error("the same top-level directory should be the same group")
 	}
 	if firstSegmentKey("http://h/blog/a") == firstSegmentKey("http://h/shop/a") {
-		t.Error("不同顶层目录应不同组")
+		t.Error("different top-level directories should be different groups")
 	}
 	if firstSegmentKey("http://a/blog") == firstSegmentKey("http://b/blog") {
-		t.Error("不同主机应不同组")
+		t.Error("different hosts should be different groups")
 	}
 	if firstSegmentKey("http://h/") != firstSegmentKey("http://h/?p=1") {
-		t.Error("根路径应同组")
+		t.Error("the root path should be the same group")
 	}
 	if firstSegmentKey("http://h/123/x") != firstSegmentKey("http://h/456/y") {
-		t.Error("纯数字的顶层段应折叠成同一组")
+		t.Error("a purely numeric top-level segment should fold into the same group")
 	}
 }
 
-// 读取账目: 超过采纳上限、候选池撑满、索引子文件没读完, 都要如实记下来。
+// The read ledger: going over the adoption cap, filling up the candidate pool, and not finishing
+// the child files of an index all have to be recorded honestly.
 func TestWellKnownStatsCountOverflowHonestly(t *testing.T) {
 	site := newWktSite(t, func(w http.ResponseWriter, r *http.Request, o string) {
 		switch r.URL.Path {
@@ -318,31 +330,36 @@ func TestWellKnownStatsCountOverflowHonestly(t *testing.T) {
 
 	st := c.WellKnownStats()
 	if st.Candidates != maxWellKnownPool || st.PoolDropped != 6000-maxWellKnownPool {
-		// 6000 条有效候选, 池子 4000, 丢 2000
-		t.Errorf("候选 %d 应为 %d, 池满后丢弃 %d 应为 %d", st.Candidates, maxWellKnownPool, st.PoolDropped, 6000-maxWellKnownPool)
+		// 6000 valid candidates, a pool of 4000, 2000 dropped
+		t.Errorf("candidates %d should be %d, and %d dropped after the pool filled up should be %d", st.Candidates, maxWellKnownPool, st.PoolDropped, 6000-maxWellKnownPool)
 	}
 	if st.Adopted != maxWellKnownURLs || len(seeds) != maxWellKnownURLs {
-		t.Errorf("采纳数应为 %d, 实际 %d (入口 %d)", maxWellKnownURLs, st.Adopted, len(seeds))
+		t.Errorf("the adopted count should be %d, got %d (entries %d)", maxWellKnownURLs, st.Adopted, len(seeds))
 	}
-	// 12 个名额: 3 个声明的 + 9 个子文件; idx.xml 有 30 个子文件, 只读 9 个, 21 个没读
+	// 12 slots: the 3 declared ones + 9 child files; idx.xml has 30 child files, only 9 are read,
+	// 21 are not read
 	if st.UnreadSitemaps != 21 {
-		t.Errorf("索引里 30 个子文件读了 9 个, 应记 21 个没读, 实际 %d", st.UnreadSitemaps)
+		t.Errorf("9 of the 30 child files in the index were read, 21 should be recorded as not read, got %d", st.UnreadSitemaps)
 	}
 	joined := strings.Join(logs, "\n")
-	if !strings.Contains(joined, "超过上限 500") || !strings.Contains(joined, "超出读取上限") {
-		t.Errorf("被截掉的部分应当有日志说明:\n%s", joined)
+	if !strings.Contains(joined, "over the cap 500") || !strings.Contains(joined, "beyond the read cap") {
+		t.Errorf("the truncated part should be explained in the log:\n%s", joined)
 	}
 }
 
-// 轮转挑选的"组"覆盖面永远不低于文档顺序的前 max 条: 后者碰到的每一个"组"前者都碰得到。
+// The "group" coverage of the round-robin pick is never lower than that of the first max entries
+// in document order: every "group" the latter touches, the former touches too.
 //
-// 只保证"组" (shapeKey 归的组) 的覆盖, 不保证别的口径: 引擎按端点签名去重之后的不同签名个数,
-// 复核实测过在个别窗口里比文档顺序更低 (组的粒度比签名粗, 同一组里的成员可能是不同签名)。
-// 所以这里和别处的注释都不说"签名数不低于"。
+// Only the coverage of "groups" (the groups shapeKey assigns) is guaranteed, no other measure: the
+// number of distinct signatures after the engine deduplicates by endpoint signature was measured
+// during the review to be lower than document order in a few windows (a group is coarser grained
+// than a signature, and the members of one group may be different signatures). So neither this
+// comment nor any other says "the signature count is never lower".
 //
-// 组覆盖的证明很短 —— 文档顺序前 max 条里出现的组, 它们在"按首次出现排的组序"里
-// 必然排在前 max 位, 而第一轮轮转恰好每组取一个、取满 max 个为止。
-// 这里用一批随机生成的形状分布把它当性质测一遍。
+// The proof of group coverage is short -- the groups that appear in the first max entries in
+// document order must rank in the first max positions of "the group order by first appearance",
+// and the first round of the round-robin takes exactly one per group until max are taken.
+// Here it is tested as a property over a batch of randomly generated shape distributions.
 func TestPickRoundRobinCoversEveryGroupThatDocumentOrderCovers(t *testing.T) {
 	rng := rand.New(rand.NewSource(20260930))
 	for round := 0; round < 200; round++ {
@@ -351,7 +368,7 @@ func TestPickRoundRobinCoversEveryGroupThatDocumentOrderCovers(t *testing.T) {
 		var urls []string
 		seen := map[string]bool{}
 		for len(urls) < n {
-			// 幂律: 少数大组 + 大量小组
+			// A power law: a few big groups + a great many small ones
 			g := int(float64(nGroups) * rng.Float64() * rng.Float64() * rng.Float64())
 			u := fmt.Sprintf("http://h/g%d/item-%d", g, len(urls))
 			if !seen[u] {
@@ -365,7 +382,7 @@ func TestPickRoundRobinCoversEveryGroupThatDocumentOrderCovers(t *testing.T) {
 		}
 		picked := pickRoundRobin(urls, 500, shapeKey)
 		if len(picked) != 500 {
-			t.Fatalf("第 %d 组数据: 应挑 500 个, 实际 %d", round, len(picked))
+			t.Fatalf("data set %d: it should pick 500, got %d", round, len(picked))
 		}
 		got := map[string]bool{}
 		for _, u := range picked {
@@ -373,11 +390,11 @@ func TestPickRoundRobinCoversEveryGroupThatDocumentOrderCovers(t *testing.T) {
 		}
 		for k := range docOrder {
 			if !got[k] {
-				t.Fatalf("第 %d 组数据: 文档顺序前 500 条覆盖的形状 %q 被轮转挑选丢掉了", round, k)
+				t.Fatalf("data set %d: shape %q, covered by the first 500 entries in document order, was dropped by the round-robin pick", round, k)
 			}
 		}
 		if len(got) < len(docOrder) {
-			t.Fatalf("第 %d 组数据: 覆盖的形状数 %d 少于文档顺序的 %d", round, len(got), len(docOrder))
+			t.Fatalf("data set %d: the number of shapes covered, %d, is lower than document order's %d", round, len(got), len(docOrder))
 		}
 	}
 }

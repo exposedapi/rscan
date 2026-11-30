@@ -10,7 +10,8 @@ import (
 	"github.com/r1s1226/rscan/internal/config"
 )
 
-// 请求预算份额的换算与读取规模的计划。走 seedWellKnown 的行为测试在 wellknown_budget_test.go 里。
+// The arithmetic of the request budget share and the plan for the read scale. The behaviour tests
+// that go through seedWellKnown are in wellknown_budget_test.go.
 
 func TestDiscoveredBudgetShare(t *testing.T) {
 	for _, tc := range []struct {
@@ -19,99 +20,103 @@ func TestDiscoveredBudgetShare(t *testing.T) {
 		remaining int64
 		want      int
 	}{
-		// 默认预算: 份额 1200, 装得下 100 个主机 x 5 个请求 (500), 行为不变
-		{"默认预算", config.DefaultMaxRequests, config.DefaultMaxRequests - 20, 1200},
-		// 复核里证明过的小预算: 预算 50 / 100 / 150 / 200 / 250
-		{"预算50", 50, 47, 1},
-		{"预算100", 100, 97, 2},
-		{"预算150", 150, 147, 3},
-		{"预算200", 200, 197, 4},
-		{"预算250", 250, 247, 5},
-		// 第二道上限: 剩余预算的二十分之一
-		{"剩余预算更小", 3000, 1000, 50},
-		{"剩余预算够大", 3000, 2900, 60},
-		{"预算已耗尽", 3000, 0, 0},
-		{"剩余为负也不出负数", 3000, -5, 0},
-		// 没有预算限制: 不设份额
-		{"没有预算限制", 0, 1 << 30, discoveredUnlimited},
-		{"负数预算也是没有限制", -1, 1 << 30, discoveredUnlimited},
+		// default budget: share 1200, fits 100 hosts x 5 requests (500), behaviour unchanged
+		{"default budget", config.DefaultMaxRequests, config.DefaultMaxRequests - 20, 1200},
+		// the small budgets proved in review: budget 50 / 100 / 150 / 200 / 250
+		{"budget 50", 50, 47, 1},
+		{"budget 100", 100, 97, 2},
+		{"budget 150", 150, 147, 3},
+		{"budget 200", 200, 197, 4},
+		{"budget 250", 250, 247, 5},
+		// the second cap: a twentieth of the remaining budget
+		{"remaining budget smaller", 3000, 1000, 50},
+		{"remaining budget big enough", 3000, 2900, 60},
+		{"budget exhausted", 3000, 0, 0},
+		{"negative remainder still gives no negative number", 3000, -5, 0},
+		// no budget limit: no share is set
+		{"no budget limit", 0, 1 << 30, discoveredUnlimited},
+		{"a negative budget is also no limit", -1, 1 << 30, discoveredUnlimited},
 	} {
 		if got := discoveredBudgetShare(tc.max, tc.remaining); got != tc.want {
-			t.Errorf("%s: discoveredBudgetShare(%d, %d) = %d, 期望 %d", tc.name, tc.max, tc.remaining, got, tc.want)
+			t.Errorf("%s: discoveredBudgetShare(%d, %d) = %d, want %d", tc.name, tc.max, tc.remaining, got, tc.want)
 		}
 	}
-	// 字面量钉住: 改这两个数等于改预算分配, 要有意识地改
+	// pinned as literals: changing these two numbers means changing the budget allocation, so change
+	// them deliberately
 	if discoveredSharePercent != 2 || discoveredRemainingDiv != 20 || discoveredMinHostCost != 3 {
-		t.Errorf("份额参数变了: 百分比 %d, 剩余分母 %d, 每家最低 %d", discoveredSharePercent, discoveredRemainingDiv, discoveredMinHostCost)
+		t.Errorf("the share parameters changed: percentage %d, remainder divisor %d, minimum per host %d", discoveredSharePercent, discoveredRemainingDiv, discoveredMinHostCost)
 	}
 }
 
 func TestDiscoveredPlan(t *testing.T) {
-	full := 1 + hostLimits.maxFiles // 每家默认上限: 5 个请求
+	full := 1 + hostLimits.maxFiles // the default cap per host: 5 requests
 	if full != 5 {
-		t.Fatalf("对照前提: 每家默认最多 5 个请求, 实际 %d", full)
+		t.Fatalf("control precondition: at most 5 requests per host by default, got %d", full)
 	}
 
-	// 份额装得下: 原样返回默认上限, 主机一个不少
+	// the share fits: the default cap is returned as it is and not one host is lost
 	for _, tc := range []struct{ hosts, share int }{
 		{40, 40 * 5}, {40, 1200}, {100, 1200}, {1, 5}, {7, discoveredUnlimited},
 	} {
 		n, lim := discoveredPlan(tc.hosts, tc.share)
 		if n != tc.hosts || !reflect.DeepEqual(lim, hostLimits) {
-			t.Errorf("hosts=%d share=%d: 应原样返回 (%d, 默认上限), 实际 (%d, %+v)", tc.hosts, tc.share, tc.hosts, n, lim)
+			t.Errorf("hosts=%d share=%d: should return (%d, the default cap) as it is, got (%d, %+v)", tc.hosts, tc.share, tc.hosts, n, lim)
 		}
 	}
 
-	// 装不下: 先缩每家的上限 (主机不少), 再少读主机
+	// does not fit: first shrink the per-host cap (no host is lost), then read fewer hosts
 	for _, tc := range []struct {
 		hosts, share int
 		wantN        int
 		wantFiles    int
 	}{
-		{40, 199, 40, 3},   // 每家 4 个: robots + 3 个 sitemap
-		{40, 120, 40, 2},   // 每家 3 个: robots + 2 个 sitemap, 恰好装下
-		{40, 119, 39, 2},   // 每家 3 个装不下 40 个: 少读一个
-		{40, 60, 20, 2},    // 每家最低 3 个: 读 20 个
-		{40, 5, 1, 2},      // 一个主机 3 个请求
-		{40, 2, 0, 2},      // 连一个主机的最低份额都不够: 不读
-		{40, 0, 0, 2},      // 没有份额
-		{1, 4, 1, 3},       // 单个主机份额 4: robots + 3 个 sitemap
-		{1, 3, 1, 2},       // 单个主机份额 3
-		{3, 8, 2, 2},       // 3 个主机 8 个: 每家 2 < 3, 按最低 3 个算, 读 2 个
-		{100, 499, 100, 3}, // 100 个主机每家 4 个
+		{40, 199, 40, 3},   // 4 each: robots + 3 sitemaps
+		{40, 120, 40, 2},   // 3 each: robots + 2 sitemaps, fits exactly
+		{40, 119, 39, 2},   // 3 each does not fit 40: read one fewer
+		{40, 60, 20, 2},    // at least 3 each: read 20
+		{40, 5, 1, 2},      // one host, 3 requests
+		{40, 2, 0, 2},      // not even enough for one host's minimum share: read nothing
+		{40, 0, 0, 2},      // no share
+		{1, 4, 1, 3},       // a single host with share 4: robots + 3 sitemaps
+		{1, 3, 1, 2},       // a single host with share 3
+		{3, 8, 2, 2},       // 3 hosts with 8: 2 each < 3, so count the minimum of 3 and read 2
+		{100, 499, 100, 3}, // 100 hosts at 4 each
 	} {
 		n, lim := discoveredPlan(tc.hosts, tc.share)
 		if n != tc.wantN || lim.maxFiles != tc.wantFiles {
-			t.Errorf("hosts=%d share=%d: 期望读 %d 个、每家最多 %d 个 sitemap, 实际 %d 个、%d 个", tc.hosts, tc.share, tc.wantN, tc.wantFiles, n, lim.maxFiles)
+			t.Errorf("hosts=%d share=%d: want %d read and at most %d sitemaps each, got %d and %d", tc.hosts, tc.share, tc.wantN, tc.wantFiles, n, lim.maxFiles)
 		}
 		if lim.declared > lim.maxFiles {
-			t.Errorf("hosts=%d share=%d: 声明的 sitemap 数 %d 不能超过读取上限 %d (失败的读取不算已读, 会突破上限)", tc.hosts, tc.share, lim.declared, lim.maxFiles)
+			t.Errorf("hosts=%d share=%d: the declared sitemap count %d must not exceed the read cap %d (a failed read does not count as read and would break through the cap)", tc.hosts, tc.share, lim.declared, lim.maxFiles)
 		}
 	}
 
-	// 性质: 读的主机数 x 每家最多请求数永远不超过份额, 主机数不超过总数、随份额不减
+	// property: hosts read x max requests per host never exceeds the share, and the host count never
+	// exceeds the total and never decreases as the share grows
 	prev := map[int]int{}
 	for hosts := 1; hosts <= 100; hosts++ {
 		for share := 0; share <= 700; share++ {
 			n, lim := discoveredPlan(hosts, share)
 			if n < 0 || n > hosts {
-				t.Fatalf("hosts=%d share=%d: 主机数 %d 越界", hosts, share, n)
+				t.Fatalf("hosts=%d share=%d: host count %d out of range", hosts, share, n)
 			}
 			if n*(1+lim.maxFiles) > share {
-				t.Fatalf("hosts=%d share=%d: 读 %d 个主机 x 每家最多 %d 个请求 = %d, 超过份额", hosts, share, n, 1+lim.maxFiles, n*(1+lim.maxFiles))
+				t.Fatalf("hosts=%d share=%d: %d hosts read x at most %d requests each = %d, over the share", hosts, share, n, 1+lim.maxFiles, n*(1+lim.maxFiles))
 			}
 			if lim.maxFiles < 2 || lim.maxFiles > hostLimits.maxFiles || lim.declared > lim.maxFiles {
-				t.Fatalf("hosts=%d share=%d: 每家上限不合理 %+v", hosts, share, lim)
+				t.Fatalf("hosts=%d share=%d: the per-host cap is unreasonable %+v", hosts, share, lim)
 			}
 			if n < prev[hosts] {
-				t.Fatalf("hosts=%d share=%d: 份额变大读的主机数反而变少 (%d -> %d)", hosts, share, prev[hosts], n)
+				t.Fatalf("hosts=%d share=%d: the share grew yet fewer hosts are read (%d -> %d)", hosts, share, prev[hosts], n)
 			}
 			prev[hosts] = n
 		}
 	}
 }
 
-// 份额不够读的主机数要如实记在账上: 一部分是计划里就没打算读的, 一部分是重试放大之后份额花超没再开读的。
+// The number of hosts the share could not read must be recorded faithfully on the ledger: some
+// were never planned to be read, and some were not opened for reading after retries amplified the
+// spend past the share.
 func TestDiscoveredBudgetSkipIsCountedInStats(t *testing.T) {
 	apex := wktHostSite(t, nil, nil)
 	var hosts []*wktSite
@@ -125,36 +130,37 @@ func TestDiscoveredBudgetSkipIsCountedInStats(t *testing.T) {
 		}))
 	}
 	c := wktCrawler(t, wktRoots(apex), wktRoots(hosts...), func(cfg *config.Config, _ *Crawler) {
-		cfg.MaxRequests = 3000 // 份额 60: 每家最低 3 个, 读 20 个
+		cfg.MaxRequests = 3000 // share 60: at least 3 each, read 20
 	})
 	var logs []string
 	c.Log = func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
 	wktSeeds(t, c)
 
 	st := c.WellKnownStats()
-	// 采纳的入口合计还按预算封顶: 3000/200 = 15 个
+	// the total adopted entries are still capped by the budget: 3000/200 = 15
 	if st.Hosts != 20 || st.HostBudgetSkipped != 20 || st.HostSeeds != 15 {
-		t.Errorf("40 个主机读前 20 个、另 20 个记因预算没读, 实际 %+v", st)
+		t.Errorf("of 40 hosts the first 20 are read and the other 20 recorded as not read for budget, got %+v", st)
 	}
 	joined := fmt.Sprint(logs)
-	if !containsAll(joined, "份额只有 60 个请求", "只读前 20 个", "另 20 个不读") {
-		t.Errorf("跳过的原因和数量应有日志说明:\n%v", logs)
+	if !containsAll(joined, "share is only 60 requests", "only the first 20", "other 20 are not read") {
+		t.Errorf("the reason and the count of what was skipped should be stated in the log:\n%v", logs)
 	}
 
-	// 份额连一个主机都读不了: 整步跳过, 也要记账、要说原因
+	// the share cannot read even one host: the whole step is skipped, and that must still be recorded
+	// on the ledger and the reason stated
 	c2 := wktCrawler(t, wktRoots(apex), wktRoots(hosts...), func(cfg *config.Config, _ *Crawler) {
 		cfg.MaxRequests = 100
 	})
 	logs = nil
 	c2.Log = func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
 	if seeds := wktSeeds(t, c2); len(seeds) != 0 {
-		t.Errorf("份额不够时一个入口也不该有, 实际 %v", seeds)
+		t.Errorf("when the share is not enough there should not be a single entry, got %v", seeds)
 	}
 	if st := c2.WellKnownStats(); st.Hosts != 0 || st.HostBudgetSkipped != 40 {
-		t.Errorf("整步跳过时应记 40 个主机因预算没读, 实际 %+v", st)
+		t.Errorf("when the whole step is skipped 40 hosts should be recorded as not read for budget, got %+v", st)
 	}
-	if !containsAll(fmt.Sprint(logs), "份额只有 2 个请求", "另 40 个不读") {
-		t.Errorf("整步跳过的原因应有日志说明:\n%v", logs)
+	if !containsAll(fmt.Sprint(logs), "share is only 2 requests", "other 40 are not read") {
+		t.Errorf("the reason for skipping the whole step should be stated in the log:\n%v", logs)
 	}
 }
 

@@ -19,31 +19,34 @@ func gateCrawler(t *testing.T) *Crawler {
 	return New(cfg, nil)
 }
 
-// 抓取中途到达的种子要能进队列, 而且必须过作用域闸门。
+// Seeds that arrive in the middle of a crawl must be able to enter the queue, and they must pass
+// the scope gate.
 //
-// 闸门这条尤其要紧: 归档里几万条地址绝大多数属于兄弟子域,
-// 漏一次就等于让扫描跑出授权范围。
+// The gate matters especially: the vast majority of the tens of thousands of URLs in the
+// archives belong to sibling subdomains, and letting one slip through amounts to letting the
+// scan run outside its authorised range.
 func TestLateSeedsGoThroughScopeGate(t *testing.T) {
 	c := gateCrawler(t)
 	c.AddSeeds([]string{
 		"https://a.example.com/in-scope",
 		"https://evil.example.org/out",
-		"https://a.example.com/in-scope", // 重复
+		"https://a.example.com/in-scope", // duplicate
 	})
 	got := c.admitSeeds(c.takePendingSeeds())
 	if len(got) != 1 {
-		t.Fatalf("只有一条在范围内且不重复, 实际放行 %d 条: %v", len(got), got)
+		t.Fatalf("only one is in scope and not a duplicate, got %d admitted: %v", len(got), got)
 	}
 	if got[0] != "https://a.example.com/in-scope" {
-		t.Errorf("放行的不是那条: %s", got[0])
+		t.Errorf("the one admitted is not that one: %s", got[0])
 	}
-	// 取走之后队列应当清空
+	// the queue should be empty once they have been taken
 	if c.hasPendingSeeds() {
-		t.Error("种子取走后队列应当是空的")
+		t.Error("the queue should be empty after the seeds are taken")
 	}
 }
 
-// 没有外部种子来源时, 队列一空就该收工, 不能干等。
+// With no external seed source, the crawl should wrap up as soon as the queue is empty; it must
+// not wait around.
 func TestNoGateMeansNoWaiting(t *testing.T) {
 	c := gateCrawler(t)
 	done := make(chan bool, 1)
@@ -51,17 +54,18 @@ func TestNoGateMeansNoWaiting(t *testing.T) {
 	select {
 	case got := <-done:
 		if got {
-			t.Error("没有种子来源时不该报告等到了种子")
+			t.Error("with no seed source it should not report that a seed arrived")
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("没有种子来源时 awaitSeeds 不该阻塞")
+		t.Fatal("awaitSeeds should not block when there is no seed source")
 	}
 }
 
-// 门还开着时要等, 等到种子就继续。
+// While the gate is still open it has to wait, and once a seed arrives it carries on.
 //
-// 这条守的是并行化的意义: 不等的话, 大站点上归档还没查回来抓取就结束了,
-// 那两三分钟等于白花。
+// This one guards the whole point of running in parallel: without the wait, on a large site the
+// crawl ends before the archives have come back, and those two or three minutes were spent for
+// nothing.
 func TestWaitsForSeedsWhileGateOpen(t *testing.T) {
 	c := gateCrawler(t)
 	gate := make(chan struct{})
@@ -77,15 +81,15 @@ func TestWaitsForSeedsWhileGateOpen(t *testing.T) {
 	select {
 	case got := <-done:
 		if !got {
-			t.Error("种子来了, 应当报告等到了")
+			t.Error("a seed arrived, it should report that one arrived")
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("等种子超时")
+		t.Fatal("timeout waiting for seeds")
 	}
 	close(gate)
 }
 
-// 门关上之后不该再等下去。
+// Once the gate has closed it should not go on waiting.
 func TestStopsWaitingOnceGateCloses(t *testing.T) {
 	c := gateCrawler(t)
 	gate := make(chan struct{})
@@ -100,17 +104,17 @@ func TestStopsWaitingOnceGateCloses(t *testing.T) {
 	select {
 	case got := <-done:
 		if got {
-			t.Error("门关上且没有种子时, 不该报告等到了")
+			t.Error("with the gate closed and no seed, it should not report that one arrived")
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("门关上之后仍在等待")
+		t.Fatal("still waiting after the gate closed")
 	}
 }
 
-// 上层取消时要立刻收手。
+// It must stop at once when the layer above cancels.
 func TestAwaitSeedsHonoursCancel(t *testing.T) {
 	c := gateCrawler(t)
-	c.SetSeedGate(make(chan struct{})) // 永不关闭
+	c.SetSeedGate(make(chan struct{})) // never closed
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() {
 		time.Sleep(150 * time.Millisecond)
@@ -121,6 +125,6 @@ func TestAwaitSeedsHonoursCancel(t *testing.T) {
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
-		t.Fatal("取消之后仍卡在等待里")
+		t.Fatal("still stuck waiting after the cancel")
 	}
 }

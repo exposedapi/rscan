@@ -19,12 +19,16 @@ func newTestCrawler(t *testing.T, target string) *Crawler {
 	return New(cfg, httpx.New(cfg))
 }
 
-// 模板化的站点不该按篇数撑出路径注入点。
+// A templated site must not swell path injection points in proportion to the
+// number of articles.
 //
-// 这条守的是一次真实观察: 某保险站有五百多篇博客文章, 每篇的 slug 都不一样,
-// 归一化规则又认不出 slug (不是数字、不是十六进制、不是 UUID), 于是每篇各生成
-// 三个路径注入点, 加起来一千七百多个 —— 全部指向同一个 /blog/{slug} 处理器,
-// 而且和真正值得测的查询参数端点抢同一份请求预算。
+// What this guards is a real observation: one insurance site has more than five
+// hundred blog articles, each with a different slug, and the normalisation rules
+// do not recognise a slug (not a number, not hexadecimal, not a UUID), so each
+// article generates three path injection points of its own, more than one
+// thousand seven hundred in all -- all pointing at the same /blog/{slug}
+// handler, and competing for the same request budget as the query parameter
+// endpoints that are genuinely worth testing.
 func TestPathPointsFoldTemplatedPaths(t *testing.T) {
 	c := newTestCrawler(t, "https://blog.example.com/")
 
@@ -41,69 +45,73 @@ func TestPathPointsFoldTemplatedPaths(t *testing.T) {
 		total += len(c.pathPointsFor(r))
 	}
 
-	// 十篇文章, 阈值 4: 前几篇各自生成一份, 之后全部折叠。
-	// 没有折叠的话是 10 篇 x 3 个 = 30 个。
+	// ten articles, threshold 4: the first few each generate their own set, after
+	// that they all fold.
+	// Without folding it would be 10 articles x 3 = 30.
 	if total >= 30 {
-		t.Fatalf("%d 篇同模板文章产出 %d 个路径注入点, 完全没有折叠", len(slugs), total)
+		t.Fatalf("%d articles of the same template yielded %d path injection points, no folding at all", len(slugs), total)
 	}
 	if total > varSlotThreshold*3 {
-		t.Errorf("折叠得不够: %d 篇文章产出 %d 个注入点, 期望不超过 %d 个",
+		t.Errorf("not folded enough: %d articles yielded %d injection points, want no more than %d",
 			len(slugs), total, varSlotThreshold*3)
 	}
-	t.Logf("%d 篇同模板文章 -> %d 个路径注入点 (未折叠时为 %d 个)",
+	t.Logf("%d articles of the same template -> %d path injection points (%d when unfolded)",
 		len(slugs), total, len(slugs)*3)
 }
 
-// 折叠不能把真正不同的路由混成一个。
+// Folding must not merge genuinely different routes into one.
 func TestPathPointsKeepDistinctRoutes(t *testing.T) {
 	c := newTestCrawler(t, "https://x.example.com/")
 
-	// 先喂足够多的同模板路径, 让 /blog 下的第 1 段被认定为可变段
+	// first feed in enough same-template paths so that segment 1 under /blog is judged a variable segment
 	for i := 0; i < varSlotThreshold+4; i++ {
 		c.pathPointsFor(newRequest("GET", fmt.Sprintf("https://x.example.com/blog/post-%d-abc", i)))
 	}
 
-	// 顶层段不同的路由必须各自还能产出注入点
+	// routes with a different top-level segment must each still yield injection points
 	for _, u := range []string{
 		"https://x.example.com/admin/users",
 		"https://x.example.com/api/v1/search",
 		"https://x.example.com/shop/cart",
 	} {
 		if got := c.pathPointsFor(newRequest("GET", u)); len(got) == 0 {
-			t.Errorf("%s 是另一条路由, 应当仍能产出路径注入点", u)
+			t.Errorf("%s is a different route, it should still yield path injection points", u)
 		}
 	}
 
-	// 段数不同也是不同的形状
+	// a different segment count is a different shape too
 	if got := c.pathPointsFor(newRequest("GET", "https://x.example.com/blog/author/lim-si-jie")); len(got) == 0 {
-		t.Error("/blog/author/{name} 比 /blog/{slug} 多一段, 是另一个形状, 应当单独测")
+		t.Error("/blog/author/{name} has one segment more than /blog/{slug}, it is a different shape and should be tested on its own")
 	}
 }
 
-// 位置 0 不折叠: 顶层段区分的是彼此独立的应用, 混在一起会让整站只剩一个注入点。
+// Position 0 is not folded: what the top-level segment distinguishes is
+// mutually independent applications, and merging them together would leave the
+// whole site with a single injection point.
 func TestTopLevelSegmentNeverFolds(t *testing.T) {
 	c := newTestCrawler(t, "https://x.example.com/")
 	tops := []string{"blog", "admin", "api", "shop", "news", "help", "docs"}
 	for _, tp := range tops {
 		if got := c.pathPointsFor(newRequest("GET", "https://x.example.com/"+tp+"/index")); len(got) == 0 {
-			t.Errorf("顶层段 /%s 被折叠掉了", tp)
+			t.Errorf("the top-level segment /%s was folded away", tp)
 		}
 	}
 }
 
-// 同一条路径重复出现时不该重复登记。
+// When one and the same path appears again it must not be registered twice.
 func TestPathPointsDedupeSameURL(t *testing.T) {
 	c := newTestCrawler(t, "https://x.example.com/")
 	first := len(c.pathPointsFor(newRequest("GET", "https://x.example.com/a/b/c")))
 	if first == 0 {
-		t.Fatal("第一次应当产出注入点")
+		t.Fatal("the first time should yield injection points")
 	}
 	if again := len(c.pathPointsFor(newRequest("GET", "https://x.example.com/a/b/c"))); again != 0 {
-		t.Errorf("同一条路径第二次出现时又产出了 %d 个注入点", again)
+		t.Errorf("the second appearance of the same path yielded %d injection points again", again)
 	}
 }
 
-// 数字 ID 这类原本就会被归一化的路径, 折叠后仍然只有一份。
+// Paths that normalisation already handles anyway, such as numeric IDs, still
+// come to only one set after folding.
 func TestNumericIDPathsStillFold(t *testing.T) {
 	c := newTestCrawler(t, "https://x.example.com/")
 	total := 0
@@ -111,11 +119,12 @@ func TestNumericIDPathsStillFold(t *testing.T) {
 		total += len(c.pathPointsFor(newRequest("GET", fmt.Sprintf("https://x.example.com/product/%d", i))))
 	}
 	if total > 3 {
-		t.Errorf("十个数字 ID 路径产出 %d 个注入点, 期望折叠成一份 (3 个)", total)
+		t.Errorf("ten numeric ID paths yielded %d injection points, want them folded into one set (3)", total)
 	}
 }
 
-// 折叠只影响去重, 不该改变注入点本身的内容。
+// Folding affects dedup only, it must not change the content of the injection
+// point itself.
 func TestFoldedPointsStillCarryRealValues(t *testing.T) {
 	c := newTestCrawler(t, "https://x.example.com/")
 	pts := c.pathPointsFor(newRequest("GET", "https://x.example.com/blog/hello-world"))
@@ -126,12 +135,12 @@ func TestFoldedPointsStillCarryRealValues(t *testing.T) {
 		}
 	}
 	if seg1 == nil {
-		t.Fatal("缺少第 1 段的注入点")
+		t.Fatal("missing the injection point for segment 1")
 	}
 	if seg1.Original != "hello-world" {
-		t.Errorf("注入点记录的原值是 %q, 期望 hello-world", seg1.Original)
+		t.Errorf("the original value recorded on the injection point is %q, want hello-world", seg1.Original)
 	}
 	if seg1.Base.URL != "https://x.example.com/blog/hello-world" {
-		t.Errorf("注入点的基准地址被改动了: %s", seg1.Base.URL)
+		t.Errorf("the injection point base URL was altered: %s", seg1.Base.URL)
 	}
 }

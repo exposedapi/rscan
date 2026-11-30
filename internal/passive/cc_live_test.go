@@ -10,7 +10,7 @@ import (
 
 func TestLiveCommonCrawl(t *testing.T) {
 	if os.Getenv("RSCAN_LIVE") == "" {
-		t.Skip("没设 RSCAN_LIVE")
+		t.Skip("RSCAN_LIVE is not set")
 	}
 	domain := os.Getenv("PROBE_DOMAIN")
 	needle := os.Getenv("PROBE_NEEDLE")
@@ -19,15 +19,15 @@ func TestLiveCommonCrawl(t *testing.T) {
 	defer cancel()
 
 	if all, e := ccCollections(ctx, c.client); e == nil {
-		t.Logf("选中批次: %v", spreadCollections(all, ccMaxCollections, ccYearGap))
+		t.Logf("batches picked: %v", spreadCollections(all, ccMaxCollections, ccYearGap))
 	}
 	start := time.Now()
 	got, err := commonCrawl{}.Fetch(ctx, c.client, domain)
-	t.Logf("耗时 %s", time.Since(start).Round(time.Second))
+	t.Logf("took %s", time.Since(start).Round(time.Second))
 	if err != nil {
-		t.Fatalf("失败: %v", err)
+		t.Fatalf("failed: %v", err)
 	}
-	t.Logf("拿到 %d 条地址", len(got))
+	t.Logf("got %d URLs", len(got))
 
 	withQ, eps := 0, map[string]bool{}
 	for _, u := range got {
@@ -40,19 +40,19 @@ func TestLiveCommonCrawl(t *testing.T) {
 			eps[u] = true
 		}
 	}
-	t.Logf("带参数的 %d 条 (%d%%), 不同端点 %d 个", withQ, withQ*100/max1(len(got)), len(eps))
+	t.Logf("%d with parameters (%d%%), %d distinct endpoints", withQ, withQ*100/max1(len(got)), len(eps))
 
 	if needle != "" {
 		n := 0
 		for _, u := range got {
 			if strings.Contains(strings.ToLower(u), strings.ToLower(needle)) {
 				if n < 3 {
-					t.Logf("  命中 %s", u[:min1(len(u), 130)])
+					t.Logf("  match %s", u[:min1(len(u), 130)])
 				}
 				n++
 			}
 		}
-		t.Logf("包含 %q 的地址: %d 条", needle, n)
+		t.Logf("URLs containing %q: %d", needle, n)
 	}
 }
 

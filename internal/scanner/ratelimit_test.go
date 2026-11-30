@@ -16,7 +16,8 @@ import (
 	"github.com/r1s1226/rscan/internal/testapp"
 )
 
-// 计数: 每个因限速无法判断的注入点恰好记一次, 逐主机; 没有限速时全是零。
+// Counting: every injection point that is inconclusive because of rate limiting is
+// recorded exactly once, per host; with no rate limiting everything is zero.
 func TestInconclusiveCountersPerPoint(t *testing.T) {
 	h := newRLHarness(t, func(_ int, w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/lim") {
@@ -27,26 +28,27 @@ func TestInconclusiveCountersPerPoint(t *testing.T) {
 	})
 	h.recon(t, h.point("/lim1", "q"), h.point("/lim2", "q"), h.point("/fine", "q"))
 	if got := h.sc.Stats.ProbesInconclusive.Load(); got != 2 {
-		t.Errorf("ProbesInconclusive = %d, 应为 2", got)
+		t.Errorf("ProbesInconclusive = %d, should be 2", got)
 	}
 	if got := h.sc.Stats.AuxInconclusive.Load(); got != 0 {
-		t.Errorf("AuxInconclusive = %d, 应为 0", got)
+		t.Errorf("AuxInconclusive = %d, should be 0", got)
 	}
 	probes, aux, hosts := h.sc.RateLimitStats()
 	if probes != 2 || aux != 0 || len(hosts) != 1 || hosts[0].Host != "127.0.0.1" || hosts[0].Probes != 2 {
-		t.Errorf("逐主机明细不对: %d %d %+v", probes, aux, hosts)
+		t.Errorf("the per-host breakdown is wrong: %d %d %+v", probes, aux, hosts)
 	}
 
-	// 对照: 完全没有限速。
+	// control: no rate limiting at all.
 	h2 := newRLHarness(t, func(_ int, w http.ResponseWriter, r *http.Request) { rlResp200NoEcho(w, r) })
 	h2.recon(t, h2.point("/a", "q"), h2.point("/b", "q"))
 	probes, aux, hosts = h2.sc.RateLimitStats()
 	if probes != 0 || aux != 0 || len(hosts) != 0 {
-		t.Errorf("没有限速时计数应全空: %d %d %+v", probes, aux, hosts)
+		t.Errorf("with no rate limiting every counter should be empty: %d %d %+v", probes, aux, hosts)
 	}
 }
 
-// 逐主机计数有界: 超过 1024 个主机后并进「其余主机」桶, 总数准确。
+// The per-host counting is bounded: beyond 1024 hosts they are merged into the
+// "the other hosts" bucket, and the total stays accurate.
 func TestInconclusiveTallyBounded(t *testing.T) {
 	s := &Scanner{}
 	const n = 4000
@@ -56,19 +58,19 @@ func TestInconclusiveTallyBounded(t *testing.T) {
 		go func(g int) {
 			defer wg.Done()
 			for i := g; i < n; i += 8 {
-				s.noteInconclusive(fmt.Sprintf("http://H%d.Example.com/x", i)) // 大写主机名要折成小写
+				s.noteInconclusive(fmt.Sprintf("http://H%d.Example.com/x", i)) // an upper-case hostname has to be folded to lower case
 				s.noteAuxInconclusive(fmt.Sprintf("http://h%d.example.com/y", i))
 			}
 		}(g)
 	}
-	s.noteInconclusive("not a url \x7f") // 取不出主机名的并进其余主机桶
+	s.noteInconclusive("not a url \x7f") // ones with no extractable hostname are merged into the other-hosts bucket
 	wg.Wait()
 	probes, aux, hosts := s.RateLimitStats()
 	if probes != n+1 || aux != n {
-		t.Fatalf("总数必须准确: %d %d", probes, aux)
+		t.Fatalf("the total must be accurate: %d %d", probes, aux)
 	}
 	if len(hosts) > maxRLHosts {
-		t.Errorf("主机条目 %d 超过上限 %d", len(hosts), maxRLHosts)
+		t.Errorf("host entries %d exceed the cap %d", len(hosts), maxRLHosts)
 	}
 	var sp, sa int
 	var overflow bool
@@ -79,19 +81,23 @@ func TestInconclusiveTallyBounded(t *testing.T) {
 			overflow = true
 		}
 		if h.Host != strings.ToLower(h.Host) {
-			t.Errorf("主机名应折成小写: %q", h.Host)
+			t.Errorf("the hostname should be folded to lower case: %q", h.Host)
 		}
 	}
 	if sp != n+1 || sa != n || !overflow {
-		t.Errorf("各主机条目之和应等于总数且有其余主机桶: %d %d %v", sp, sa, overflow)
+		t.Errorf("the sum of the per-host entries should equal the total, and the other-hosts bucket should be there: %d %d %v", sp, sa, overflow)
 	}
 }
 
-// 短探针补问被限速: 这个点没有被问清, 是「无法判断」, 不是「没回全」(PointsPartial) 或「防护有效」。
-// (基线里这样的点计入 PointsPartial; 对照: 补问没被限速时仍是「没回全」。)
+// The short-probe follow-up is rate limited: this point was never asked clearly, so it is
+// "inconclusive", not "not fully reflected" (PointsPartial) or "protection holds".
+// (In the baseline a point like this counts into PointsPartial; control: when the follow-up
+// is not rate limited it is still "not fully reflected".)
 func TestShortProbeFillRateLimited(t *testing.T) {
 	run := func(limitFollowUps bool) (*rlHarness, reconResult) {
-		// 全量探针被截断到 12 个字符 (只够问出 <), 之后的短探针补问要么被限速、要么照常回显 (同样被截断)。
+		// The full probe is truncated to 12 characters (only enough to ask out <), and the
+		// short-probe follow-up after it is either rate limited or reflected as usual
+		// (truncated the same way).
 		h := newRLHarness(t, func(n int, w http.ResponseWriter, r *http.Request) {
 			if n > 1 && limitFollowUps {
 				rlResp429Long(w, r)
@@ -111,34 +117,37 @@ func TestShortProbeFillRateLimited(t *testing.T) {
 
 	h, res := run(true)
 	if res.feasible || !res.rateLimited || describeRecon(res) != resultRateLimited {
-		t.Errorf("补问被限速的点应是无法判断: feasible=%v rateLimited=%v %q", res.feasible, res.rateLimited, describeRecon(res))
+		t.Errorf("a point whose follow-up was rate limited should be inconclusive: feasible=%v rateLimited=%v %q", res.feasible, res.rateLimited, describeRecon(res))
 	}
 	if h.sc.Stats.PointsPartial.Load() != 0 || h.sc.Stats.PointsProtect.Load() != 0 {
-		t.Errorf("不该计入「没回全」(%d) 或「防护有效」(%d)", h.sc.Stats.PointsPartial.Load(), h.sc.Stats.PointsProtect.Load())
+		t.Errorf("should count neither as \"not fully reflected\" (%d) nor as \"protection holds\" (%d)", h.sc.Stats.PointsPartial.Load(), h.sc.Stats.PointsProtect.Load())
 	}
 	if h.sc.Stats.ProbesInconclusive.Load() != 1 || h.hits.Load() < 2 {
-		t.Errorf("ProbesInconclusive=%d hits=%d: 应记 1 次, 且补问请求照发", h.sc.Stats.ProbesInconclusive.Load(), h.hits.Load())
+		t.Errorf("ProbesInconclusive=%d hits=%d: should be recorded once, and the follow-up requests should still be sent", h.sc.Stats.ProbesInconclusive.Load(), h.hits.Load())
 	}
 
-	// 对照: 补问没被限速, 同一个点仍是「没回全」, 没有无法判断。
+	// control: with the follow-up not rate limited, the same point is still "not fully
+	// reflected" and nothing is inconclusive.
 	h2, res2 := run(false)
 	if res2.rateLimited || !res2.partial || h2.sc.Stats.ProbesInconclusive.Load() != 0 || h2.sc.Stats.PointsPartial.Load() != 1 {
-		t.Errorf("没限速时应保持「没回全」: rateLimited=%v partial=%v inconclusive=%d partialStat=%d",
+		t.Errorf("without rate limiting it should stay \"not fully reflected\": rateLimited=%v partial=%v inconclusive=%d partialStat=%d",
 			res2.rateLimited, res2.partial, h2.sc.Stats.ProbesInconclusive.Load(), h2.sc.Stats.PointsPartial.Load())
 	}
-	// 两种情形发出的请求数相同 (限速不改变请求序列)。
+	// Both situations send the same number of requests (rate limiting does not change the request sequence).
 	if h.hits.Load() != h2.hits.Load() {
-		t.Errorf("请求数应相同: 限速 %d, 对照 %d", h.hits.Load(), h2.hits.Load())
+		t.Errorf("the request counts should be identical: rate limited %d, control %d", h.hits.Load(), h2.hits.Load())
 	}
 }
 
-// 序列确认被限速: 点已经得出可注入, 照旧是发现 (基线行为), 不记成无法判断; 请求序列与基线相同。
+// The sequence confirmation is rate limited: the point has already established injectable,
+// so it is still a finding (baseline behaviour) and is not recorded as inconclusive; the
+// request sequence is identical to the baseline.
 func TestSeqConfirmRateLimitedKeepsFinding(t *testing.T) {
 	app := testapp.New()
 	var seqProbes int
 	var mu sync.Mutex
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.Contains(r.URL.RawQuery, "zzq") { // 序列确认的惰性探针
+		if strings.Contains(r.URL.RawQuery, "zzq") { // the lazy probe of the sequence confirmation
 			mu.Lock()
 			seqProbes++
 			mu.Unlock()
@@ -168,20 +177,22 @@ func TestSeqConfirmRateLimitedKeepsFinding(t *testing.T) {
 	n := seqProbes
 	mu.Unlock()
 	if n == 0 {
-		t.Skip("这个靶场端点这次没触发序列确认, 夹具失效")
+		t.Skip("this practice-target endpoint did not trigger the sequence confirmation this time, the fixture is dead")
 	}
-	if len(results) != 1 || !strings.HasPrefix(results[0], "可注入") {
-		t.Errorf("序列确认被限速时点照旧可注入 (与基线相同): %q", results)
+	if len(results) != 1 || !strings.HasPrefix(results[0], "injectable") {
+		t.Errorf("when the sequence confirmation is rate limited the point is still injectable (identical to the baseline): %q", results)
 	}
 	if len(sc.Findings()) != 1 || sc.Stats.ProbesInconclusive.Load() != 0 {
-		t.Errorf("发现应保留, 且不记无法判断: findings=%d inconclusive=%d", len(sc.Findings()), sc.Stats.ProbesInconclusive.Load())
+		t.Errorf("the finding should be kept, and nothing recorded as inconclusive: findings=%d inconclusive=%d", len(sc.Findings()), sc.Stats.ProbesInconclusive.Load())
 	}
-	if len(verbose) != 1 || !strings.Contains(verbose[0], "[限速]") || !strings.Contains(verbose[0], "结论照旧") {
-		t.Errorf("序列确认被限速时应在详细日志里交代一声: %q", verbose)
+	if len(verbose) != 1 || !strings.Contains(verbose[0], "[rate limited]") || !strings.Contains(verbose[0], "the verdict stands") {
+		t.Errorf("when the sequence confirmation is rate limited the verbose log should mention it: %q", verbose)
 	}
 }
 
-// 确认模式 (scanPoint): 限速的探测既不是「防护有效」也不是发现, 记成无法判断; 对照里转义的页面照旧是「防护有效」。
+// Confirm mode (scanPoint): a rate limited probe is neither "protection holds" nor a
+// finding, and is recorded as inconclusive; in the control, an encoding page is still
+// "protection holds".
 func TestScanPointRateLimited(t *testing.T) {
 	h := newRLHarness(t, func(_ int, w http.ResponseWriter, r *http.Request) { rlResp429Escaped(w, r) })
 	h.sc.Mode = ModeConfirm
@@ -189,13 +200,13 @@ func TestScanPointRateLimited(t *testing.T) {
 	defer cancel()
 	h.sc.ScanReflected(ctx, []*model.InjectionPoint{h.point("/s", "q")})
 	if h.sc.Stats.ProbesInconclusive.Load() != 1 || h.sc.Stats.PointsProtect.Load() != 0 {
-		t.Errorf("限速的页面: inconclusive=%d protect=%d, 应为 1 和 0", h.sc.Stats.ProbesInconclusive.Load(), h.sc.Stats.PointsProtect.Load())
+		t.Errorf("a rate limited page: inconclusive=%d protect=%d, should be 1 and 0", h.sc.Stats.ProbesInconclusive.Load(), h.sc.Stats.PointsProtect.Load())
 	}
 	if h.hits.Load() != 1 {
-		t.Errorf("请求数 = %d, 应为 1", h.hits.Load())
+		t.Errorf("request count = %d, should be 1", h.hits.Load())
 	}
 
-	// 对照: 同样转义回显但没有限速 (200) → 防护有效, 不是无法判断。
+	// control: the same encoded reflection but with no rate limiting (200) -> protection holds, not inconclusive.
 	h2 := newRLHarness(t, func(_ int, w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
 		q := strings.NewReplacer("<", "&lt;", ">", "&gt;", `"`, "&quot;", "'", "&#39;", "`", "&#96;").Replace(r.URL.Query().Get("q"))
@@ -204,10 +215,11 @@ func TestScanPointRateLimited(t *testing.T) {
 	h2.sc.Mode = ModeConfirm
 	h2.sc.ScanReflected(ctx, []*model.InjectionPoint{h2.point("/s", "q")})
 	if h2.sc.Stats.ProbesInconclusive.Load() != 0 {
-		t.Errorf("没有限速却记了无法判断")
+		t.Errorf("nothing was rate limited, yet inconclusive was recorded")
 	}
 
-	// 探针过了、载荷被限速: 找不到发现, 记无法判断 (载荷没有真正测到)。
+	// The probe got through but the payload was rate limited: no finding is found, and
+	// inconclusive is recorded (the payload was never really tested).
 	h3 := newRLHarness(t, func(n int, w http.ResponseWriter, r *http.Request) {
 		if n > 1 {
 			rlResp429Long(w, r)
@@ -219,28 +231,29 @@ func TestScanPointRateLimited(t *testing.T) {
 	h3.sc.Mode = ModeConfirm
 	h3.sc.ScanReflected(ctx, []*model.InjectionPoint{h3.point("/s", "q")})
 	if len(h3.sc.Findings()) != 0 || h3.sc.Stats.ProbesInconclusive.Load() != 1 {
-		t.Errorf("载荷被限速: findings=%d inconclusive=%d, 应为 0 和 1", len(h3.sc.Findings()), h3.sc.Stats.ProbesInconclusive.Load())
+		t.Errorf("the payload was rate limited: findings=%d inconclusive=%d, should be 0 and 1", len(h3.sc.Findings()), h3.sc.Stats.ProbesInconclusive.Load())
 	}
 }
 
-// 辅助探测 (组合 / 参数试探 / 存储型 / 盲打) 被限速: 单独计数 (单位不同), 行为与基线相同。
+// Auxiliary probes (combo / param discovery / stored / blind) are rate limited: counted
+// separately (the unit differs), with behaviour identical to the baseline.
 func TestAuxProbesRateLimited(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	always := func(_ int, w http.ResponseWriter, r *http.Request) { rlResp429Long(w, r) }
 
-	t.Run("组合定位", func(t *testing.T) {
+	t.Run("combo location", func(t *testing.T) {
 		h := newRLHarness(t, always)
 		g := []*model.InjectionPoint{h.point("/c", "a"), h.point("/c", "b")}
 		if h.sc.probeCombo(ctx, g) {
-			t.Error("限速的页面不该报出组合注入点")
+			t.Error("a rate limited page should not report a combinable injection point")
 		}
 		if h.sc.Stats.AuxInconclusive.Load() != 1 || h.sc.Stats.ProbesInconclusive.Load() != 0 || h.hits.Load() != 1 {
 			t.Errorf("aux=%d probes=%d hits=%d", h.sc.Stats.AuxInconclusive.Load(), h.sc.Stats.ProbesInconclusive.Load(), h.hits.Load())
 		}
 	})
 
-	t.Run("参数试探", func(t *testing.T) {
+	t.Run("param discovery", func(t *testing.T) {
 		h := newRLHarness(t, always)
 		var cands []string
 		for i := 0; i < paramBatchSize*2+1; i++ {
@@ -248,52 +261,53 @@ func TestAuxProbesRateLimited(t *testing.T) {
 		}
 		ep := &model.Request{Method: "GET", URL: h.srv.URL + "/e", Params: map[string][]string{}}
 		if got := h.sc.discoverOne(ctx, ep, cands); len(got) != 0 {
-			t.Errorf("限速的页面不该发现参数: %v", got)
+			t.Errorf("a rate limited page should discover no parameter: %v", got)
 		}
 		if h.hits.Load() != 3 || h.sc.Stats.AuxInconclusive.Load() != 3 {
-			t.Errorf("三批候选 = 三个请求、三次无法判断: hits=%d aux=%d", h.hits.Load(), h.sc.Stats.AuxInconclusive.Load())
+			t.Errorf("three batches of candidates = three requests, three inconclusive: hits=%d aux=%d", h.hits.Load(), h.sc.Stats.AuxInconclusive.Load())
 		}
 	})
 
-	t.Run("存储型播种与回查", func(t *testing.T) {
+	t.Run("stored planting and hunting", func(t *testing.T) {
 		h := newRLHarness(t, always)
 		post := &model.InjectionPoint{
 			Base:     &model.Request{Method: "POST", URL: h.srv.URL + "/w", BodyKind: model.BodyForm, Params: map[string][]string{"text": {"x"}}},
 			Location: model.LocForm, Name: "text",
 		}
 		seeds := h.sc.plantSeeds(ctx, []*model.InjectionPoint{post})
-		if len(seeds) != 1 { // 与基线相同: 请求发出去了就算播过种
-			t.Errorf("播种登记应与基线一致: %d", len(seeds))
+		if len(seeds) != 1 { // identical to the baseline: once the request is sent the seed counts as planted
+			t.Errorf("the planting record should be identical to the baseline: %d", len(seeds))
 		}
 		if h.sc.Stats.AuxInconclusive.Load() != 1 {
-			t.Errorf("播种被限速应记一次: %d", h.sc.Stats.AuxInconclusive.Load())
+			t.Errorf("a rate limited planting should be recorded once: %d", h.sc.Stats.AuxInconclusive.Load())
 		}
 		hits := h.sc.huntSeeds(ctx, seeds, []string{h.srv.URL + "/p1", h.srv.URL + "/p2"})
 		if len(hits) != 0 || h.sc.Stats.AuxInconclusive.Load() != 3 {
-			t.Errorf("回查两页被限速应再记两次: hits=%d aux=%d", len(hits), h.sc.Stats.AuxInconclusive.Load())
+			t.Errorf("hunting two rate limited pages should be recorded twice more: hits=%d aux=%d", len(hits), h.sc.Stats.AuxInconclusive.Load())
 		}
 	})
 
-	t.Run("盲打", func(t *testing.T) {
+	t.Run("blind", func(t *testing.T) {
 		h := newRLHarness(t, always)
 		plants := h.sc.ScanBlind(ctx, []*model.InjectionPoint{h.point("/b", "q")}, "http://cb.example/")
-		if len(plants) != 1 { // 投放表与基线一致 (请求发出去了就登记)
-			t.Errorf("投放表应与基线一致: %d", len(plants))
+		if len(plants) != 1 { // the planting table is identical to the baseline (once the request is sent it is recorded)
+			t.Errorf("the planting table should be identical to the baseline: %d", len(plants))
 		}
 		if h.sc.Stats.AuxInconclusive.Load() != 1 {
-			t.Errorf("盲打被限速应记一次: %d", h.sc.Stats.AuxInconclusive.Load())
+			t.Errorf("a rate limited blind probe should be recorded once: %d", h.sc.Stats.AuxInconclusive.Load())
 		}
 		var res []string
 		h.mu.Lock()
 		res = append(res, h.results...)
 		h.mu.Unlock()
-		if len(res) != 1 || !strings.Contains(res[0], "目标限速") {
-			t.Errorf("进度里应如实标注: %q", res)
+		if len(res) != 1 || !strings.Contains(res[0], "target rate limited") {
+			t.Errorf("the progress log should say so honestly: %q", res)
 		}
 	})
 }
 
-// 两个主机, 一个限速一个正常: 逐主机明细只列限速的那个。
+// Two hosts, one rate limiting and one normal: the per-host breakdown lists only the one
+// that is rate limiting.
 func TestInconclusiveIsPerHost(t *testing.T) {
 	lim := newRLHarness(t, func(_ int, w http.ResponseWriter, r *http.Request) { rlResp429Long(w, r) })
 	fine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { rlResp200NoEcho(w, r) }))
@@ -312,6 +326,6 @@ func TestInconclusiveIsPerHost(t *testing.T) {
 	sc.ScanRecon(context.Background(), []*model.InjectionPoint{mk(lim.srv.URL, "/a"), mk(fine.URL, "/a"), mk(lim.srv.URL, "/b")})
 	_, _, hosts := sc.RateLimitStats()
 	if sc.Stats.ProbesInconclusive.Load() != 2 || len(hosts) != 1 || hosts[0].Probes != 2 {
-		t.Errorf("只有限速的主机该有条目: %d %+v", sc.Stats.ProbesInconclusive.Load(), hosts)
+		t.Errorf("only the rate limiting host should have an entry: %d %+v", sc.Stats.ProbesInconclusive.Load(), hosts)
 	}
 }

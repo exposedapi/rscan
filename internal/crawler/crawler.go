@@ -1,8 +1,10 @@
-// Package crawler 负责发现可注入的入口点。
+// Package crawler is responsible for discovering injectable entry points.
 //
-// 企业站点动辄上万个 URL, 但真正不同的"端点"通常只有几百个。
-// 这里用端点签名做归并: /product/1?id=1 和 /product/2?id=2 只扫一次,
-// 否则同一段模板代码会被重复测试上千遍, 请求预算全部浪费在重复劳动上。
+// An enterprise site easily has tens of thousands of URLs, but the genuinely different
+// "endpoints" are usually only a few hundred.
+// Endpoint signatures are used here to merge them: /product/1?id=1 and /product/2?id=2 are scanned
+// only once, otherwise the same piece of template code would be tested thousands of times over and
+// the request budget would be wasted entirely on duplicated work.
 package crawler
 
 import (
@@ -15,61 +17,75 @@ import (
 	"github.com/r1s1226/rscan/internal/model"
 )
 
-// 写进路径里的会话令牌。
+// Session tokens written into the path.
 //
-// Servlet 容器在客户端不带 Cookie 时会把会话 ID 改写进每一条链接
-// (/list;jsessionid=8F3A...), ASP.NET 的无 Cookie 会话则是 /(S(xxxx))/list.aspx。
-// 爬虫没有 Cookie 罐, 于是服务端每个响应都可能给同一个页面发一个全新的 URL ——
-// 在去重键看来它们全是"新页面", 每个都要抓、每个都长出新的路径注入点,
-// 站点有多少条链接就放大多少倍。
+// A servlet container rewrites the session ID into every single link when the client carries no Cookie
+// (/list;jsessionid=8F3A...), while ASP.NET's cookieless session looks like /(S(xxxx))/list.aspx.
+// The crawler has no cookie jar, so the server may hand out a brand-new URL for the same page in every
+// response -- to the dedup key they are all "new pages", every one of them has to be fetched and every
+// one of them grows new path injection points,
+// multiplied by as many links as the site has.
 //
-// 但令牌又不能一剥了之: 爬虫没有 Cookie 罐, 令牌就是它唯一的会话连续性。
-// 真实的 Tomcat 在会话建立之后, 每条链接重发的是同一个 ID, 服务端的会话状态
-// ("先看过 /list 才让进 /private") 就靠它接续。把令牌从要抓取的地址里剥掉,
-// 私有区域整片 403, 连同里面的查询参数一起丢。所以令牌只参与"去重键":
+// But the token cannot simply be stripped away either: the crawler has no cookie jar, so the token is
+// its only session continuity.
+// On a real Tomcat, once the session is established every link resends the same ID, and the server-side
+// session state ("you have to have seen /list before /private lets you in") is carried on by it. Strip
+// the token out of the URLs that are to be fetched and the whole private area turns into 403s, losing
+// the query parameters inside it along with them. So the token only takes part in the "dedup key":
 //
-//   - stripSessionTokens 把令牌整个去掉, 只给归档地址用 (归档里的令牌早已失效);
-//   - sessionKey 只把令牌的取值抹成固定占位, 结构留着。带令牌的写法和不带令牌的写法
-//     因此是两个不同的键 —— 不带令牌的请求没有会话, 顶替不了带令牌的那一次。
+//   - stripSessionTokens removes the token entirely, and is only for archive URLs (tokens in the
+//     archives expired long ago);
+//   - sessionKey only blanks the token's value to a fixed placeholder and keeps the structure. The form
+//     with a token and the form without one are therefore two different keys -- a request without a
+//     token has no session and cannot stand in for the one with a token.
 //
-// 键只用来判重, 抓取和登记注入点用的永远是服务端原样给出的地址。
+// The key is only used to tell duplicates apart; fetching and registering injection points always use
+// the URL exactly as the server gave it.
 //
-// 两条正则都刻意写得很窄: 只认已知的会话名 (jsessionid 等) 和 ASP.NET 的
-// (S|A|F|X)(...) 结构, 绝不动通用的 ";a=b" 矩阵参数 —— 那是业务自己的语义,
-// 去掉会把不同的资源混成一个。
+// Both regexes are deliberately written very narrowly: they recognise only the known session names
+// (jsessionid and the like) and ASP.NET's (S|A|F|X)(...) structure, and never touch generic ";a=b"
+// matrix parameters -- those are the application's own semantics, and removing them would mix
+// different resources into one.
 var (
 	sessionParamRe     = regexp.MustCompile(`(?i);(?:jsessionid|phpsessid|sessionid|sessid|cfid|cftoken)=[^/?#;]*`)
 	aspnetCookielessRe = regexp.MustCompile(`/\((?:[SAFX]\([^)]*\))+\)`)
 )
 
-// aspnetKeyShape 是 sessionKey 里 ASP.NET 无 Cookie 令牌段的固定写法。
-// 段本身留着 (段数不变, 路径形状的键不会错位), 只是里面的会话 ID 不见了。
+// aspnetKeyShape is the fixed form of the ASP.NET cookieless token segment inside sessionKey.
+// The segment itself is kept (the segment count does not change, so the path-shape key does not shift),
+// only the session ID inside it is gone.
 const aspnetKeyShape = "/(S())"
 
-// stripSessionTokens 去掉 URL 路径部分里的会话令牌, 其余原样返回。
-// 结果只该用在"令牌已经没有价值"的地方 (归档地址); 要抓取的地址不能过它。
+// stripSessionTokens removes the session tokens from the path part of a URL and returns the rest
+// unchanged.
+// The result should only be used where "the token no longer has any value" (archive URLs); a URL that
+// is to be fetched must not pass through it.
 func stripSessionTokens(raw string) string {
 	return rewriteSessionTokens(raw, false)
 }
 
-// sessionKey 返回 URL 的"去重键": 路径里会话令牌的取值被抹掉, 其余原样。
-// 没有令牌的 URL 原样返回 (同一个字符串, 不分配), 所以对没有令牌的站点,
-// 用键去重和直接用 URL 去重完全等价。
+// sessionKey returns the "dedup key" of a URL: the values of the session tokens in the path are
+// blanked, the rest is unchanged.
+// A URL without a token is returned unchanged (the same string, no allocation), so on a site without
+// tokens, deduplicating by key and deduplicating by the URL directly are exactly equivalent.
 //
 //	/list;jsessionid=8F3A  ->  /list;jsessionid=
 //	/(S(lit3py55))/a.aspx  ->  /(S())/a.aspx
 //
-// 返回值只用来比较, 绝不能拿去请求或登记成注入点。
+// The return value is only used for comparison, and must never be requested or registered as an
+// injection point.
 func sessionKey(raw string) string {
 	return rewriteSessionTokens(raw, true)
 }
 
-// rewriteSessionTokens 对 URL 路径部分里的会话令牌做改写: keepShape 为假时整个去掉,
-// 为真时只把取值抹成占位。
+// rewriteSessionTokens rewrites the session tokens in the path part of a URL: when keepShape is false
+// it removes them entirely, when true it only blanks the value to a placeholder.
 //
-// 只处理路径, 不碰查询串和片段: ";jsessionid=" 是路径参数的写法,
-// 出现在查询串里就是别的东西了, 而且那里的值后面还可能跟着 &, 正则会连带吃掉。
-// 热路径上几乎所有 URL 都不含令牌, 先用子串判断挡掉, 不进正则。
+// Only the path is handled, the query string and the fragment are left alone: ";jsessionid=" is the
+// path-parameter form; in a query string it is something else, and the value there may also be followed
+// by an &, which the regex would eat along with it.
+// On the hot path almost no URL contains a token, so a substring check blocks them first and the regex
+// is never entered.
 func rewriteSessionTokens(raw string, keepShape bool) string {
 	end := strings.IndexAny(raw, "?#")
 	if end < 0 {
@@ -82,7 +98,7 @@ func rewriteSessionTokens(raw string, keepShape bool) string {
 	var clean string
 	if keepShape {
 		clean = sessionParamRe.ReplaceAllStringFunc(path, func(m string) string {
-			return m[:strings.IndexByte(m, '=')+1] // 只留 ";名字="
+			return m[:strings.IndexByte(m, '=')+1] // keep only ";name="
 		})
 		clean = aspnetCookielessRe.ReplaceAllLiteralString(clean, aspnetKeyShape)
 	} else {
@@ -95,31 +111,31 @@ func rewriteSessionTokens(raw string, keepShape bool) string {
 	return clean + raw[end:]
 }
 
-// normalizeURL 去掉片段并规整路径, 用于抓取去重。
-// 会话令牌原样保留: 见 sessionKey。
+// normalizeURL strips the fragment and tidies up the path, for crawl deduplication.
+// Session tokens are kept as they are: see sessionKey.
 func normalizeURL(raw string) string {
 	u, err := url.Parse(raw)
 	if err != nil {
 		return raw
 	}
 	u.Fragment = ""
-	// 主机名不分大小写: HTTP://EX.COM/a 与 ex.com/a 是同一个页面, 原来是两个不同的判重键, 同一页抓两遍、签名也被拆成两份。
+	// The hostname is case-insensitive: HTTP://EX.COM/a and ex.com/a are the same page, which used to be two different dedup keys, so the same page was fetched twice and the signature was split into two as well.
 	u.Host = strings.ToLower(u.Host)
-	// 查询串里的裸空格 / 引号 / 尖括号 / 非 ASCII 字节按浏览器的规则编码成 %XX (已有的 %XX 不动, 见 encodeRawQuery):
-	// 原样发出去是畸形请求行, 服务端回 400, 这一页永远抓不到。
+	// Bare spaces / quotes / angle brackets / non-ASCII bytes in the query string are encoded to %XX the way a browser does (existing %XX is left alone, see encodeRawQuery):
+	// sent as they are they make a malformed request line, the server answers 400, and this page is never fetched at all.
 	u.RawQuery = encodeRawQuery(u.RawQuery)
 	if u.Path == "" {
 		u.Path = "/"
 	}
-	// 统一默认端口写法
+	// normalise the default-port form
 	if (u.Scheme == "http" && u.Port() == "80") || (u.Scheme == "https" && u.Port() == "443") {
 		u.Host = u.Hostname()
 	}
 	return u.String()
 }
 
-// digitsToPlaceholder 把路径里的纯数字段替换成占位符。
-// /order/10086/detail 与 /order/10087/detail 走的是同一段代码, 没必要都扫。
+// digitsToPlaceholder replaces the all-digit segments in a path with a placeholder.
+// /order/10086/detail and /order/10087/detail run the same piece of code, there is no need to scan both.
 func digitsToPlaceholder(path string) string {
 	segs := strings.Split(path, "/")
 	for i, s := range segs {
@@ -137,11 +153,13 @@ func digitsToPlaceholder(path string) string {
 			segs[i] = "{n}"
 			continue
 		}
-		// 十六进制串通常是 ID 或哈希。
+		// A hexadecimal string is usually an ID or a hash.
 		//
-		// 长度门槛原来定在 32, 结果漏掉了一大类: 实测某站点的图片服务用的是
-		// 25 位大写十六进制 ID, 每个都算成独立端点, 光一个 servlet 就撑出
-		// 五千多个注入点。八位起判即可, 真实路径段很少是纯十六进制还超过八位。
+		// The length threshold used to be set at 32, which missed a whole class of them: measured on a
+		// real site, its image service used 25-character upper-case hexadecimal IDs, every one of which
+		// counted as a separate endpoint, and a single servlet alone blew up into more than five
+		// thousand injection points. Judging from eight characters up is enough; a real path segment is
+		// rarely pure hexadecimal and longer than eight characters as well.
 		if len(s) >= 8 && isHex(s) {
 			segs[i] = "{hash}"
 			continue
@@ -154,46 +172,53 @@ func digitsToPlaceholder(path string) string {
 			segs[i] = "{tok}"
 			continue
 		}
-		// 以上都没认出来的段, 再看三种常见的"编号页"写法。放在最后是刻意的:
-		// 只有原来原样放行的段才会被改写, 已有的归一化结果一个字节都不变。
+		// For a segment that none of the above recognised, three common "numbered page" forms are
+		// checked. Putting this last is deliberate: only segments that used to be let through unchanged
+		// are rewritten, and no existing normalisation result changes by a single byte.
 		segs[i] = foldIDShapes(s)
 	}
 	return strings.Join(segs, "/")
 }
 
-// numericPageExts 是"<数字>.<扩展名>"这种编号页认的扩展名。
-// 只收内容站点按编号出页面的常见后缀; 不认的扩展名 (.js、.css、.pdf ...) 原样放行。
+// numericPageExts holds the extensions recognised for the "<digits>.<extension>" kind of numbered page.
+// Only the common suffixes of content sites that publish pages by number are accepted; an extension that
+// is not recognised (.js, .css, .pdf ...) is let through unchanged.
 var numericPageExts = map[string]bool{
 	"html": true, "htm": true, "shtml": true, "shtm": true,
 	"asp": true, "aspx": true, "php": true, "jsp": true,
 }
 
-// minIDSuffixDigits 是"名字_编号"里编号至少几位才算 ID。
-// 三位起: 一两位的 (-2、_10) 多半是页码或版本号, 是真的不同的东西;
-// 三位以上基本就是自增主键, 详情页几千个的那种。
+// minIDSuffixDigits is how many digits the number in "name_number" must have at least to count as an ID.
+// From three up: one or two digits (-2, _10) are mostly page numbers or version numbers, genuinely
+// different things; three or more is basically an auto-increment primary key, the kind detail pages have
+// thousands of.
 const minIDSuffixDigits = 3
 
-// foldIDShapes 把一个路径段里"编号页"的写法折成占位符, 认不出就原样返回。
+// foldIDShapes folds the "numbered page" forms inside one path segment into a placeholder, and returns
+// it unchanged when it recognises nothing.
 //
-// 这是 digitsToPlaceholder 里数字 ID 归一的延伸, 同一套抓取策略 (前几个实例照抓,
-// 其余只登记注入点), 只是补上原来漏掉的三种写法。实测内容站点的归档里,
-// 它们各自能撑出成百上千个"不同端点", 而背后是同一段模板:
+// This is an extension of the numeric-ID normalisation in digitsToPlaceholder, with the same crawl
+// strategy (the first few instances are fetched as usual, the rest only have their injection points
+// registered), only filling in the three forms that used to be missed. Measured in the archives of
+// content sites, each of them can blow up into hundreds or thousands of "distinct endpoints" while the
+// same template sits behind them:
 //
-//	12345.html            纯编号 + 扩展名 (/news/12345.html)
-//	2026-09-05, 2026-09   ISO 日期 (日历、按月归档)
-//	fusionConference_1082 名字 + 分隔符 + 编号 (some-title-20687, article_1082.html)
+//	12345.html            pure number + extension (/news/12345.html)
+//	2026-09-05, 2026-09   ISO date (calendars, archives by month)
+//	fusionConference_1082 name + separator + number (some-title-20687, article_1082.html)
 //
-// 第三种保留前面的名字: some-title-{n} 与 other-title-{n} 仍是两个端点,
-// 只有名字完全相同、仅编号不同的才会并到一起, 不会把不同的处理器混成一个。
+// The third form keeps the name in front: some-title-{n} and other-title-{n} are still two endpoints,
+// only those whose names are exactly the same and that differ only in the number are merged together,
+// so different handlers are never mixed into one.
 func foldIDShapes(s string) string {
-	// <数字>.<扩展名>
+	// <digits>.<extension>
 	if dot := strings.IndexByte(s, '.'); dot > 0 && isAllDigits(s[:dot]) && numericPageExts[strings.ToLower(s[dot+1:])] {
 		return "{n}" + s[dot:]
 	}
 	if isISODate(s) {
 		return "{date}"
 	}
-	// 名字 + [-_] + 至少三位编号, 可带 .htm/.html 结尾
+	// name + [-_] + a number of at least three digits, optionally ending in .htm/.html
 	end := len(s)
 	switch {
 	case hasSuffixFold(s, ".html"):
@@ -205,7 +230,7 @@ func foldIDShapes(s string) string {
 	for i > 0 && s[i-1] >= '0' && s[i-1] <= '9' {
 		i--
 	}
-	// i >= 2: 分隔符前面至少还有一个字符, 光是 "-123" 不算"名字_编号"
+	// i >= 2: there is at least one more character in front of the separator, a bare "-123" does not count as "name_number"
 	if end-i < minIDSuffixDigits || i < 2 || (s[i-1] != '-' && s[i-1] != '_') {
 		return s
 	}
@@ -228,8 +253,9 @@ func hasSuffixFold(s, suffix string) bool {
 	return len(s) > len(suffix) && strings.EqualFold(s[len(s)-len(suffix):], suffix)
 }
 
-// isISODate 判断一个路径段是不是 YYYY-MM 或 YYYY-MM-DD。
-// 年份限定在 19xx/20xx, 月 01-12, 日 01-31: 卡得紧一点, 免得把 4000-12 这类编码当成日期。
+// isISODate judges whether a path segment is YYYY-MM or YYYY-MM-DD.
+// The year is limited to 19xx/20xx, the month to 01-12, the day to 01-31: holding it a little tighter
+// keeps a code such as 4000-12 from being taken for a date.
 func isISODate(s string) bool {
 	if len(s) != 7 && len(s) != 10 {
 		return false
@@ -267,8 +293,9 @@ func isHex(s string) bool {
 	return true
 }
 
-// endpointSignature 生成端点签名: 方法 + 归一化路径 + 排序后的参数名。
-// 参数值不参与签名, 因为值不同不代表代码路径不同。
+// endpointSignature builds the endpoint signature: method + normalised path + sorted parameter names.
+// Parameter values do not take part in the signature, because a different value does not mean a
+// different code path.
 func endpointSignature(method, rawURL string, paramNames []string) string {
 	u, err := url.Parse(rawURL)
 	if err != nil {
@@ -279,7 +306,7 @@ func endpointSignature(method, rawURL string, paramNames []string) string {
 	return strings.ToUpper(method) + " " + u.Host + digitsToPlaceholder(u.Path) + " [" + strings.Join(names, ",") + "]"
 }
 
-// paramNamesOf 收集一个请求上的全部参数名。
+// paramNamesOf collects all the parameter names on one request.
 func paramNamesOf(r *model.Request) []string {
 	var out []string
 	if u, err := url.Parse(r.URL); err == nil {
@@ -293,7 +320,7 @@ func paramNamesOf(r *model.Request) []string {
 	return out
 }
 
-// newRequest 构造一个带默认请求头的请求。
+// newRequest builds a request carrying the default request headers.
 func newRequest(method, rawURL string) *model.Request {
 	return &model.Request{
 		Method:   strings.ToUpper(method),
@@ -304,7 +331,7 @@ func newRequest(method, rawURL string) *model.Request {
 	}
 }
 
-// stripFragmentURL 去掉 URL 上的片段, 用作页面的稳定键。
+// stripFragmentURL strips the fragment off a URL, to be used as the stable key of the page.
 func stripFragmentURL(raw string) string {
 	if i := strings.IndexByte(raw, '#'); i >= 0 {
 		return raw[:i]
@@ -312,17 +339,19 @@ func stripFragmentURL(raw string) string {
 	return raw
 }
 
-// maxPagesPerEndpoint 是同一个端点最多抓取的实例数。
+// maxPagesPerEndpoint is the maximum number of instances fetched for one and the same endpoint.
 //
-// 内容型站点的详情页动辄上万个, 但它们由同一段模板渲染, 扫第一个和扫第一万个
-// 得到的结论完全一样。不限量的话, 页面预算会被一类页面全部吃光,
-// 站点上真正不同的入口反而一个都轮不到。
+// A content site easily has tens of thousands of detail pages, but they are rendered by the same
+// template, and scanning the first one and scanning the ten-thousandth give exactly the same
+// conclusion. Without a limit, the page budget is eaten up entirely by one kind of page, and the
+// genuinely different entry points on the site never get a turn at all.
 const maxPagesPerEndpoint = 3
 
-// MaxPagesPerEndpoint 是 maxPagesPerEndpoint 的导出副本, 只供引擎在覆盖说明里报出这个数。
+// MaxPagesPerEndpoint is an exported copy of maxPagesPerEndpoint, only for the engine to report this
+// number in the coverage notice.
 const MaxPagesPerEndpoint = maxPagesPerEndpoint
 
-// queryNamesOf 返回一个 URL 上的查询参数名。
+// queryNamesOf returns the query parameter names on a URL.
 func queryNamesOf(rawURL string) []string {
 	u, err := url.Parse(rawURL)
 	if err != nil {
@@ -335,7 +364,7 @@ func queryNamesOf(rawURL string) []string {
 	return out
 }
 
-// isUUID 判断一个路径段是否是 UUID。
+// isUUID judges whether a path segment is a UUID.
 func isUUID(s string) bool {
 	if len(s) != 36 {
 		return false
@@ -356,20 +385,23 @@ func isUUID(s string) bool {
 	return true
 }
 
-// looksRandom 判断一个路径段是否像随机令牌。
+// looksRandom judges whether a path segment looks like a random token.
 //
-// 判据是同时含大小写字母和数字、且长度够长。业务上有意义的路径段
-// 几乎都是单一大小写的单词或短横线连接的词组, 不会长这样。
-// 这类段不归一的话, 每个随机 ID 都会算成一个独立端点,
-// 归档里几千条 /c/xxxx/yyyy 就会把端点预算占满。
+// The criterion is that it contains upper-case letters, lower-case letters and digits at the same time
+// and is long enough. A path segment that means something to the application is almost always a
+// single-case word or a phrase joined by hyphens, and does not look like this.
+// If this kind of segment is not normalised, every random ID counts as a separate endpoint, and a few
+// thousand /c/xxxx/yyyy in the archives fill the endpoint budget up.
 func looksRandom(s string) bool {
 	if len(s) < 8 || len(s) > 64 {
 		return false
 	}
-	// 纯字母的驼峰词串 (ForgotPasswordConfirmation) 是 .NET 风格无扩展名处理器的名字,
-	// 每个名字是独立的真实端点, 不是随机令牌; 折成 {tok} 会让第 4 个起全部抓不到。
-	// 只豁免"每个词 = 大写 + 至少两个小写"的纯字母串, 含数字的仍按下面的规则折叠;
-	// 每个名字各成签名, 仍受每签名 maxPagesPerEndpoint 页的限制。
+	// An all-letter camel-case word string (ForgotPasswordConfirmation) is the name of a .NET-style
+	// extensionless handler; every such name is a separate real endpoint, not a random token, and
+	// folding it into {tok} would make everything from the 4th one on unfetchable.
+	// Only all-letter strings where "each word = one upper-case letter + at least two lower-case
+	// letters" are exempted, those containing digits are still folded by the rules below;
+	// each name forms its own signature and is still held to maxPagesPerEndpoint pages per signature.
 	if isCamelWords(s) {
 		return false
 	}
@@ -384,26 +416,27 @@ func looksRandom(s string) bool {
 		case c >= '0' && c <= '9':
 			digit++
 		case c == '-' || c == '_':
-			// 短横线和下划线常见于正常的 slug, 出现就不当随机串
+			// hyphens and underscores are common in a normal slug, so once one shows up it is not taken for a random string
 			return false
 		default:
 			return false
 		}
 	}
-	// 三类字符都有, 说明不是自然词
+	// all three kinds of character are present, which means it is not a natural word
 	if upper > 0 && lower > 0 && digit > 0 {
 		return true
 	}
-	// 大小写混排且够长
+	// mixed case and long enough
 	if upper >= 2 && lower >= 2 && len(s) >= 16 {
 		return true
 	}
-	// 够长且数字占比不低。业务上有意义的路径段很少长这样,
-	// 而各类自增 ID、时间戳拼接、短哈希都会落进来。
+	// Long enough and with a fair share of digits. A path segment that means something to the
+	// application rarely looks like this, while auto-increment IDs of every kind, concatenated
+	// timestamps and short hashes all land here.
 	return len(s) >= 12 && digit >= 3
 }
 
-// hostOfURL 取出 URL 的主机名, 用作按主机限量的键。
+// hostOfURL takes the hostname out of a URL, to be used as the key of the per-host limit.
 func hostOfURL(raw string) string {
 	u, err := url.Parse(raw)
 	if err != nil {
@@ -412,14 +445,14 @@ func hostOfURL(raw string) string {
 	return strings.ToLower(u.Hostname())
 }
 
-// IsWildcard 判断一个目标是否是通配符写法, 例如 *.example.com。
+// IsWildcard judges whether a target uses the wildcard form, for example *.example.com.
 func IsWildcard(target string) bool {
 	t := strings.TrimSpace(target)
 	t = strings.TrimPrefix(strings.TrimPrefix(t, "https://"), "http://")
 	return strings.HasPrefix(t, "*.")
 }
 
-// WildcardDomain 从通配符目标里取出域名部分。
+// WildcardDomain takes the domain part out of a wildcard target.
 func WildcardDomain(target string) string {
 	t := strings.TrimSpace(target)
 	t = strings.TrimPrefix(strings.TrimPrefix(t, "https://"), "http://")
@@ -431,7 +464,7 @@ func WildcardDomain(target string) string {
 	return strings.ToLower(t)
 }
 
-// isCamelWords 判断 s 是否匹配 ^([A-Z][a-z]{2,}){2,}$。
+// isCamelWords judges whether s matches ^([A-Z][a-z]{2,}){2,}$.
 func isCamelWords(s string) bool {
 	words, i := 0, 0
 	for i < len(s) {

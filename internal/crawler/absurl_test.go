@@ -31,11 +31,12 @@ func hasStr(ss []string, want string) bool {
 	return false
 }
 
-// 门户 的那条, 原样搬过来。
+// The one from the portal, carried over verbatim.
 //
-// 这是绝对地址挖掘要解决的问题本身: jsPathRe 要求 / 开头, 所以
-// 完整写法的跨主机接口一条都看不见。通配符扫描下 m.stock.example.com
-// 在授权范围内, 而 returnUrl 正是最值得探的那种参数。
+// This is the very problem absolute-URL mining exists to solve: jsPathRe requires a leading /, so
+// not one cross-host API written in the full form is visible. Under a wildcard scan
+// m.stock.example.com is within the authorised range, and returnUrl is exactly the kind of
+// parameter most worth probing.
 const portalAbsSnippet = `
 	var LCS = "https://isale.land.example.com/LCS/?SYAppType=pc&SYPageType=" + t
 		+ "&lat=" + lat + "&lan=" + lan + "&zoom=" + z;
@@ -45,102 +46,106 @@ func TestFindsCrossHostEndpoints(t *testing.T) {
 	es := MineAbsEndpoints(portalAbsSnippet)
 	lcs := findEndpoint(es, "https://isale.land.example.com/LCS/")
 	if lcs == nil {
-		t.Fatalf("没挖到 LCS 端点, 实际 %v", pathsOf(es))
+		t.Fatalf("the LCS endpoint was not mined, got %v", pathsOf(es))
 	}
 	for _, want := range []string{"SYAppType", "SYPageType", "lat", "lan", "zoom"} {
 		if !hasStr(lcs.Params, want) {
-			t.Errorf("LCS 端点少了参数 %s, 实际 %v", want, lcs.Params)
+			t.Errorf("the LCS endpoint is missing parameter %s, got %v", want, lcs.Params)
 		}
 	}
 	ag := findEndpoint(es, "https://m.stock.example.com/financeMember/agreement")
 	if ag == nil || !hasStr(ag.Params, "returnUrl") {
-		t.Errorf("没挖到 returnUrl 这条, 实际 %v", pathsOf(es))
+		t.Errorf("the returnUrl one was not mined, got %v", pathsOf(es))
 	}
 }
 
-// 协议相对写法也要认。老站点里这种比完整写法还常见 ——
-// 实测 foot.js 13 条协议相对对 6 条完整, title.js 8 条对 1 条。
+// The protocol-relative form must be recognised too. On older sites this is even more common than
+// the full form -- measured, foot.js had 13 protocol-relative against 6 full, title.js 8 against 1.
 func TestProtocolRelativeIsMined(t *testing.T) {
 	js := `var u = "//ac.o2.example.com/php/show.php?loc_id=119&func_type=1&v=1&ran=" + Math.random();`
 	e := findEndpoint(MineAbsEndpoints(js), "//ac.o2.example.com/php/show.php")
 	if e == nil {
-		t.Fatalf("协议相对地址没认出来")
+		t.Fatalf("the protocol-relative URL was not recognised")
 	}
 	for _, want := range []string{"loc_id", "func_type", "v", "ran"} {
 		if !hasStr(e.Params, want) {
-			t.Errorf("少了参数 %s, 实际 %v", want, e.Params)
+			t.Errorf("missing parameter %s, got %v", want, e.Params)
 		}
 	}
 }
 
-// XML 命名空间和许可证地址不是端点。
+// XML namespaces and licence URLs are not endpoints.
 //
-// 这些在压缩产物里遍地都是 —— 每个用了 SVG 的脚本都带一条 w3.org。
-// 不排掉的话, 名额先被它们占掉, 真端点反而进不来。
+// These are everywhere in minified artifacts -- every script that uses SVG carries a w3.org entry.
+// Without excluding them they take up the slots first and the real endpoints cannot get in.
 func TestSpecHostsAreSkipped(t *testing.T) {
 	js := `
 		el.setAttribute("xmlns", "http://www.w3.org/2000/svg");
 		var s = "http://schema.org/Product";
 		var l = "https://opensource.org/licenses/MIT";`
 	if got := MineAbsURLs(js); len(got) != 0 {
-		t.Errorf("规范地址不该留, 实际 %v", got)
+		t.Errorf("specification URLs should not be kept, got %v", got)
 	}
 }
 
-// 静态资源不是入口。
+// Static assets are not entry points.
 func TestStaticAssetsAreSkipped(t *testing.T) {
 	js := `
 		var a = "https://cdn.example.net/app/main.js";
 		var b = "//img.example.net/logo.png";
 		var c = "https://cdn.example.net/style/app.css";`
 	if got := MineAbsURLs(js); len(got) != 0 {
-		t.Errorf("静态资源不该留, 实际 %v", got)
+		t.Errorf("static assets should not be kept, got %v", got)
 	}
 }
 
-// 图片变换接口不是应用入口。
+// An image transformation API is not an application entry point.
 //
-// 实测 bing.html: 40 个端点名额里有 25 个被 cdn-dynmedia-1.microsoft.com
-// 的缩放地址占掉, 每一条参数都是 resMode,op_usm,wid,hei,qlt,fmt,fit。
-// 这类地址没有扩展名, 只能从参数形态上认。
+// Measured on bing.html: 25 of the 40 endpoint slots were taken by resizing URLs from
+// cdn-dynmedia-1.microsoft.com, and the parameters on every one of them were
+// resMode,op_usm,wid,hei,qlt,fmt,fit. URLs of this kind have no extension, they can only be
+// recognised from the shape of their parameters.
 func TestImageTransformEndpointsAreSkipped(t *testing.T) {
 	js := `var i = "https://cdn.example.net/is/image/corp/hero?resMode=sharp2&op_usm=1.5&wid=1920&hei=1080&qlt=100&fit=constrain";`
 	if got := MineAbsEndpoints(js); len(got) != 0 {
-		t.Errorf("图片变换地址不该报成端点, 实际 %v", pathsOf(got))
+		t.Errorf("an image transformation URL should not be reported as an endpoint, got %v", pathsOf(got))
 	}
 }
 
-// 只要有一个参数不是缩放旋钮, 就得留下。
+// As soon as one parameter is not a resizing knob, it has to be kept.
 //
-// 宁可多留: 漏掉一个真端点的代价, 比多探一个图片地址大得多。
+// Better to keep too much: the cost of missing one real endpoint is far higher than that of probing
+// one extra image URL.
 func TestMixedParamsSurviveAssetFilter(t *testing.T) {
 	js := `var i = "https://cdn.example.net/render?wid=100&hei=100&callback=draw";`
 	if got := MineAbsEndpoints(js); len(got) != 1 {
-		t.Errorf("带 callback 的应该留下, 实际 %v", pathsOf(got))
+		t.Errorf("the one with callback should be kept, got %v", pathsOf(got))
 	}
 }
 
-// 同一个端点在页面上出现几十次是常态, 归并必须发生在截断之前。
+// The same endpoint appearing dozens of times on one page is the norm, so the merge must happen
+// before the truncation.
 //
-// 实测 bing.html: go.microsoft.com/fwlink 一处就占 4 个名额,
-// 先截断的话后半页的端点一个都进不来。
+// Measured on bing.html: go.microsoft.com/fwlink alone took 4 slots; truncate first and not one
+// endpoint from the second half of the page gets in.
 func TestDedupeHappensBeforeCap(t *testing.T) {
 	var b strings.Builder
-	// 先放 60 条重复的, 再放一条独一无二的。归并在前, 后面那条才进得来。
+	// first 60 duplicates, then one unique entry. only with the merge first does that last one get in.
 	for i := 0; i < 60; i++ {
 		b.WriteString(`x("https://a.example.net/fwlink?linkid=1");` + "\n")
 	}
 	b.WriteString(`y("https://b.example.net/uniq?zzqOnly=1");` + "\n")
 	es := MineAbsEndpoints(b.String())
 	if findEndpoint(es, "https://b.example.net/uniq") == nil {
-		t.Errorf("重复项吃光了名额, 唯一的那条没进来: %v", pathsOf(es))
+		t.Errorf("the duplicates ate every slot, the unique one did not get in: %v", pathsOf(es))
 	}
 	if n := len(es); n > maxAbsEndpointsPerScript {
-		t.Errorf("超过上限: %d", n)
+		t.Errorf("over the cap: %d", n)
 	}
 }
 
-// 名额必须和相对路径分开算, 否则就是拿新能力换旧能力。
+// The slots must be counted separately from the relative paths, otherwise it is trading an old
+// capability for a new one.
 func TestAbsBudgetIsSeparateFromPaths(t *testing.T) {
 	var b strings.Builder
 	for i := 0; i < 200; i++ {
@@ -148,109 +153,112 @@ func TestAbsBudgetIsSeparateFromPaths(t *testing.T) {
 	}
 	b.WriteString(`go("/internal/admin/panel");` + "\n")
 	if !hasStr(MinePaths(b.String()), "/internal/admin/panel") {
-		t.Error("相对路径被绝对地址挤掉了 —— 这就是负优化")
+		t.Error("relative paths were squeezed out by absolute URLs -- that is a negative optimisation")
 	}
 }
 
-// HTML 属性里的 &amp; 会让参数名全都多顶一个 amp; 前缀。
+// &amp; in an HTML attribute gives every parameter name one extra amp; prefix to carry.
 func TestAmpEntityIsStrippedFromParamNames(t *testing.T) {
 	js := `<a href="https://x.example.net/go?a=1&amp;target=2&amp;next=3">`
 	e := findEndpoint(MineAbsEndpoints(js), "https://x.example.net/go")
 	if e == nil {
-		t.Fatalf("没挖到端点")
+		t.Fatalf("the endpoint was not mined")
 	}
 	for _, p := range e.Params {
 		if strings.HasPrefix(p, "amp;") {
-			t.Errorf("参数名带着 amp; 前缀: %v", e.Params)
+			t.Errorf("a parameter name carries the amp; prefix: %v", e.Params)
 		}
 	}
 	if !hasStr(e.Params, "target") || !hasStr(e.Params, "next") {
-		t.Errorf("参数名不对: %v", e.Params)
+		t.Errorf("wrong parameter names: %v", e.Params)
 	}
 }
 
-// 没有参数的地址不算端点, 但仍然是值得跟的链接。
+// A URL with no parameters does not count as an endpoint, but it is still a link worth following.
 func TestBareURLIsLinkNotEndpoint(t *testing.T) {
 	js := `var u = "https://m.land.example.com/api/userAgreeStatus";`
 	if got := MineAbsEndpoints(js); len(got) != 0 {
-		t.Errorf("没有参数不该算端点, 实际 %v", pathsOf(got))
+		t.Errorf("with no parameters it should not count as an endpoint, got %v", pathsOf(got))
 	}
 	if got := MineAbsURLs(js); !hasStr(got, "https://m.land.example.com/api/userAgreeStatus") {
-		t.Errorf("应该作为链接留下, 实际 %v", got)
+		t.Errorf("it should be kept as a link, got %v", got)
 	}
 }
 
-// 拼出来的地址不是真地址。
+// A concatenated URL is not a real URL.
 func TestTemplatedHostsAreSkipped(t *testing.T) {
 	js := "var u = \"https://${env}.example.net/api\"; var v = \"//%s.example.net/api\";"
 	if got := MineAbsURLs(js); len(got) != 0 {
-		t.Errorf("带占位符的主机不该留, 实际 %v", got)
+		t.Errorf("a host carrying a placeholder should not be kept, got %v", got)
 	}
 }
 
 func TestAbsEmptyInput(t *testing.T) {
 	if got := MineAbsURLs(""); len(got) != 0 {
-		t.Errorf("空输入应返回空")
+		t.Errorf("empty input should return empty")
 	}
 	if got := MineAbsEndpoints(""); len(got) != 0 {
-		t.Errorf("空输入应返回空")
+		t.Errorf("empty input should return empty")
 	}
 }
 
-// 搜索参数绝不能被当成图片旋钮。
+// A search parameter must never be taken for an image knob.
 //
-// 这条守卫是拿一次自己写出来的漏报换的: 初稿的 assetParams 里放了
-// q、w、h、size、format, 于是 "?q=" 的搜索接口 —— 最值钱的那种端点 ——
-// 被当成图片变换地址直接丢掉。降噪规则写宽一格, 代价就是整类漏报。
+// This guard was paid for with a missed finding written in by hand: the first draft's assetParams
+// held q, w, h, size, format, so a "?q=" search API -- the most valuable kind of endpoint there is
+// -- was taken for an image transformation URL and dropped outright. Write a noise-reduction rule
+// one notch too wide and the price is a whole class of missed findings.
 func TestSearchParamsAreNeverAssetParams(t *testing.T) {
 	for _, p := range []string{"q", "w", "h", "s", "size", "format", "query",
 		"keyword", "search", "callback", "url", "redirect", "next", "lang"} {
 		if assetParams[p] {
-			t.Errorf("%s 不该在图片旋钮表里 —— 它是常见的应用参数", p)
+			t.Errorf("%s should not be in the image knob table -- it is a common application parameter", p)
 		}
 	}
 	js := `var u = "https://s.example.net/search?q=hello";`
 	if e := findEndpoint(MineAbsEndpoints(js), "https://s.example.net/search"); e == nil {
-		t.Error("单参数的搜索端点被滤掉了")
+		t.Error("the single-parameter search endpoint was filtered out")
 	}
 }
 
-// 参数太少不触发图片规则。图片地址上的旋钮从来都是成串出现的。
+// Too few parameters does not trigger the image rule. The knobs on an image URL have always come in
+// a string.
 func TestFewParamsNeverTriggerAssetRule(t *testing.T) {
 	js := `var u = "https://a.example.net/x?wid=100&hei=100";`
 	if e := findEndpoint(MineAbsEndpoints(js), "https://a.example.net/x"); e == nil {
-		t.Error("只有两个参数就不该按图片地址处理")
+		t.Error("with only two parameters it should not be handled as an image URL")
 	}
 }
 
-// 脚本里写死的 IP 地址要认。
+// An IP address hard-coded in a script must be recognised.
 //
-// 这不是为了测试方便。一条 http://10.0.3.14:8080/api 写在前端脚本里,
-// 说明存在一个外面看不到的内部服务 —— 那是最值钱的侦察线索之一。
-// 初稿的"顶级域必须是字母"把这一整类切掉了, 连带把按 IP 扫描的场景
-// 也弄坏了: CSP 和 Link 头两条通路在 127.0.0.1 上整个断掉。
+// This is not for the convenience of the tests. A single http://10.0.3.14:8080/api written into a
+// front-end script says an internal service exists that cannot be seen from outside -- one of the
+// most valuable reconnaissance leads there is. The first draft's "the top-level domain must be
+// letters" cut this whole class away, and broke scanning by IP along with it: both routes, the CSP
+// and the Link header, broke entirely on 127.0.0.1.
 func TestIPHostsAreMined(t *testing.T) {
 	js := `
 		var internal = "http://10.0.3.14:8080/api/status?verbose=1";
 		var local = "//192.168.1.9/admin/config?section=net";`
 	got := MineAbsURLs(js)
 	if !hasStr(got, "http://10.0.3.14:8080/api/status?verbose=1") {
-		t.Errorf("内网地址没认出来, 实际 %v", got)
+		t.Errorf("the internal address was not recognised, got %v", got)
 	}
 	if e := findEndpoint(MineAbsEndpoints(js), "//192.168.1.9/admin/config"); e == nil {
-		t.Error("IP 主机的端点没认出来")
+		t.Error("the endpoint on an IP host was not recognised")
 	}
 }
 
-// 版本号不是主机名。
+// A version number is not a hostname.
 func TestVersionStringsAreNotHosts(t *testing.T) {
 	if hostLooksReal("jquery.3.6") {
-		t.Error("jquery.3.6 不该算主机")
+		t.Error("jquery.3.6 should not count as a host")
 	}
 	if hostLooksReal("noDotAtAll") {
-		t.Error("没有点的不该算主机")
+		t.Error("something with no dot should not count as a host")
 	}
 	if !hostLooksReal("api.example.net") || !hostLooksReal("10.0.0.1") {
-		t.Error("正常主机和 IP 都该算")
+		t.Error("both a normal host and an IP should count")
 	}
 }

@@ -5,25 +5,31 @@ import (
 	"strings"
 )
 
-// 参数名与 XSS 的相关度打分。
+// Scoring how closely a parameter name relates to XSS.
 //
-// 为什么要打分: 归档里的端点数远超预算, 必然要丢掉一大批。实测某科研站
-// 归并出 2159 个不同端点, 按 800 的配额只能留三分之一。原来在"带参数"
-// 这一档内部是按字典序排的 —— 等于随机取样, 留下哪 800 个全看参数名的首字母。
+// Why score at all: the number of endpoints in the archives far exceeds the
+// budget, so a large batch inevitably has to be dropped. Measured on one
+// research site, 2159 distinct endpoints were merged out, and a quota of 800
+// can keep only a third of them. Inside the "with parameters" tier the order
+// used to be lexicographic -- which amounts to random sampling: which 800
+// survive depends entirely on the first letter of the parameter name.
 //
-// 打分不增加任何请求, 只是把同样的配额花在更可能有回显的端点上。
-// 这是纯粹的顺序改良, 丢的总数一条不变。
+// Scoring adds no requests at all, it only spends the same quota on the
+// endpoints more likely to have a reflection. This is purely an improvement in
+// ordering, the total number dropped does not change by one.
 const (
-	scoreEcho     = 6 // 值几乎一定会被打印到页面上
-	scoreURL      = 5 // 值会进 href/src/跳转, URL 属性类漏洞的原料
-	scoreTemplate = 4 // 值常被塞进模板或前端渲染
-	scoreWeak     = 1 // 有参数总比没有强
+	scoreEcho     = 6 // the value is almost certain to be printed onto the page
+	scoreURL      = 5 // the value goes into href/src/a redirect, raw material for URL-attribute vulnerabilities
+	scoreTemplate = 4 // the value is often dropped into a template or into front-end rendering
+	scoreWeak     = 1 // having a parameter is always better than having none
 )
 
-// echoParams 是取值几乎必然出现在响应里的参数名。
+// echoParams are the parameter names whose values almost inevitably appear in
+// the response.
 //
-// 搜索词、关键字、消息、标题这类, 应用不把它显示出来就没法工作,
-// 所以回显概率极高 —— 而没有回显就谈不上反射型 XSS。
+// Search terms, keywords, messages, titles and the like: the application cannot
+// work without displaying them, so the probability of a reflection is extremely
+// high -- and with no reflection there is no Reflected XSS to speak of.
 var echoParams = map[string]int{
 	"q": scoreEcho, "query": scoreEcho, "search": scoreEcho, "keyword": scoreEcho,
 	"keywords": scoreEcho, "s": scoreEcho, "wd": scoreEcho, "kw": scoreEcho,
@@ -33,9 +39,10 @@ var echoParams = map[string]int{
 	"desc": scoreEcho, "description": scoreEcho, "label": scoreEcho,
 }
 
-// urlParams 是取值会被当作地址使用的参数名。
+// urlParams are the parameter names whose values are used as a URL.
 //
-// 它们通向 URL 属性上下文和跳转 sink, 是另一条独立的利用路径。
+// They lead to the URL-attribute context and to redirect sinks, which is another
+// independent exploitation path.
 var urlParams = map[string]int{
 	"url": scoreURL, "uri": scoreURL, "redirect": scoreURL, "redirect_uri": scoreURL,
 	"redirecturl": scoreURL, "next": scoreURL, "return": scoreURL, "returnurl": scoreURL,
@@ -46,7 +53,8 @@ var urlParams = map[string]int{
 	"referer": scoreURL, "referrer": scoreURL, "openerurl": scoreURL,
 }
 
-// templateParams 是取值常被交给模板或前端渲染的参数名。
+// templateParams are the parameter names whose values are often handed to a
+// template or to front-end rendering.
 var templateParams = map[string]int{
 	"lang": scoreTemplate, "locale": scoreTemplate, "theme": scoreTemplate,
 	"view": scoreTemplate, "tpl": scoreTemplate, "template": scoreTemplate,
@@ -56,11 +64,13 @@ var templateParams = map[string]int{
 	"user": scoreTemplate, "username": scoreTemplate, "email": scoreTemplate,
 }
 
-// paramScore 给一个参数名打分。
+// paramScore scores a single parameter name.
 //
-// 认不出来的名字给 scoreWeak 而不是 0: 站点自造的参数名 (centerLatitude
-// 这种) 一样可能有回显 —— 用户最初问的那个真漏洞正是这么一个名字。
-// 名单只用来往前排, 不用来往外踢。
+// A name that cannot be recognised gets scoreWeak rather than 0: a parameter
+// name a site invented for itself (centerLatitude and the like) can be reflected
+// just as well -- the real vulnerability the user asked about in the first place
+// was a name of exactly that kind. The lists are only used to move names
+// forward, never to kick them out.
 func paramScore(name string) int {
 	n := strings.ToLower(strings.TrimSpace(name))
 	if n == "" {
@@ -75,8 +85,10 @@ func paramScore(name string) int {
 	if v, ok := templateParams[n]; ok {
 		return v
 	}
-	// 后缀也算数: returnUrl、backUrl、imgSrc 这类拼出来的名字很常见。
-	// 用切片而不是 map, 免得遍历顺序影响结果 —— 同一个名字每次必须得同一个分。
+	// Suffixes count too: compound names such as returnUrl, backUrl, imgSrc are
+	// very common.
+	// A slice rather than a map, so iteration order cannot affect the result --
+	// the same name must get the same score every time.
 	for _, suf := range []string{"url", "uri", "link", "src", "href", "redirect", "callback"} {
 		if len(n) > len(suf) && strings.HasSuffix(n, suf) {
 			return scoreURL
@@ -85,10 +97,11 @@ func paramScore(name string) int {
 	return scoreWeak
 }
 
-// endpointScore 给一个端点的全部参数打个总分。
+// endpointScore gives one endpoint's whole parameter set a single overall score.
 //
-// 取最高分而不是求和: 一个端点有十个无关参数, 不该排在带着 q 的那个前面。
-// 参数个数只作为同分时的次要依据。
+// It takes the highest score rather than the sum: an endpoint with ten
+// irrelevant parameters should not rank ahead of the one carrying q. The
+// parameter count serves only as the secondary criterion when scores tie.
 func endpointScore(names []string) int {
 	best := 0
 	for _, n := range names {
@@ -99,8 +112,10 @@ func endpointScore(names []string) int {
 	return best
 }
 
-// KnownParamNames 返回三张静态名单 (回显类、地址类、模板类) 里的全部参数名, 已排序。
-// 它们本来就是"认得出的高价值名字"的来源, 并行 DOM 模式拿它们做片段探针的保留名单。
+// KnownParamNames returns every parameter name in the three static lists
+// (reflection, URL, template), sorted.
+// They are the source of the "recognisable high-value names" in the first place,
+// and parallel DOM mode uses them as the keep-list for fragment probes.
 func KnownParamNames() []string {
 	seen := map[string]bool{}
 	var out []string

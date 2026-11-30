@@ -1,14 +1,14 @@
 package report
 
-// htmlTemplate 是自包含的报告模板, 不依赖任何外部资源, 单文件即可分发。
+// htmlTemplate is the self-contained report template; it depends on no external resource, so a single file is all that has to be distributed.
 const htmlTemplate = htmlHead + htmlBody
 
 const htmlHead = `<!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>XSS 扫描报告 - {{.Tool}}</title>
+<title>XSS scan report - {{.Tool}}</title>
 <style>
   :root {
     --bg: #f6f7f9; --card: #ffffff; --ink: #1d2129; --muted: #6b7280;
@@ -98,32 +98,32 @@ const htmlHead = `<!DOCTYPE html>
 
 const htmlBody = `<body>
 <div class="wrap">
-  <h1>XSS 扫描报告</h1>
+  <h1>XSS scan report</h1>
   <div class="meta">
-    扫描目标 {{range .Targets}}<code>{{.}}</code> {{end}}
-    &nbsp;|&nbsp; 开始于 {{.StartedAt.Format "2006-01-02 15:04:05"}}
-    &nbsp;|&nbsp; 耗时 {{.Duration}}
+    scan target {{range .Targets}}<code>{{.}}</code> {{end}}
+    &nbsp;|&nbsp; started at {{.StartedAt.Format "2006-01-02 15:04:05"}}
+    &nbsp;|&nbsp; took {{.Duration}}
     &nbsp;|&nbsp; {{.Tool}} v{{.Version}}
   </div>
 
   <div class="cards">
-    <div class="card"><div class="n">{{len .Findings}}</div><div class="l">漏洞总数</div></div>
-    {{with index .Summary.BySeverity "critical"}}<div class="card critical"><div class="n">{{.}}</div><div class="l">严重</div></div>{{end}}
-    {{with index .Summary.BySeverity "high"}}<div class="card high"><div class="n">{{.}}</div><div class="l">高危</div></div>{{end}}
-    {{with index .Summary.BySeverity "medium"}}<div class="card medium"><div class="n">{{.}}</div><div class="l">中危</div></div>{{end}}
-    {{with index .Summary.BySeverity "low"}}<div class="card low"><div class="n">{{.}}</div><div class="l">低危</div></div>{{end}}
+    <div class="card"><div class="n">{{len .Findings}}</div><div class="l">total vulnerabilities</div></div>
+    {{with index .Summary.BySeverity "critical"}}<div class="card critical"><div class="n">{{.}}</div><div class="l">Critical</div></div>{{end}}
+    {{with index .Summary.BySeverity "high"}}<div class="card high"><div class="n">{{.}}</div><div class="l">High</div></div>{{end}}
+    {{with index .Summary.BySeverity "medium"}}<div class="card medium"><div class="n">{{.}}</div><div class="l">Medium</div></div>{{end}}
+    {{with index .Summary.BySeverity "low"}}<div class="card low"><div class="n">{{.}}</div><div class="l">Low</div></div>{{end}}
   </div>
 
   <div class="stats">
-    请求总数 <b>{{.Summary.Requests}}</b> &nbsp;·&nbsp;
-    抓取页面 <b>{{.Summary.Pages}}</b> &nbsp;·&nbsp;
-    识别端点 <b>{{.Summary.Endpoints}}</b> &nbsp;·&nbsp;
-    注入点 <b>{{.Summary.InjectionPoints}}</b><br>
-    {{if .Techs}}识别到的技术: {{range $t, $why := .Techs}}<b>{{$t}}</b> <span style="opacity:.7">({{$why}})</span>&nbsp; {{end}}<br>{{end}}
-    其中存在回显 <b>{{.Summary.ReflectedPoints}}</b> 个, 输出编码正确因而无法利用的有 <b>{{.Summary.ProtectedPoints}}</b> 个 &nbsp;·&nbsp;
-    发出 payload <b>{{.Summary.PayloadsSent}}</b> 条 &nbsp;·&nbsp;
-    浏览器验证 <b>{{.Summary.BrowserChecks}}</b> 次{{if .Summary.Blocked}} &nbsp;·&nbsp;
-    <b style="color:#d1531a">被防护拦截 {{.Summary.Blocked}} 次</b>{{end}}
+    total requests <b>{{.Summary.Requests}}</b> &nbsp;·&nbsp;
+    pages crawled <b>{{.Summary.Pages}}</b> &nbsp;·&nbsp;
+    endpoints identified <b>{{.Summary.Endpoints}}</b> &nbsp;·&nbsp;
+    injection points <b>{{.Summary.InjectionPoints}}</b><br>
+    {{if .Techs}}identified technologies: {{range $t, $why := .Techs}}<b>{{$t}}</b> <span style="opacity:.7">({{$why}})</span>&nbsp; {{end}}<br>{{end}}
+    of which <b>{{.Summary.ReflectedPoints}}</b> reflect, and <b>{{.Summary.ProtectedPoints}}</b> are correctly output-encoded and therefore not exploitable &nbsp;·&nbsp;
+    payloads sent <b>{{.Summary.PayloadsSent}}</b> &nbsp;·&nbsp;
+    browser verifications <b>{{.Summary.BrowserChecks}}</b>{{if .Summary.Blocked}} &nbsp;·&nbsp;
+    <b style="color:#d1531a">blocked by the WAF {{.Summary.Blocked}} times</b>{{end}}
   </div>
 
   {{with .Warning}}<div class="warn">{{.}}</div>{{end}}{{with .RateLimitNote}}
@@ -131,9 +131,9 @@ const htmlBody = `<body>
 
   {{if not .Findings}}
     {{if .Trustworthy}}
-      <div class="empty">本次扫描未发现 XSS 漏洞{{if .RateLimitNote}} (被限速、没能判断的部分除外, 见上方说明){{end}}。</div>
+      <div class="empty">No XSS vulnerabilities found{{if .RateLimitNote}} (except the rate limited and inconclusive parts, see the notes above){{end}}.</div>
     {{else}}
-      <div class="empty bad">没有得到有效结果。上面的问题不解决, 这次扫描说明不了任何事情。</div>
+      <div class="empty bad">no usable result. Until the problems above are fixed, this scan proves nothing.</div>
     {{end}}
   {{else}}
     {{range .Findings}}
@@ -148,26 +148,26 @@ const htmlBody = `<body>
       </summary>
       <div class="body">
         <dl>
-          <dt>参数</dt><dd>{{.Param}} ({{.Location}})</dd>
+          <dt>Parameter</dt><dd>{{.Param}} ({{.Location}})</dd>
           {{if .DOMSink}}
-          <dt>数据流</dt><dd>{{.DOMSource}} &rarr; {{.DOMSink}}</dd>
+          <dt>Data flow</dt><dd>{{.DOMSource}} &rarr; {{.DOMSink}}</dd>
           {{else}}
-          <dt>输出位置</dt><dd>{{ctx .Context}}</dd>
+          <dt>Output position</dt><dd>{{ctx .Context}}</dd>
           {{end}}
-          {{if .TriggerURL}}<dt>触发页面</dt><dd>{{.TriggerURL}}</dd>{{end}}
-          <dt>编号</dt><dd>{{.ID}}</dd>
+          {{if .TriggerURL}}<dt>Trigger page</dt><dd>{{.TriggerURL}}</dd>{{end}}
+          <dt>ID</dt><dd>{{.ID}}</dd>
         </dl>
-        {{if .Payload}}<div><span class="sub">使用的 payload</span><pre>{{.Payload}}</pre></div>{{end}}
-        {{if .Evidence}}<div style="margin-top:12px"><span class="sub">响应中的取证片段</span><pre>{{.Evidence}}</pre></div>{{end}}
-        {{if .CURL}}<div style="margin-top:12px"><span class="sub">复现命令</span><pre>{{.CURL}}</pre></div>{{end}}
-        <div class="fix"><b>修复建议</b>{{.Remediation}}</div>
+        {{if .Payload}}<div><span class="sub">payload used</span><pre>{{.Payload}}</pre></div>{{end}}
+        {{if .Evidence}}<div style="margin-top:12px"><span class="sub">evidence from the response</span><pre>{{.Evidence}}</pre></div>{{end}}
+        {{if .CURL}}<div style="margin-top:12px"><span class="sub">reproduction command</span><pre>{{.CURL}}</pre></div>{{end}}
+        <div class="fix"><b>Remediation</b>{{.Remediation}}</div>
       </div>
     </details>
     {{end}}
   {{end}}
 
   <footer>
-    本报告由内部安全扫描工具 {{.Tool}} v{{.Version}} 生成, 仅限授权范围内的资产测试使用。
+    This report was generated by the internal security scanning tool {{.Tool}} v{{.Version}}; it is for testing assets within the authorised scope only.
   </footer>
 </div>
 </body>

@@ -11,7 +11,8 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// childrenOf 列出 root 的直接子进程号 (测试用: 确认进程树真的起来了)。
+// childrenOf lists the process ids of root's direct children (for the tests: to confirm the
+// process tree really did come up).
 func childrenOf(root uint32) []uint32 {
 	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
@@ -35,27 +36,29 @@ func childrenOf(root uint32) []uint32 {
 	return out
 }
 
-// 作业句柄一关, 放进作业里的主进程和它之后新生的子进程就跟着死 —— 这是"扫描进程被强杀时
-// 浏览器不留孤儿"的依据。用 cmd 先等一秒再起一个长时间睡眠的 ping, 代替浏览器主进程
-// 和它在启动之后才创建的子进程。
+// The moment the job handle is closed, the main process that was put into the job and the child
+// processes born to it afterwards die with it -- this is the basis of "the browser leaves no
+// orphans when the scan process is force-killed". cmd is used to wait one second and then start
+// a ping that sleeps for a long time, standing in for the browser's main process and for a child
+// process it only creates after startup.
 func TestKillJobKillsTheProcessAndItsLaterChildrenWhenTheHandleCloses(t *testing.T) {
 	cmd := exec.Command("cmd.exe", "/c", "ping -n 2 127.0.0.1 >NUL & ping -n 120 127.0.0.1 >NUL")
 	if err := cmd.Start(); err != nil {
-		t.Skipf("起不来测试用的子进程: %v", err)
+		t.Skipf("the child process used by the test will not start: %v", err)
 	}
 	t.Cleanup(func() { _ = cmd.Process.Kill() })
 	pid := cmd.Process.Pid
 
 	j, err := newKillJob()
 	if err != nil {
-		t.Fatalf("创建作业对象失败: %v", err)
+		t.Fatalf("job object creation failed: %v", err)
 	}
 	t.Cleanup(j.close)
 	if err := j.assignTree(pid); err != nil {
-		t.Skipf("当前环境不允许把进程加进作业 (可能被外层作业限制): %v", err)
+		t.Skipf("the current environment does not allow a process to be added to a job (it may be restricted by an outer job): %v", err)
 	}
 
-	// 等第二个 ping (放进作业之后才创建的子进程) 出现: 第一个 ping 要花约一秒。
+	// Wait for the second ping (the child process created only after the job assignment) to appear: the first ping takes about a second.
 	started := time.Now()
 	var kids []uint32
 	for {
@@ -64,24 +67,25 @@ func TestKillJobKillsTheProcessAndItsLaterChildrenWhenTheHandleCloses(t *testing
 			break
 		}
 		if time.Since(started) > 8*time.Second {
-			t.Skip("测试用的进程树没有起来")
+			t.Skip("the process tree used by the test did not come up")
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
 	if !pidAlive(pid) {
-		t.Fatal("加进作业不该杀掉进程")
+		t.Fatal("adding to the job should not kill the process")
 	}
 
-	j.close() // 模拟我们这个进程死了: 系统替我们关掉句柄
+	j.close() // simulates this process of ours dying: the system closes the handle on our behalf
 
 	for _, p := range append([]uint32{uint32(pid)}, kids...) {
 		if !waitProcessExit(int(p), 5*time.Second) {
-			t.Errorf("作业关闭之后进程 %d 还活着", p)
+			t.Errorf("process %d is still alive after the job was closed", p)
 		}
 	}
 }
 
-// 不在作业里的进程不受影响: 一个进程加进作业, 另一个不加; 关作业后前者死、后者活。
+// A process that is not in the job is unaffected: one process is added to the job and another is
+// not; after the job is closed the former dies and the latter lives.
 func TestKillJobLeavesOtherProcessesAlone(t *testing.T) {
 	inJob := exec.Command("ping.exe", "-n", "60", "127.0.0.1")
 	bystander := exec.Command("ping.exe", "-n", "60", "127.0.0.1")
@@ -99,20 +103,20 @@ func TestKillJobLeavesOtherProcessesAlone(t *testing.T) {
 	}
 	t.Cleanup(j.close)
 	if err := j.assignTree(inJob.Process.Pid); err != nil {
-		t.Skipf("当前环境不允许把进程加进作业: %v", err)
+		t.Skipf("the current environment does not allow a process to be added to a job: %v", err)
 	}
 	j.close()
 	if !waitProcessExit(inJob.Process.Pid, 5*time.Second) {
-		t.Error("作业里的进程应当随作业关闭而终止")
+		t.Error("the process in the job should be terminated when the job is closed")
 	}
 	if !pidAlive(bystander.Process.Pid) {
-		t.Error("没加进作业的进程被连带杀了")
+		t.Error("a process that was not added to the job was killed along with it")
 	}
 }
 
-// 给一个不存在的进程号: 报错, 不 panic。
+// Given a process id that does not exist: an error, not a panic.
 func TestBindToKillJobWithBadPidFailsQuietly(t *testing.T) {
 	if err := bindToKillJob(0x7ffffff0); err == nil {
-		t.Log("不存在的进程号居然加进去了 (环境特殊), 只要不崩就行")
+		t.Log("a process id that does not exist was actually added (an unusual environment); as long as it does not crash, that is fine")
 	}
 }

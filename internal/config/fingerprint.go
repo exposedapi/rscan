@@ -2,20 +2,23 @@ package config
 
 import "net/http"
 
-// DefaultUserAgent 是扫描器默认使用的 User-Agent。
+// DefaultUserAgent is the User-Agent the scanner uses by default.
 //
-// 这里必须伪装成真实浏览器。实测 Akamai 这类 CDN 会直接按 User-Agent 拒绝:
-// 带 "scanner" 字样的会被 403, 无头 Chrome 自报的 "HeadlessChrome" 同样被 403。
-// 一旦被拒, 爬虫连首页都拿不到, 整轮扫描会以"未发现漏洞"收场,
-// 而这个结论是假的 —— 比报错更危险, 因为它让人误以为目标是安全的。
+// It has to disguise itself as a real browser here. Measurement shows CDNs such as Akamai refuse
+// outright on the User-Agent: one carrying the word "scanner" gets a 403, and the "HeadlessChrome"
+// that headless Chrome reports for itself gets a 403 just the same.
+// Once refused, the crawler cannot even get the home page, and the whole scan ends with
+// "no vulnerabilities found", a conclusion that is false -- more dangerous than an error, because
+// it makes people believe the target is safe.
 const DefaultUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +
 	"AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
 
-// browserFingerprint 是现代 Chrome 发起文档导航时会带的完整请求头。
+// browserFingerprint is the full set of request headers a modern Chrome carries when it starts a document navigation.
 //
-// 只改 User-Agent 是不够的。实测同一个目标: 只换 UA 仍然 403,
-// 补齐 Sec-Fetch-* 与 Sec-Ch-Ua-* 之后才放行。
-// CDN 校验的是整套请求头的自洽性, 缺项本身就是机器人特征。
+// Changing the User-Agent alone is not enough. Measured on the same target: swapping the UA alone
+// still got a 403, and only filling in Sec-Fetch-* and Sec-Ch-Ua-* got it through.
+// What the CDN checks is the self-consistency of the whole set of request headers, and a missing
+// item is itself a bot signature.
 var browserFingerprint = map[string]string{
 	"Accept":                    "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
 	"Accept-Language":           "en-US,en;q=0.9",
@@ -29,8 +32,8 @@ var browserFingerprint = map[string]string{
 	"Upgrade-Insecure-Requests": "1",
 }
 
-// ApplyFingerprint 给请求补齐浏览器特征头。
-// 已经存在的头不动, 这样请求头注入测试和用户自定义的头都不会被覆盖。
+// ApplyFingerprint fills in the browser fingerprint headers on a request.
+// Headers that already exist are left alone, so that neither the request header injection test nor the user's own custom headers get overwritten.
 func ApplyFingerprint(h http.Header) {
 	if h == nil {
 		return
@@ -42,7 +45,7 @@ func ApplyFingerprint(h http.Header) {
 	}
 }
 
-// FingerprintHeaders 返回特征头的副本, 供无头浏览器同步使用。
+// FingerprintHeaders returns a copy of the fingerprint headers, for the headless browser to use in sync.
 func FingerprintHeaders() map[string]string {
 	out := make(map[string]string, len(browserFingerprint))
 	for k, v := range browserFingerprint {

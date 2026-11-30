@@ -10,19 +10,24 @@ import (
 	"testing"
 )
 
-// 链接保真度: 浏览器怎么写这条链接, 我们就怎么发。
+// Link fidelity: however the browser writes the link, that is how we send it.
 //
-// 三处和浏览器不一样:
-//   - href 里夹着 Tab / 换行 / 回车: 浏览器解析前把它们整个删掉; Go 的 url.Parse 直接报错, 整条链接丢了;
-//   - 查询串里的裸空格 / 引号 / 尖括号 / 非 ASCII 字节: 浏览器编码成 %XX; 我们原样发出去, 是三段式的畸形请求行,
-//     服务端回 400, 这一页永远抓不到 (它的参数倒登记了注入点, 却没有一次真请求);
-//   - 主机名大小写: HTTP://EX.COM/a 与 ex.com/a 是同一个页面, 却是两个不同的判重键, 同一页抓两遍。
+// Three places where we differed from the browser:
+//   - a Tab / line feed / carriage return embedded in an href: the browser deletes them entirely
+//     before parsing; Go's url.Parse simply errors out and the whole link is lost;
+//   - a bare space / quote / angle bracket / non-ASCII byte in the query string: the browser encodes
+//     it as %XX; we sent it verbatim, which is a malformed three-token request line, the server
+//     answers 400, and this page can never be fetched (its parameters did get registered as
+//     injection points, yet not one real request was ever made);
+//   - hostname case: HTTP://EX.COM/a and ex.com/a are the same page, yet they are two different
+//     dedup keys, so the same page is fetched twice.
 //
-// normalizeURL 是所有来源 (抓取、起始目标、sitemap、被动归档……) 的判重键入口, 所以对照用例也覆盖到不该变的写法。
+// normalizeURL is the dedup-key entry point for every source (crawl, start target, sitemap, passive
+// archive, ...), so the control cases cover the spellings that must not change as well.
 
 func TestNormalizeURLFoldsHostCaseOnly(t *testing.T) {
 	if a, b := normalizeURL("HTTP://EX.COM/a"), normalizeURL("http://ex.com/a"); a != b {
-		t.Errorf("主机名大小写不同应当是同一个判重键: %q vs %q", a, b)
+		t.Errorf("hostnames differing only in case should be the same dedup key: %q vs %q", a, b)
 	}
 	cases := map[string]string{
 		"http://EX.COM:8080/x?A=B": "http://ex.com:8080/x?A=B",
@@ -32,7 +37,7 @@ func TestNormalizeURLFoldsHostCaseOnly(t *testing.T) {
 	}
 	for in, want := range cases {
 		if got := normalizeURL(in); got != want {
-			t.Errorf("normalizeURL(%q) = %q, 期望 %q (只折叠主机名, 路径和查询串的大小写必须保留)", in, got, want)
+			t.Errorf("normalizeURL(%q) = %q, want %q (only the hostname is folded, the case of the path and the query string must be kept)", in, got, want)
 		}
 	}
 }
@@ -43,16 +48,17 @@ func TestNormalizeURLEncodesRawQueryBytes(t *testing.T) {
 		"http://ex.com/s?kw=中文&b=1":                  "http://ex.com/s?kw=%E4%B8%AD%E6%96%87&b=1",
 		"http://ex.com/q?x='a'&y=<b>":                "http://ex.com/q?x=%27a%27&y=%3Cb%3E",
 		`http://ex.com/q?x="a"`:                      "http://ex.com/q?x=%22a%22",
-		"http://ex.com/g?name=\xd6\xd0\xce\xc4":      "http://ex.com/g?name=%D6%D0%CE%C4", // GBK 页面里的原始字节
-		"http://ex.com/m?a=%41 b":                    "http://ex.com/m?a=%41%20b",         // 已有的 %XX 不动, 其余照编
+		"http://ex.com/g?name=\xd6\xd0\xce\xc4":      "http://ex.com/g?name=%D6%D0%CE%C4", // raw bytes from a GBK page
+		"http://ex.com/m?a=%41 b":                    "http://ex.com/m?a=%41%20b",         // an existing %XX is left alone, the rest is encoded
 		"http://ex.com/e?x=%E4%B8%AD&r=a%20b&p=100%": "http://ex.com/e?x=%E4%B8%AD&r=a%20b&p=100%",
 	}
 	for in, want := range cases {
 		if got := normalizeURL(in); got != want {
-			t.Errorf("normalizeURL(%q) = %q, 期望 %q", in, got, want)
+			t.Errorf("normalizeURL(%q) = %q, want %q", in, got, want)
 		}
 	}
-	// 对照: 已经合法的写法一个字节都不变 (包括 + ; ~ , : @ 这些浏览器也不编码的字符)
+	// control: an already valid spelling does not change by a single byte (including + ; ~ , : @ ,
+	// the characters the browser does not encode either)
 	for _, same := range []string{
 		"http://ex.com/p?a=1&b=2",
 		"http://ex.com/p?a=b+c;d=~e,f:g@h",
@@ -62,16 +68,17 @@ func TestNormalizeURLEncodesRawQueryBytes(t *testing.T) {
 		"http://ex.com/a%20b/c?x=1",
 	} {
 		if got := normalizeURL(same); got != same {
-			t.Errorf("合法写法不该变: %q -> %q", same, got)
+			t.Errorf("a valid spelling should not change: %q -> %q", same, got)
 		}
 	}
 }
 
-// 没有要编码的字节时原样返回、不分配 (每条链接都过这里, 不能给热路径加开销)。
+// When there is no byte to encode, return it verbatim and allocate nothing (every link goes through
+// here, no overhead may be added to the hot path).
 func TestEncodeRawQueryDoesNotAllocateWhenClean(t *testing.T) {
 	q := "a=1&b=%E4%B8%AD&c=x+y"
 	if n := testing.AllocsPerRun(100, func() { _ = encodeRawQuery(q) }); n != 0 {
-		t.Errorf("干净的查询串不该分配, 实际 %.0f 次", n)
+		t.Errorf("a clean query string should not allocate, got %.0f times", n)
 	}
 }
 
@@ -79,7 +86,7 @@ func TestResolveDeletesTabAndNewlineLikeABrowser(t *testing.T) {
 	base, _ := url.Parse("https://ex.com/dir/page.html")
 	cases := map[string]string{
 		"/se\tarch?q=1":            "https://ex.com/search?q=1",
-		"/search?q=a&\n  page=2":   "https://ex.com/search?q=a&%20%20page=2", // 换行删掉, 其后的空格是真空格, 编码
+		"/search?q=a&\n  page=2":   "https://ex.com/search?q=a&%20%20page=2", // the line feed is deleted, the spaces after it are real spaces and get encoded
 		"/a\r\n/b":                 "https://ex.com/a/b",
 		"\n  /lead?x=1  \n":        "https://ex.com/lead?x=1",
 		"java\nscript:alert(1)":    "",
@@ -92,13 +99,15 @@ func TestResolveDeletesTabAndNewlineLikeABrowser(t *testing.T) {
 	}
 	for in, want := range cases {
 		if got := resolve(base, in); got != want {
-			t.Errorf("resolve(%q) = %q, 期望 %q", in, got, want)
+			t.Errorf("resolve(%q) = %q, want %q", in, got, want)
 		}
 	}
 }
 
-// rawHTTPSite 是一个在原始 TCP 上收请求的小站点: 记下每个请求行的原文 (net/http 的服务端会替我们改写或拒绝畸形请求行,
-// 看不到客户端到底发了什么)。页面内容按路径查表, 没有的路径回一个空页面。
+// rawHTTPSite is a small site that takes requests over raw TCP: it records the verbatim text of every
+// request line (net/http's server would rewrite or reject a malformed request line for us, so we
+// could not see what the client actually sent). Page content is looked up by path; a path that is
+// not in the table gets an empty page back.
 type rawHTTPSite struct {
 	ln    net.Listener
 	mu    sync.Mutex
@@ -134,7 +143,7 @@ func (s *rawHTTPSite) serve(conn net.Conn) {
 		return
 	}
 	line = strings.TrimRight(line, "\r\n")
-	for { // 吃掉请求头
+	for { // eat the request headers
 		h, err := r.ReadString('\n')
 		if err != nil || strings.TrimRight(h, "\r\n") == "" {
 			break
@@ -162,8 +171,10 @@ func (s *rawHTTPSite) requestLines() []string {
 	return append([]string(nil), s.lines...)
 }
 
-// 抽出来的链接真正发到线上时是编码过的、请求行是合法的三段式; 夹着换行的链接要抓得到;
-// 抓到的页面能继续往下走 (改动之前裸空格那一页 400, 它后面的链接全断)。
+// When the extracted links actually go out on the wire they are encoded and the request line is a
+// valid three-token one; a link with an embedded line feed must still be fetched; and a page that was
+// fetched can carry on downwards (before the change the bare-space page returned 400 and every link
+// behind it was cut off).
 func TestExtractedLinkHitsTheWireEncoded(t *testing.T) {
 	site := newRawHTTPSite(t, map[string]string{
 		"/": "<html><body>" +
@@ -191,26 +202,26 @@ func TestExtractedLinkHitsTheWireEncoded(t *testing.T) {
 		"GET /s?kw=%E4%B8%AD%E6%96%87&b=1 HTTP/1.1",
 		"GET /q?x=%27a%27&y=%3Cb%3E HTTP/1.1",
 		"GET /nl?x=1 HTTP/1.1",
-		"GET /e?x=%E4%B8%AD&r=a%20b HTTP/1.1", // 已经编码的不能二次编码
-		"GET /after/space HTTP/1.1",           // 裸空格那一页抓到了, 它后面的链接才走得下去
+		"GET /e?x=%E4%B8%AD&r=a%20b HTTP/1.1", // what is already encoded must not be encoded twice
+		"GET /after/space HTTP/1.1",           // the bare-space page was fetched, only then can the links behind it be followed
 	} {
 		if !have(want) {
-			t.Errorf("线上缺少请求行 %q\n实际: %q", want, lines)
+			t.Errorf("the request line %q is missing from the wire\ngot: %q", want, lines)
 		}
 	}
 	for _, l := range lines {
 		if n := len(strings.Fields(l)); n != 3 {
-			t.Errorf("请求行必须是 方法 地址 协议 三段, 实际 %d 段: %q", n, l)
+			t.Errorf("a request line must be three tokens, method URL protocol, got %d tokens: %q", n, l)
 		}
 	}
 	for _, p := range c.Pages() {
 		if strings.ContainsAny(p, " <>\"'") {
-			t.Errorf("登记的页面地址里不该有裸的空格 / 引号 / 尖括号: %q", p)
+			t.Errorf("a registered page URL should hold no bare space / quote / angle bracket: %q", p)
 		}
 	}
 }
 
-// 主机名大小写不同的两个写法是同一个页面: 只抓一次。
+// Two spellings that differ only in hostname case are the same page: fetch it only once.
 func TestHostCaseVariantsAreFetchedOnce(t *testing.T) {
 	site := newRawHTTPSite(t, map[string]string{})
 	_, port, _ := net.SplitHostPort(site.ln.Addr().String())
@@ -223,15 +234,17 @@ func TestHostCaseVariantsAreFetchedOnce(t *testing.T) {
 		}
 	}
 	if n != 1 {
-		t.Errorf("/same 应当只抓 1 次, 实际 %d 次: %q", n, site.requestLines())
+		t.Errorf("/same should be fetched only once, got %d times: %q", n, site.requestLines())
 	}
 }
 
-// 对照 (differential): normalizeURL 和改动之前的实现只在两种输入上不同 ——
-// 主机名里有大写, 或查询串里有浏览器会编码的字节; 其余任何输入逐字节相同。
-// 覆盖所有来源共用的判重键入口 (目标、sitemap、归档、会话令牌地址……), 所以拿两份现成的语料加一批刁钻写法来比。
+// control (differential): normalizeURL differs from the implementation before the change on only two
+// kinds of input -- a hostname with upper case in it, or a query string with a byte the browser would
+// encode; for any other input it is identical byte for byte.
+// It covers the dedup-key entry point shared by every source (target, sitemap, archive, session token
+// URLs, ...), so two ready-made corpora plus a batch of tricky spellings are used for the comparison.
 func TestNormalizeURLDiffersFromBeforeOnlyWhereIntended(t *testing.T) {
-	old := func(raw string) string { // 改动前 normalizeURL 的原样拷贝
+	old := func(raw string) string { // a verbatim copy of normalizeURL before the change
 		u, err := url.Parse(raw)
 		if err != nil {
 			return raw
@@ -251,8 +264,10 @@ func TestNormalizeURLDiffersFromBeforeOnlyWhereIntended(t *testing.T) {
 		"http://[FE80::1]/p", "http://user:pw@A.com/p?x='1'", "mailto:a@b.c", "/relative?x=a b", "relative", "", "http://a.com/p?x=1&y=2;z=3",
 		"http://a.com/p?q=%E4%B8%AD", "http://a.com/p?a=b#c d", "ftp://A.com/x", "http://a.com/p?a=1\x7f",
 	}
-	// 预期内的差异, 逐条写死期望值 (不能用 encodeRawQuery 现算: 用被测的编码器算期望, 编码器错了测试照样过)。
-	// 语料里其余的地址必须和改动前逐字节相同。
+	// The intended differences, each expected value hard-coded (it cannot be computed with
+	// encodeRawQuery on the fly: computing the expectation with the encoder under test would let a
+	// broken encoder pass). Every other URL in the corpus must be identical byte for byte to what it
+	// was before the change.
 	intended := map[string]string{
 		"HTTP://A.COM/P":               "http://a.com/P",
 		"http://a.com/p?x=a b":         "http://a.com/p?x=a%20b",
@@ -269,20 +284,20 @@ func TestNormalizeURLDiffersFromBeforeOnlyWhereIntended(t *testing.T) {
 		want, isIntended := intended[in]
 		if !isIntended {
 			if got != was {
-				t.Errorf("normalizeURL(%q) = %q, 与改动前 %q 的差异不在预期之内", in, got, was)
+				t.Errorf("normalizeURL(%q) = %q, the difference from %q before the change is not among the intended ones", in, got, was)
 			}
 			continue
 		}
 		changed++
 		if got != want {
-			t.Errorf("normalizeURL(%q) = %q, 期望 %q", in, got, want)
+			t.Errorf("normalizeURL(%q) = %q, want %q", in, got, want)
 		}
 		if was == want {
-			t.Errorf("预期内的差异 %q 其实和改动前相同, 这条用例没有意义", in)
+			t.Errorf("the intended difference %q is in fact identical to before the change, this case is meaningless", in)
 		}
 	}
 	if changed != len(intended) {
-		t.Errorf("预期内的差异有 %d 条, 语料里只遇到 %d 条", len(intended), changed)
+		t.Errorf("there are %d intended differences, only %d of them were met in the corpus", len(intended), changed)
 	}
-	t.Logf("对照 %d 条地址, 其中 %d 条有预期内的差异", len(corpus), changed)
+	t.Logf("control over %d URLs, %d of which have an intended difference", len(corpus), changed)
 }

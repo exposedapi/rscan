@@ -15,18 +15,18 @@ import (
 	"github.com/r1s1226/rscan/internal/verify"
 )
 
-// fullResult 是一次完整扫描的产物。
+// fullResult is what one complete scan produces.
 type fullResult struct {
 	findings []*model.Finding
 	app      *testapp.App
 	stats    *Stats
 }
 
-// runFullScan 跑完整流程: 抓取 + 反射型 + 存储型 + DOM 型, 带真实浏览器验证。
+// runFullScan runs the complete flow: crawl + Reflected + Stored + DOM, with real browser verification.
 func runFullScan(t *testing.T) fullResult {
 	t.Helper()
 	if testing.Short() {
-		t.Skip("需要启动 Chrome, 跳过短模式")
+		t.Skip("needs to start Chrome, skipping in short mode")
 	}
 
 	app := testapp.New()
@@ -49,13 +49,13 @@ func runFullScan(t *testing.T) fullResult {
 	cli := httpx.New(cfg)
 	cw := crawler.New(cfg, cli)
 	if err := cw.Run(ctx); err != nil {
-		t.Fatalf("抓取失败: %v", err)
+		t.Fatalf("crawl failed: %v", err)
 	}
 	points, pages := cw.Points(), cw.Pages()
 
 	br, err := verify.NewBrowser(ctx, cfg)
 	if err != nil {
-		t.Skipf("无头浏览器不可用: %v", err)
+		t.Skipf("headless browser unavailable: %v", err)
 	}
 	t.Cleanup(br.Close)
 
@@ -76,57 +76,57 @@ func hasFinding(fs []*model.Finding, kind model.XSSKind, pathFrag, param string)
 	return nil
 }
 
-// TestFullPipelineFindsAllThreeKinds 是整个工具的验收用例:
-// 三类漏洞都要找到, 安全页面一条都不许报, 破坏性端点一次都不许碰。
+// TestFullPipelineFindsAllThreeKinds is the acceptance case for the whole tool:
+// all three kinds of vulnerability must be found, not one item may be reported on a safe page, and a destructive endpoint must not be touched even once.
 func TestFullPipelineFindsAllThreeKinds(t *testing.T) {
 	res := runFullScan(t)
 
-	// 反射型
+	// Reflected
 	for _, want := range testapp.Expected() {
 		if want.Kind != "reflected" {
 			continue
 		}
 		if hasFinding(res.findings, model.KindReflected, want.Path, want.Param) == nil {
-			t.Errorf("漏报反射型: %s 参数 %s (%s)", want.Path, want.Param, want.Comment)
+			t.Errorf("missed a Reflected finding: %s parameter %s (%s)", want.Path, want.Param, want.Comment)
 		}
 	}
 
-	// 存储型: 写入点在 POST /comment, 触发点在 /comments
+	// Stored: the write point is POST /comment, the trigger point is /comments
 	stored := hasFinding(res.findings, model.KindStored, "/comment", "text")
 	if stored == nil {
-		t.Error("漏报存储型 XSS")
+		t.Error("missed the Stored XSS")
 	} else if !strings.Contains(stored.TriggerURL, "/comments") {
-		t.Errorf("存储型的触发页面应为 /comments, 实际 %s", stored.TriggerURL)
+		t.Errorf("the Stored trigger page should be /comments, got %s", stored.TriggerURL)
 	}
 
-	// DOM 型: location.hash 流入 innerHTML
+	// DOM: location.hash flows into innerHTML
 	dom := hasFinding(res.findings, model.KindDOM, "/dom", "location.hash")
 	if dom == nil {
-		t.Error("漏报 DOM 型 XSS")
+		t.Error("missed the DOM XSS")
 	} else {
 		if dom.DOMSink != "innerHTML" {
-			t.Errorf("DOM 型的 sink 应为 innerHTML, 实际 %q", dom.DOMSink)
+			t.Errorf("the DOM sink should be innerHTML, got %q", dom.DOMSink)
 		}
 		if dom.DOMSource != "location.hash" {
-			t.Errorf("DOM 型的 source 应为 location.hash, 实际 %q", dom.DOMSource)
+			t.Errorf("the DOM source should be location.hash, got %q", dom.DOMSource)
 		}
 	}
 
-	// 零误报
+	// zero false positives
 	for _, safe := range testapp.SafePaths() {
 		for _, f := range res.findings {
 			if strings.Contains(f.URL, safe) || strings.Contains(f.TriggerURL, safe) {
-				t.Errorf("误报: %s 防护正确却被报出 %s", safe, f.Kind)
+				t.Errorf("false positive: %s protects correctly yet %s was reported", safe, f.Kind)
 			}
 		}
 	}
 
-	// 零破坏性访问
+	// zero destructive visits
 	if n := res.app.DangerousHits(); n != 0 {
-		t.Errorf("破坏性端点被访问 %d 次, 必须为 0", n)
+		t.Errorf("destructive endpoints were visited %d times, must be 0", n)
 	}
 
-	t.Logf("共 %d 条: 反射型 %d, 存储型 %d, DOM 型 %d; 浏览器验证 %d 次, 确认 %d 次",
+	t.Logf("%d items in all: Reflected %d, Stored %d, DOM %d; %d browser verifications, %d confirmed",
 		len(res.findings),
 		countKind(res.findings, model.KindReflected),
 		countKind(res.findings, model.KindStored),
@@ -134,12 +134,12 @@ func TestFullPipelineFindsAllThreeKinds(t *testing.T) {
 		res.stats.BrowserChecks.Load(), res.stats.BrowserConfirm.Load())
 }
 
-// TestBrowserRaisesConfidence 验证浏览器验证确实把置信度提上去了。
-// 如果这条不成立, 说明验证链路是空转的。
+// TestBrowserRaisesConfidence verifies that browser verification really does raise the confidence.
+// If this does not hold, the verification path is spinning idle.
 func TestBrowserRaisesConfidence(t *testing.T) {
 	res := runFullScan(t)
 	if len(res.findings) == 0 {
-		t.Fatal("应当报出漏洞")
+		t.Fatal("a vulnerability should be reported")
 	}
 	confirmed := 0
 	for _, f := range res.findings {
@@ -148,33 +148,33 @@ func TestBrowserRaisesConfidence(t *testing.T) {
 		}
 	}
 	if confirmed == 0 {
-		t.Fatal("启用浏览器后没有任何一条被确认执行, 验证链路可能没真正工作")
+		t.Fatal("with the browser enabled not a single item was execution confirmed, the verification path may not really be working")
 	}
 	if confirmed*2 < len(res.findings) {
-		t.Errorf("确认率过低: %d/%d", confirmed, len(res.findings))
+		t.Errorf("the confirmation rate is too low: %d/%d", confirmed, len(res.findings))
 	}
 	if res.stats.BrowserConfirm.Load() == 0 {
-		t.Error("浏览器确认计数为 0")
+		t.Error("the browser confirmation count is 0")
 	}
 }
 
-// TestSeverityReflectsKind 验证存储型比反射型更严重。
+// TestSeverityReflectsKind verifies that Stored is more severe than Reflected.
 func TestSeverityReflectsKind(t *testing.T) {
 	res := runFullScan(t)
 	for _, f := range res.findings {
 		if f.Kind == model.KindStored && f.Confidence == model.ConfConfirmed && f.Severity != model.SevCritical {
-			t.Errorf("已确认的存储型应为严重级别, 实际 %s", f.Severity)
+			t.Errorf("a confirmed Stored finding should be at the Critical level, got %s", f.Severity)
 		}
 	}
 }
 
-// TestStoredSeedsAreTagged 验证写入目标的测试数据带可识别前缀, 便于事后清理。
+// TestStoredSeedsAreTagged verifies that the test data written into the target carries an identifiable prefix, so it can be cleaned up afterwards.
 func TestStoredSeedsAreTagged(t *testing.T) {
 	if seedTag == "" {
-		t.Fatal("播种数据必须带可识别前缀")
+		t.Fatal("the seeded data must carry an identifiable prefix")
 	}
 	if !strings.Contains(seedTag, "rscan") {
-		t.Errorf("前缀应当能一眼看出来源, 实际 %q", seedTag)
+		t.Errorf("the prefix should show its origin at a glance, got %q", seedTag)
 	}
 }
 

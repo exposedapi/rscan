@@ -1,4 +1,4 @@
-// Package report 负责输出扫描结果。
+// Package report writes out the scan results.
 package report
 
 import (
@@ -16,36 +16,37 @@ import (
 	"github.com/r1s1226/rscan/internal/model"
 )
 
-// Version 是工具版本号。
+// Version is the tool's version number.
 //
-// 三条来源, 按优先级:
+// Three sources, in order of priority:
 //
-//  1. 发布流水线用 -ldflags -X 注入的版本号;
-//  2. 构建信息 (见 init): go install module@version 装的会拿到那个版本号;
-//     在 git 工作树里 go build 的, Go 自己会按最近的 tag 推一个出来,
-//     有未提交改动时还会缀上 +dirty;
-//  3. 两样都没有 (比如从 tar 包解开的源码, 没有 VCS 信息) 就是 0.0.0-dev。
+//  1. the version number injected by the release pipeline with -ldflags -X;
+//  2. the build info (see init): an install done with go install module@version picks up that
+//     version; for a go build inside a git work tree, Go itself derives one from the nearest tag,
+//     and appends +dirty when there are uncommitted changes;
+//  3. with neither of those (source unpacked from a tar archive, say, with no VCS info) it is
+//     0.0.0-dev.
 //
-// 第 2 条是必要的而不是锦上添花: go install 不经过发布流水线, 拿不到
-// -ldflags 注入的值。没有它, 照着 README 装的人跑 rscan version 会看到
-// 0.0.0-dev, 而他装的明明是 v1.0.0。
+// Item 2 is necessary rather than a nicety: go install does not go through the release pipeline, so
+// it cannot get the value injected by -ldflags. Without it, someone who installs by following the
+// README and runs rscan version sees 0.0.0-dev, when what they installed was plainly v1.0.0.
 var Version = "0.0.0-dev"
 
 func init() {
 	if Version != "0.0.0-dev" {
-		return // 已经注入过, 不覆盖
+		return // already injected, do not overwrite
 	}
 	bi, ok := debug.ReadBuildInfo()
 	if !ok {
 		return
 	}
-	// 没有 VCS 信息时 Go 给的是 "(devel)", 那种情况保持 0.0.0-dev。
+	// With no VCS info Go gives "(devel)"; in that case keep 0.0.0-dev.
 	if v := bi.Main.Version; v != "" && v != "(devel)" {
 		Version = strings.TrimPrefix(v, "v")
 	}
 }
 
-// Summary 是一次扫描的汇总数据。
+// Summary is the aggregate data for one scan.
 type Summary struct {
 	Requests        int64          `json:"requests"`
 	Pages           int            `json:"pages"`
@@ -59,177 +60,220 @@ type Summary struct {
 	BySeverity      map[string]int `json:"by_severity"`
 	ByKind          map[string]int `json:"by_kind"`
 	ByConfidence    map[string]int `json:"by_confidence"`
-	// Coverage 记录这次扫描被哪些上限截断了; 没有被截断时为空。
+	// Coverage records which caps truncated this scan; empty when nothing was truncated.
 	//
-	// 结论"未发现漏洞"只对扫到的那部分成立。这里把"哪道闸门卡住了、少看了多少"
-	// 结构化留档, 界面才能明确告诉使用者该调哪个参数, 而不是让他去翻控制台里
-	// 一闪而过的文字。
+	// The conclusion "no vulnerabilities found" holds only for the part that was scanned. Keeping a
+	// structured record of "which gate bound, and how much went unseen" is what lets the UI tell the
+	// user plainly which option to adjust, instead of making them hunt through text that flashed
+	// past in the console.
 	Coverage *Coverage `json:"coverage,omitempty"`
-	// Diagnostics 是"为什么结果可能比看上去的少"的账目: 入口落点、抓取健康度、
-	// 发现的地址去了哪里、渲染情况。见 Diagnostics。
+	// Diagnostics is the ledger of "why the result may be smaller than it looks": entry landing,
+	// crawl health, where the discovered URLs went, how rendering fared. See Diagnostics.
 	//
-	// 它不是 Coverage, 也不进 Coverage.Any(): 折叠、站外链接这类计数在几乎每次扫描里都非零,
-	// 而读命令行 JSON 的脚本把"有没有 coverage 这一项"当作"发生过截断"的标志。
-	// 所以命令行 JSON 里它只在两种情况下出现: 退化的扫描 (只抓到不超过 1 页, 抓取失败占比
-	// 达到一成, 或抓取到的响应里一个正常的 2xx 页面都没有, 见 NoUsablePage) 和使用者明确要求
-	// (--verbose-json); 正常的多页扫描里这一项不存在, JSON 与加这个字段之前一字不差。
-	// 网页版的历史记录则一律带上它。
+	// It is not Coverage and it does not enter Coverage.Any(): counts such as folds and off-site
+	// links are non-zero in almost every scan, while a script reading the CLI JSON treats "whether
+	// there is a coverage item" as the flag that truncation happened.
+	// So in the CLI JSON it appears in only two situations: a degenerate scan (at most 1 page
+	// fetched, fetch failures reaching a tenth, or not a single normal 2xx page among the fetched
+	// responses, see NoUsablePage) and an explicit request from the user (--verbose-json); in a
+	// normal multi-page scan the item does not exist, and the JSON is word for word what it was
+	// before this field was added.
+	// The web UI's history records carry it in every case.
 	Diagnostics *Diagnostics `json:"diagnostics,omitempty"`
 }
 
-// Coverage 是一次扫描里各道上限的截断情况。字段为零表示那道闸门没有卡住。
+// Coverage is how each cap truncated one scan. A zero field means that gate did not bind.
 type Coverage struct {
-	// PagesCapped 是因"最多页数"没有抓取的已发现地址数。
+	// PagesCapped is the number of discovered URLs not fetched because of "Max pages".
 	PagesCapped int `json:"pages_capped,omitempty"`
-	// DepthCapped 是因"抓取深度"没有展开的地址数。
+	// DepthCapped is the number of URLs not expanded because of "Crawl depth".
 	DepthCapped int `json:"depth_capped,omitempty"`
-	// HostPagesCapped 是因"每主机页数"(通配符模式) 没有抓取的地址数,
-	// HostCaps 是其中少抓得最多的几个主机。调大"最多页数"对这一道没有作用。
+	// HostPagesCapped is the number of URLs not fetched because of "Pages per host" (wildcard mode),
+	// and HostCaps are the few hosts among them that lost the most. Raising "Max pages" does nothing
+	// for this gate.
 	HostPagesCapped int       `json:"host_pages_capped,omitempty"`
 	HostCaps        []HostCap `json:"host_caps,omitempty"`
-	// HostsDropped 是通配符展开后因"最多主机数"整个没扫的主机数。
+	// HostsDropped is the number of hosts not scanned at all, after wildcard expansion, because of
+	// "Max hosts".
 	HostsDropped int `json:"hosts_dropped,omitempty"`
-	// HostsDroppedNames 是其中被丢掉的主机名 (最多列 100 个, 按探活结果的原有顺序),
-	// 让使用者知道具体是哪些没扫, 而不只是一个个数。它是 HostsDropped 的明细,
-	// 数量以 HostsDropped 为准。
+	// HostsDroppedNames are the dropped hostnames among them (at most 100 listed, in the original
+	// order of the liveness probe results), so the user knows which ones specifically went unscanned
+	// rather than only a count. It is the detail behind HostsDropped, and HostsDropped is
+	// authoritative for the number.
 	HostsDroppedNames []string `json:"hosts_dropped_names,omitempty"`
-	// PassiveDropped 是归档里因端点配额被整个丢弃的端点数 (按请求预算推算)。
+	// PassiveDropped is the number of endpoints in the archives dropped outright by the endpoint
+	// quota (derived from the request budget).
 	PassiveDropped int `json:"passive_dropped,omitempty"`
-	// ScriptsOverQuota 是因脚本配额没轮到读取的站内脚本数 (按请求预算推算)。
+	// ScriptsOverQuota is the number of on-site scripts that never got their turn to be read because
+	// of the script quota (derived from the request budget).
 	ScriptsOverQuota int `json:"scripts_over_quota,omitempty"`
-	// ScriptsUnread 是重试后仍读不下来的脚本数, 与任何上限无关, 调参数没用。
+	// ScriptsUnread is the number of scripts that still could not be read after retries; unrelated
+	// to any cap, adjusting options will not help.
 	ScriptsUnread int `json:"scripts_unread,omitempty"`
-	// DeepOverQuota 是因深挖配额没轮到取回的惰性分包和 source map 个数
-	// (全局上限按请求预算推算, 另有每主机份额和累计体积两道)。
-	// 里面可能含本来就不存在的候选地址, 所以是个上界。
+	// DeepOverQuota is the number of lazy chunks and source maps that never got their turn to be
+	// fetched because of the deep-mining quota (the global cap is derived from the request budget,
+	// with a per-host share and a cumulative-size gate on top of it).
+	// It may include candidate URLs that never existed in the first place, so it is an upper bound.
 	DeepOverQuota int `json:"deep_over_quota,omitempty"`
-	// LateSeedsCapped 是抓取主体结束之后才到的归档种子里, 因"后到种子预算"
-	// (最多页数的四分之一) 或每主机页数没有抓取的个数。它们上的参数仍已登记为注入点。
+	// LateSeedsCapped is, among the archive seeds that arrived after the main crawl ended, the number
+	// not fetched because of the "late seed budget" (a quarter of Max pages) or Pages per host. The
+	// parameters on them are still registered as injection points.
 	LateSeedsCapped int `json:"late_seeds_capped,omitempty"`
-	// WellKnownDropped 是 robots.txt / sitemap 里因采纳上限 (500, 已按形状轮转选取)
-	// 没有采纳的入口数 (上界, 未去重); SitemapsUnread 是索引里因读取上限没读的子 sitemap 数。
+	// WellKnownDropped is the number of entries in robots.txt / sitemap not adopted because of the
+	// adoption cap (500, already chosen round-robin by shape) (an upper bound, not deduplicated);
+	// SitemapsUnread is the number of child sitemaps in the index not read because of the read cap.
 	WellKnownDropped int `json:"well_known_dropped,omitempty"`
 	SitemapsUnread   int `json:"sitemaps_unread,omitempty"`
-	// FacetSkipped 和 RouteCollapsed 不是"丢失", 是有意的折叠: 只有参数组合不同的地址
-	// (分面导航, 默认关) 和取值路由里超出名额的取值没有重复抓取。它们的参数照常检测,
-	// 所以不算截断 (不进 Any()); 只在同时有截断时随留档带上, 单独存在时不写。
+	// FacetSkipped and RouteCollapsed are not "losses" but deliberate folds: URLs that differ only in
+	// their parameter combination (faceted navigation, off by default) and values beyond the slot
+	// count in value-routed URLs were not fetched again. Their parameters are still tested, so they
+	// do not count as truncation (they do not enter Any()); they ride along in the record only when
+	// there is truncation at the same time, and are not written when they stand alone.
 	FacetSkipped   int `json:"facet_skipped,omitempty"`
 	RouteCollapsed int `json:"route_collapsed,omitempty"`
-	// BudgetExhausted 为真表示请求预算用尽, 之后的侦察发不出请求。
+	// BudgetExhausted true means the request budget is exhausted and the reconnaissance after that
+	// point cannot send requests.
 	BudgetExhausted bool `json:"budget_exhausted,omitempty"`
-	// QueryProbeOffHosts 是累计被拦 (含 429 限流) 到阈值而停掉了 DOM 查询串探测、并且确实有页面的
-	// 这一轮因此没做或没做完的主机 (最多列 100 个, 已排序; 若有超出跟踪上限而合并的主机, 以 "*" 排在最后)。
-	// DOM 阶段没跑过, 或开关关了却没有页面受影响的主机不在其中。这些主机上片段等不经服务端的输入源
-	// 照常检测, 只是"往查询串里放污点让页面脚本读取"这一轮没做完, 属于覆盖面的真实缺口。
-	// QueryProbeOffCount 是总数 (名单被截断时以它为准)。
+	// QueryProbeOffHosts are the hosts where cumulative blocking (429 rate limiting included) reached
+	// the threshold, the DOM query string probe was switched off, pages really do exist, and this
+	// round was therefore left undone or unfinished (at most 100 listed, already sorted; if hosts
+	// beyond the tracking cap were merged, "*" sorts last).
+	// Hosts where the DOM stage never ran, or where the switch went off but no page was affected, are
+	// not among them. On these hosts the input sources that do not go through the server, fragments
+	// and the like, are still tested; only this one round, "put the taint in the query string and let
+	// the page's scripts read it", was left unfinished, which is a genuine gap in coverage.
+	// QueryProbeOffCount is the total (authoritative when the list is truncated).
 	QueryProbeOffHosts []string `json:"query_probe_off_hosts,omitempty"`
 	QueryProbeOffCount int      `json:"query_probe_off_count,omitempty"`
-	// CapAdvice 是"可调上限卡住了哪一道、建议调到多少"的明细 (深挖配额、robots/sitemap 入口数),
-	// 只在对应的闸门真的撞顶时才有; 不进 Any(): 它只是上面几个计数的换算。
+	// CapAdvice is the detail of "which adjustable cap bound, and what to raise it to" (deep-mining
+	// quota, robots/sitemap site entries); it is present only when the matching gate really reached
+	// its ceiling; it does not enter Any(): it is only a conversion of the counts above.
 	CapAdvice *CapAdvice `json:"cap_advice,omitempty"`
-	// ---- 目标在限速 (HTTP 429, 或带 Retry-After 的 503), 见 ratelimit.go ----
-	// 扫描器对限速没有任何反应 (不等待、不重试、不降速, 发出的请求与以前一样), 这几项只是把「被限速」如实记下来:
-	// 限速的应答里没有应用自己的输出, 对应的探测既不是「没有回显」也不是「防护有效」。
-	// 只在限速值得说 (见 RateLimitNotable) 时才带上; 没有限速的扫描, JSON 里一个新键都没有。
+	// ---- the target is rate limiting (HTTP 429, or a 503 carrying Retry-After), see ratelimit.go ----
+	// The scanner does not react to rate limiting in any way (it does not wait, does not retry, does not slow down, and the requests it sends are the same as before); these fields only record "rate limited" faithfully:
+	// a rate-limited response carries none of the application's own output, so the matching probe is neither "no reflection" nor "protection holds".
+	// They are carried only when the rate limiting is worth saying (see RateLimitNotable); a scan with no rate limiting adds not one new key to the JSON.
 	//
-	// RateLimitedRequests 是被限速的应答总数; RateLimitedHosts 是被拒最多的主机 (最多 8 个)。
+	// RateLimitedRequests is the total number of rate-limited responses; RateLimitedHosts are the hosts refused most (at most 8).
 	RateLimitedRequests int             `json:"rate_limited_requests,omitempty"`
 	RateLimitedHosts    []RateLimitHost `json:"rate_limited_hosts,omitempty"`
-	// ProbesInconclusive 是因限速无法判断的注入点数 (只数注入点, 每个至多一次); AuxInconclusive 是辅助探测
-	// (参数试探 / 组合 / 存储型 / 盲打) 里同样没有结论的次数, 单位不同, 单独计数。
+	// ProbesInconclusive is the number of injection points left inconclusive by rate limiting
+	// (injection points only, each counted at most once); AuxInconclusive is how many auxiliary
+	// probes (param discovery / combo / stored / blind) reached no conclusion either -- a different
+	// unit, so it is counted separately.
 	ProbesInconclusive int `json:"probes_inconclusive,omitempty"`
 	AuxInconclusive    int `json:"aux_inconclusive,omitempty"`
-	// RateLimitedPages 是页面抓取被限速的次数。这些页面照旧登记、照旧占页数额度 (只是数一数),
-	// 它们没有引出链接和参数。PassiveRateLimited 是历史归档 / 被动情报源的查询被限速的应答数 (其行为不变, 只数)。
+	// RateLimitedPages is how many page fetches were rate limited. Those pages are still registered
+	// and still use up page quota (this is only a count); they led to no link and no parameter.
+	// PassiveRateLimited is the number of rate-limited responses to queries against the archives /
+	// passive intelligence sources (their behaviour is unchanged, this only counts them).
 	RateLimitedPages   int `json:"rate_limited_pages,omitempty"`
 	PassiveRateLimited int `json:"passive_rate_limited,omitempty"`
-	// RateLimitSustained 为真表示限速不是偶发: 某个主机被拒不少于 20 次, 或不少于 5 次且占其应答的 5% 以上,
-	// 或几乎没抓到页面 (不超过 1 页) 而入口页本身被限速。
+	// RateLimitSustained true means the rate limiting is not sporadic: some host was refused no fewer
+	// than 20 times, or no fewer than 5 times and that is 5% or more of its responses, or almost no
+	// page was fetched (at most 1) while the entry page itself was rate limited.
 	RateLimitSustained bool `json:"rate_limit_sustained,omitempty"`
 }
 
-// CapAdvice 把撞顶的可调上限和建议值写下来, 覆盖面板与日志据此点名选项
-// (--deep-fetches / --deep-per-host / --sitemap-entries / --host-entries / --host-entries-total)。
-// 建议值已夹在选项允许的最大值以内; 取 0 的 Need* 表示这一道没有撞顶。
+// CapAdvice writes down the adjustable caps that reached their ceiling and the suggested values; the
+// coverage panel and the log name the options from it
+// (--deep-fetches / --deep-per-host / --sitemap-entries / --host-entries / --host-entries-total).
+// The suggested values are already clamped within the maximum the option allows; a Need* of 0 means
+// that gate did not reach its ceiling.
 type CapAdvice struct {
 	Deep        *DeepAdvice        `json:"deep,omitempty"`
 	Sitemap     *SitemapAdvice     `json:"sitemap,omitempty"`
 	HostEntries *HostEntriesAdvice `json:"host_entries,omitempty"`
 }
 
-// DeepAdvice 是深挖配额的分账。
+// DeepAdvice is the breakdown of the deep-mining quota.
 type DeepAdvice struct {
-	Limit      int `json:"limit"`                 // 本次生效的全局配额
-	HostShare  int `json:"host_share"`            // 本次生效的每主机份额
-	OverGlobal int `json:"over_global,omitempty"` // 被全局配额挡的地址数
-	OverHost   int `json:"over_host,omitempty"`   // 被每主机份额挡的地址数
-	OverBytes  int `json:"over_bytes,omitempty"`  // 被累计体积挡的地址数 (没有选项可调)
+	Limit      int `json:"limit"`                 // the global quota in effect this time
+	HostShare  int `json:"host_share"`            // the per-host share in effect this time
+	OverGlobal int `json:"over_global,omitempty"` // URLs held back by the global quota
+	OverHost   int `json:"over_host,omitempty"`   // URLs held back by the per-host share
+	OverBytes  int `json:"over_bytes,omitempty"`  // URLs held back by the cumulative size (no option to adjust)
 	BytesCapMB int `json:"bytes_cap_mb,omitempty"`
-	// NeedGlobal / NeedHost 是建议的 --deep-fetches / --deep-per-host (已夹在最大值以内)。
+	// NeedGlobal / NeedHost are the suggested --deep-fetches / --deep-per-host (already clamped
+	// within the max value).
 	NeedGlobal int `json:"need_global,omitempty"`
 	NeedHost   int `json:"need_host,omitempty"`
-	// MaxEffectiveGlobal 是在这次的请求预算下, --deep-fetches 最多能生效到多少 (预算的十分之一)。
+	// MaxEffectiveGlobal is how far --deep-fetches can take effect under this run's request budget
+	// (a tenth of the budget).
 	MaxEffectiveGlobal int `json:"max_effective_global,omitempty"`
 }
 
-// SitemapAdvice 是目标站点 robots/sitemap 入口数的分账。
+// SitemapAdvice is the breakdown of the target site robots/sitemap site entries.
 type SitemapAdvice struct {
-	Cap          int    `json:"cap"`                // 本次生效的采纳上限
-	Need         int    `json:"need"`               // 想全部采纳需要的上限 (候选数, 已夹在最大值以内)
-	MaxEffective int    `json:"max_effective"`      // 在这次的页数 / 预算下, --sitemap-entries 最多能生效到多少
-	BoundBy      string `json:"bound_by,omitempty"` // 压住 MaxEffective 的是 "max_pages" 还是 "max_requests"
+	Cap          int    `json:"cap"`                // the adoption cap in effect this time
+	Need         int    `json:"need"`               // the cap needed to adopt them all (the candidate count, already clamped within the max value)
+	MaxEffective int    `json:"max_effective"`      // how far --sitemap-entries can take effect under this run's page count / budget
+	BoundBy      string `json:"bound_by,omitempty"` // whether "max_pages" or "max_requests" is what holds MaxEffective down
 }
 
-// HostEntriesAdvice 是通配符发现的主机的入口数分账。
+// HostEntriesAdvice is the breakdown of entries for the hosts a wildcard scan discovered.
 type HostEntriesAdvice struct {
-	PerHost        int `json:"per_host"`                   // 本次生效的每主机上限
-	Total          int `json:"total"`                      // 本次生效的合计上限
-	PerHostDropped int `json:"per_host_dropped,omitempty"` // 被每主机上限挡掉的入口数
-	TotalDropped   int `json:"total_dropped,omitempty"`    // 被合计上限挡掉的入口数
-	NeedPerHost    int `json:"need_per_host,omitempty"`    // 建议的 --host-entries
-	NeedTotal      int `json:"need_total,omitempty"`       // 建议的 --host-entries-total
-	// MaxEffectivePerHost 是在这次的「每主机页数」下, --host-entries 最多能生效到多少 (页数的一半);
-	// NeedPerHost 比它大时, 单调 --host-entries 不会全部生效, 要同时加大每主机页数。没有每主机页数限制时为 0。
+	PerHost        int `json:"per_host"`                   // the per-host cap in effect this time
+	Total          int `json:"total"`                      // the total cap in effect this time
+	PerHostDropped int `json:"per_host_dropped,omitempty"` // entries held back by the per-host cap
+	TotalDropped   int `json:"total_dropped,omitempty"`    // entries held back by the total cap
+	NeedPerHost    int `json:"need_per_host,omitempty"`    // the suggested --host-entries
+	NeedTotal      int `json:"need_total,omitempty"`       // the suggested --host-entries-total
+	// MaxEffectivePerHost is how far --host-entries can take effect under this run's "Pages per host"
+	// (half of that page count); when NeedPerHost is larger than it, raising --host-entries alone
+	// will not take full effect and Pages per host has to be raised at the same time. It is 0 when
+	// there is no Pages per host limit.
 	MaxEffectivePerHost int `json:"max_effective_per_host,omitempty"`
-	// PerHostBoundByPages 为真表示每主机上限是被「每主机页数」的一半压住的, 调 --host-entries 没用。
+	// PerHostBoundByPages true means the per-host cap is held down by half of "Pages per host", so
+	// adjusting --host-entries will not help.
 	PerHostBoundByPages bool `json:"per_host_bound_by_pages,omitempty"`
-	// MaxEffectiveTotal 是在这次的请求预算下, --host-entries-total 最多能生效到多少 (预算的五十分之一)。
+	// MaxEffectiveTotal is how far --host-entries-total can take effect under this run's request
+	// budget (a fiftieth of the budget).
 	MaxEffectiveTotal int `json:"max_effective_total,omitempty"`
 }
 
-// HostCap 是某个主机因单主机页数上限少抓的地址数。
+// HostCap is how many URLs one host lost to the per-host page cap.
 type HostCap struct {
 	Host    string `json:"host"`
 	Dropped int    `json:"dropped"`
 }
 
-// Diagnostics 汇总一次扫描里"没看到的东西为什么没看到": 全是计数和有界的名单,
-// 不含任何请求, 也不改变抓取结果。
+// Diagnostics gathers "why the things that were not seen were not seen" for one scan: counts and
+// bounded lists only, no requests of its own, and it does not change the crawl result.
 type Diagnostics struct {
-	// Entry 是起始目标和喂入地址的抓取结果 (最多记前 16 个)。
+	// Entry is the fetch outcome for the starting targets and the fed URLs (at most the first 16
+	// recorded).
 	Entry []EntryOutcome `json:"entry,omitempty"`
-	// Fetch 是抓取健康度: 失败按原因分类, 响应状态按桶计数。
+	// Fetch is crawl health: failures classified by cause, response statuses counted by bucket.
 	Fetch *FetchHealth `json:"fetch,omitempty"`
-	// Crawl 是"发现的地址去了哪里"的账: 折叠、站外、危险跳过、各道上限、中断时还在队列里的。
+	// Crawl is the ledger of "where the discovered URLs went": folds, off-site, dangerous skips, each
+	// cap, and what was still queued when interrupted.
 	Crawl *CrawlLedger `json:"crawl,omitempty"`
-	// Render 是渲染账: 渲染了几页、几次超时、浏览器自己发了多少请求。没渲染过时为空。
+	// Render is the render ledger: how many pages were rendered, how many timed out, how many
+	// requests the browser sent of its own. Empty when nothing was rendered.
 	Render *RenderLedger `json:"render,omitempty"`
 }
 
-// bucketOffsiteRedirect / bucketBlockedResp 是 FetchHealth.Status 里"没有进入站点"的两个状态桶名
-// (与 crawler 包记账时用的桶名一致, 这里只认这两个)。
+// bucketOffsiteRedirect / bucketBlockedResp are the two status bucket names in FetchHealth.Status
+// that mean "never entered the site" (the same bucket names the crawler package keeps its ledger
+// with; only these two are recognised here).
 const (
 	bucketOffsiteRedirect = "3xx_outscope"
 	bucketBlockedResp     = "blocked"
 )
 
-// NoUsablePage 判断抓取是不是"一个正常页面都没拿到": 抓取有过结果, 但拿到的响应全是
-// 跳转到授权范围外的 3xx 存根或被防护设备拦下的, 其余都是失败 (或每一次抓取都失败) ——
-// 没有任何一次 2xx、404 一类的"确实到过站点"的响应。账目缺失 (nil) 或没有抓取记录时返回 false。
+// NoUsablePage judges whether the crawl got "not a single normal page": the crawl did produce
+// results, but every response it got was either a 3xx stub redirecting outside the authorised scope
+// or blocked by the WAF, and the rest were failures (or every single fetch failed) -- not one 2xx,
+// 404 or similar response that "really reached the site". It returns false when the ledger is
+// missing (nil) or when there is no crawl record.
 //
-// 这类扫描不管抓到了几个"页面"、登记了几个端点 (例如入口地址带着查询串 302 到单点登录,
-// 存根页也会登记一个带参数的端点), 实际上一个站内页面都没看过, 结尾那句"未发现漏洞"说明不了任何事。
-// 只认这两个桶是有意收窄: 返回 401 / 403 / 404 / 5xx 的页面也是站点的响应, 上面的参数照常被检测。
+// No matter how many "pages" such a scan fetched or how many endpoints it registered (an entry URL
+// carrying a query string that 302s to single sign-on, for instance, has its stub page register an
+// endpoint with parameters too), it has in fact looked at no page inside the site, and the closing
+// sentence "no vulnerabilities found" proves nothing.
+// Recognising only these two buckets is a deliberate narrowing: a page returning 401 / 403 / 404 /
+// 5xx is also a response from the site, and the parameters on it are still tested.
 func (d *Diagnostics) NoUsablePage() bool {
 	if d == nil || d.Fetch == nil {
 		return false
@@ -244,28 +288,31 @@ func (d *Diagnostics) NoUsablePage() bool {
 		}
 		responses += st.Count
 	}
-	// 一个响应都没记到时, 只有"每次抓取都失败"才算没拿到正常页面; 失败只占一小部分、
-	// 其余抓取没有留下状态 (被中断的) 不能据此判定。
+	// With no response recorded at all, only "every fetch failed" counts as having got no normal
+	// page; when the failures are a small part and the remaining fetches left no status behind (an
+	// interrupted scan), no such verdict can be drawn.
 	return responses > 0 || (d.Fetch.Failures > 0 && d.Fetch.Failures >= d.Fetch.Attempts)
 }
 
-// EntryOutcome 是一个入口地址 (起始目标或喂入地址) 最终落到了哪里。
+// EntryOutcome is where one entry URL (a starting target or a fed URL) finally landed.
 //
-// 只读: 它不是新的种子来源, 站外的 Location 只是记下来告诉使用者, 不会被抓取。
+// Read-only: it is not a new source of seeds; an off-site Location is merely recorded to tell the
+// user, and is never fetched.
 type EntryOutcome struct {
 	URL      string `json:"url"`
 	Status   int    `json:"status,omitempty"`
 	FinalURL string `json:"final_url,omitempty"`
-	// Redirect 是 3xx 的 Location 指向的主机, 只在它超出作用域 (扫描因此没能进入站点) 时才填。
+	// Redirect is the host the 3xx Location points at, filled in only when it is out of scope (and
+	// the scan therefore could not enter the site).
 	Redirect string `json:"redirect_host,omitempty"`
-	// Class 是抓取失败的原因类别 (ErrClassDNS 等), 或 ErrClassSkippedScope /
-	// ErrClassSkippedDangerous: 这个入口压根没被抓取。
+	// Class is the cause class of the fetch failure (ErrClassDNS and the like), or
+	// ErrClassSkippedScope / ErrClassSkippedDangerous: this entry was never fetched at all.
 	Class   string `json:"error_class,omitempty"`
 	Error   string `json:"error,omitempty"`
 	Blocked bool   `json:"blocked,omitempty"`
 }
 
-// 抓取失败的原因类别。
+// Cause classes for a fetch failure.
 const (
 	ErrClassDNS     = "dns"
 	ErrClassRefused = "refused"
@@ -274,124 +321,143 @@ const (
 	ErrClassTLS     = "tls"
 	ErrClassBudget  = "budget"
 	ErrClassOther   = "other"
-	// 入口地址压根没被抓取 (被作用域或破坏性关键字挡在门外), 只出现在 EntryOutcome.Class 里。
+	// The entry URL was never fetched at all (held at the door by the scope or by a destructive
+	// keyword); appears only in EntryOutcome.Class.
 	ErrClassSkippedScope     = "skipped_scope"
 	ErrClassSkippedDangerous = "skipped_dangerous"
 )
 
-// FetchHealth 是抓取健康度。
+// FetchHealth is crawl health.
 type FetchHealth struct {
-	// Attempts 是页面抓取的次数 (一次可能内部重试几遍), Failures 是其中一个响应都没拿到的次数。
+	// Attempts is the number of page fetches (one may retry a few times internally), and Failures is
+	// how many of those got no response at all.
 	Attempts int `json:"attempts"`
 	Failures int `json:"failures,omitempty"`
-	// Errors 按次数从多到少排, 每类带第一个例子。
+	// Errors is sorted by count from most to fewest, each class carrying its first example.
 	Errors []ErrorClass `json:"errors,omitempty"`
-	// Status 是拿到响应的那些抓取按状态分桶, 只列非零的桶。
+	// Status buckets the fetches that got a response by status, listing only the non-zero buckets.
 	Status []StatusCount `json:"status,omitempty"`
 }
 
-// ErrorClass 是一类抓取失败。
+// ErrorClass is one class of fetch failure.
 type ErrorClass struct {
 	Class   string `json:"class"`
 	Count   int    `json:"count"`
 	Example string `json:"example,omitempty"`
 }
 
-// StatusCount 是一个状态桶 (2xx_html / 2xx_nonhtml / 3xx_inscope / 3xx_outscope / 401_403 /
-// 404 / other_4xx / 429 / 5xx / blocked / other) 的计数。
+// StatusCount is the count for one status bucket (2xx_html / 2xx_nonhtml / 3xx_inscope /
+// 3xx_outscope / 401_403 / 404 / other_4xx / 429 / 5xx / blocked / other).
 type StatusCount struct {
 	Bucket string `json:"bucket"`
 	Count  int    `json:"count"`
 }
 
-// CrawlLedger 记录发现的地址没有被抓取的原因。计数都是"地址个数", 不是抓取次数。
+// CrawlLedger records why discovered URLs were not fetched. Every count is a "number of URLs", not a
+// number of fetches.
 type CrawlLedger struct {
-	// SigFolded 是同一个端点形状已抓满 3 个、后面的实例被折叠没抓的地址数;
-	// SigFamilies 是出现过折叠的不同端点形状数; TopFolds 是折叠最多的几类 (各带一个例子);
-	// FoldOverflow 是因形状表满 (2 万) 而没能归类、只计了总数的折叠数。
+	// SigFolded is the number of URLs not fetched because the same endpoint shape already had its 3
+	// instances and the later ones were folded; SigFamilies is the number of distinct endpoint
+	// shapes that saw a fold; TopFolds are the few classes folded most (each with one example);
+	// FoldOverflow is the number of folds that could not be classified because the shape table was
+	// full (20,000) and were counted only in the total.
 	SigFolded    int          `json:"sig_folded,omitempty"`
 	SigFamilies  int          `json:"sig_families,omitempty"`
 	TopFolds     []FoldFamily `json:"top_folds,omitempty"`
 	FoldOverflow int          `json:"fold_overflow,omitempty"`
-	// FacetSkipped / RouteCollapsed 是分面导航和取值路由的有意折叠 (同 Coverage)。
+	// FacetSkipped / RouteCollapsed are the deliberate folds of faceted navigation and value-routed
+	// URLs (as in Coverage).
 	FacetSkipped   int `json:"facet_skipped,omitempty"`
 	RouteCollapsed int `json:"route_collapsed,omitempty"`
-	// OutOfScope 是指向授权范围外主机的不同链接数; TopHosts 是其中最多的几个主机;
-	// SiblingHosts 是其中与目标同属一个可注册域、使用者可能想用 --scope 纳入的主机
-	// (只是建议, 作用域不会自动放宽); HostsOverflow 是主机表满 (4096) 后没能归类的链接数。
+	// OutOfScope is the number of distinct links pointing at hosts outside the authorised scope;
+	// TopHosts are the few hosts with the most among them;
+	// SiblingHosts are those among them that share a registrable domain with the target and that the
+	// user may want to bring in with --scope (a hint only, the scope is never widened automatically);
+	// HostsOverflow is the number of links that could not be classified after the host table filled
+	// up (4096).
 	OutOfScope    int         `json:"out_of_scope,omitempty"`
 	TopHosts      []HostCount `json:"top_hosts,omitempty"`
 	SiblingHosts  []HostCount `json:"sibling_hosts,omitempty"`
 	HostsOverflow int         `json:"hosts_overflow,omitempty"`
-	// Excluded 是主机在范围内、但被 --exclude / --include 挡下的不同链接数;
-	// NonHTTP 是不是 http(s) 或无法解析的不同链接数。
+	// Excluded is the number of distinct links whose host is in scope but which were blocked by
+	// --exclude / --include;
+	// NonHTTP is the number of distinct links that are not http(s) or cannot be parsed.
 	Excluded int `json:"excluded,omitempty"`
 	NonHTTP  int `json:"non_http,omitempty"`
-	// Dangerous 是因命中破坏性关键字 (登出、删除一类) 没有访问的不同链接数, 附最多 20 个样本。
+	// Dangerous is the number of distinct links not visited because they matched a destructive
+	// keyword (logout, delete and the like), with at most 20 samples attached.
 	Dangerous     int               `json:"dangerous,omitempty"`
 	DangerSamples []DangerousSample `json:"danger_samples,omitempty"`
-	// 下面几项是各道上限挡下的地址数, 与 Coverage 里的同名字段是同一批数字。
+	// The next few are the numbers of URLs held back by each cap, the same numbers as the
+	// same-named fields in Coverage.
 	PageCapped  int `json:"page_capped,omitempty"`
 	DepthCapped int `json:"depth_capped,omitempty"`
 	HostCapped  int `json:"host_capped,omitempty"`
 	LateCapped  int `json:"late_capped,omitempty"`
-	// LeftoverAtStop 是扫描被中断时已排进队列、还没轮到抓取的地址数 (至少这么多);
-	// LeftoverSeeds 是中断时还没来得及过闸门的后到种子数。
+	// LeftoverAtStop is the number of URLs already queued and not yet reached for fetching when the
+	// scan was interrupted (at least this many);
+	// LeftoverSeeds is the number of late seeds that had not yet passed the gates when interrupted.
 	LeftoverAtStop int `json:"leftover_at_stop,omitempty"`
 	LeftoverSeeds  int `json:"leftover_seeds,omitempty"`
 }
 
-// FoldFamily 是一类被折叠的端点形状。
+// FoldFamily is one class of folded endpoint shape.
 type FoldFamily struct {
 	Shape   string `json:"shape"`
 	Count   int    `json:"count"`
 	Example string `json:"example,omitempty"`
 }
 
-// HostCount 是一个主机上的不同链接数。
+// HostCount is the number of distinct links on one host.
 type HostCount struct {
 	Host  string `json:"host"`
 	Count int    `json:"count"`
 }
 
-// NameCount 是一个名字出现的次数。
+// NameCount is how many times one name appeared.
 type NameCount struct {
 	Name  string `json:"name"`
 	Count int    `json:"count"`
 }
 
-// DangerousSample 是一条因危险关键字被跳过的链接。
+// DangerousSample is one link skipped because of a dangerous keyword.
 type DangerousSample struct {
 	URL     string `json:"url"`
 	Keyword string `json:"keyword"`
 }
 
-// RenderLedger 是浏览器渲染的账。浏览器自己发出的请求不经过 HTTP 客户端的限速和
-// --max-requests 预算, 所以这里单独数, 免得使用者以为 --rate 管住了全部流量。
+// RenderLedger is the ledger of browser rendering. The requests the browser sends of its own do not
+// go through the HTTP client's rate limit or the --max-requests budget, so they are counted
+// separately here, lest the user think --rate holds all the traffic down.
 type RenderLedger struct {
 	Rendered int `json:"pages_rendered,omitempty"`
 	Failed   int `json:"render_failed,omitempty"`
 	Timeouts int `json:"render_timeouts,omitempty"`
-	// DialogStalls / RequestCapHits / LinkCapHits 由运行期渲染那一路填 (本包只留位置)。
+	// DialogStalls / RequestCapHits / LinkCapHits are filled in by the runtime render path (this
+	// package only reserves the slots).
 	DialogStalls   int `json:"dialog_stalls,omitempty"`
 	RequestCapHits int `json:"request_cap_hits,omitempty"`
 	LinkCapHits    int `json:"link_cap_hits,omitempty"`
-	// FallbackParses / FallbackTruncated / DroppedForms 对应页面提取阶段的降级与丢弃, 同样由别处填。
+	// FallbackParses / FallbackTruncated / DroppedForms correspond to the downgrades and drops in the
+	// page extraction stage, and are likewise filled in elsewhere.
 	FallbackParses    int `json:"fallback_parses,omitempty"`
 	FallbackTruncated int `json:"fallback_truncated,omitempty"`
 	DroppedForms      int `json:"dropped_forms,omitempty"`
-	// BrowserRequests 是渲染期间捕获到的浏览器请求数, 不计入 --max-requests。
+	// BrowserRequests is the number of browser requests captured during rendering, not counted
+	// against --max-requests.
 	BrowserRequests int `json:"browser_requests_seen,omitempty"`
-	// RuntimeLeadsNonGet 是页面运行时发现的非 GET 调用线索数, RuntimeLeadNames 是其中最常见的几个名字。
+	// RuntimeLeadsNonGet is the number of non-GET call leads found at page runtime, and
+	// RuntimeLeadNames are the few most common names among them.
 	RuntimeLeadsNonGet int         `json:"runtime_leads_nonget,omitempty"`
 	RuntimeLeadNames   []NameCount `json:"runtime_lead_names,omitempty"`
-	// StubRenders 是被送进浏览器的"跳转到站外的 3xx 存根"数: 浏览器会一路跟到站外。
-	// StubSkipped 是按设置跳过没渲染的同类存根数。
+	// StubRenders is the number of "3xx stubs redirecting off-site" sent into the browser: the
+	// browser follows them all the way off-site.
+	// StubSkipped is the number of stubs of the same kind skipped, not rendered, by configuration.
 	StubRenders int `json:"offsite_stub_renders,omitempty"`
 	StubSkipped int `json:"offsite_stub_skipped,omitempty"`
 }
 
-// Any 报告是否有任何一道上限真的卡住了。
+// Any reports whether any one cap really bound.
 func (c *Coverage) Any() bool {
 	return c != nil && (c.PagesCapped > 0 || c.DepthCapped > 0 || c.HostPagesCapped > 0 ||
 		c.HostsDropped > 0 || c.PassiveDropped > 0 || c.ScriptsOverQuota > 0 ||
@@ -400,21 +466,22 @@ func (c *Coverage) Any() bool {
 		c.QueryProbeOffCount > 0 || len(c.QueryProbeOffHosts) > 0 || c.RateLimitNotable())
 }
 
-// Report 是完整的扫描报告。
+// Report is the complete scan report.
 type Report struct {
 	Tool      string    `json:"tool"`
 	Version   string    `json:"version"`
 	StartedAt time.Time `json:"started_at"`
 	Duration  string    `json:"duration"`
 	Targets   []string  `json:"targets"`
-	// Techs 是识别到的技术及其判定依据。
-	// 写进报告是有用的: 它解释了某些端点是怎么被发现的, 也方便复核判断是否合理。
+	// Techs are the identified technologies and the evidence behind each verdict.
+	// Writing them into the report is useful: it explains how some endpoints came to be found, and it
+	// also makes it easy to review whether the verdict is reasonable.
 	Techs    map[string]string `json:"technologies,omitempty"`
 	Summary  Summary           `json:"summary"`
 	Findings []*model.Finding  `json:"findings"`
 }
 
-// Build 汇总扫描结果生成报告。
+// Build aggregates the scan results into a report.
 func Build(targets []string, started time.Time, findings []*model.Finding, s Summary) *Report {
 	s.BySeverity = countBy(findings, func(f *model.Finding) string { return string(f.Severity) })
 	s.ByKind = countBy(findings, func(f *model.Finding) string { return string(f.Kind) })
@@ -442,7 +509,7 @@ func countBy(fs []*model.Finding, key func(*model.Finding) string) map[string]in
 	return out
 }
 
-// WriteJSON 输出 JSON 报告, 供 CI 流水线和安全平台消费。
+// WriteJSON writes the JSON report, for CI pipelines and security platforms to consume.
 func (r *Report) WriteJSON(path string) error {
 	if err := ensureDir(path); err != nil {
 		return err
@@ -455,8 +522,9 @@ func (r *Report) WriteJSON(path string) error {
 
 	enc := json.NewEncoder(f)
 	enc.SetIndent("", "  ")
-	// 报告里含有 payload 原文, 关掉 HTML 转义才能保持可读,
-	// 同时也保证复制出来的 payload 可以直接用来复现。
+	// The report carries payloads verbatim, so HTML escaping has to be off for them to stay
+	// readable, and it also guarantees that a payload copied out can be used to reproduce the
+	// finding directly.
 	enc.SetEscapeHTML(false)
 	return enc.Encode(r)
 }
@@ -469,7 +537,7 @@ func ensureDir(path string) error {
 	return os.MkdirAll(dir, 0o755)
 }
 
-// HasBlocking 判断是否存在达到给定级别的漏洞, 用于 CI 卡门禁。
+// HasBlocking judges whether a vulnerability at or above the given severity exists, for gating CI.
 func (r *Report) HasBlocking(min model.Severity) bool {
 	rank := map[model.Severity]int{
 		model.SevCritical: 0, model.SevHigh: 1, model.SevMedium: 2,
@@ -487,15 +555,15 @@ func (r *Report) HasBlocking(min model.Severity) bool {
 	return false
 }
 
-// WriteText 把结果以紧凑的文本形式写到终端。
+// WriteText writes the results to the terminal in compact text form.
 func (r *Report) WriteText(w io.Writer) {
-	fmt.Fprintf(w, "\n扫描完成, 耗时 %s\n", r.Duration)
-	fmt.Fprintf(w, "  请求总数 %d  页面 %d  端点 %d  注入点 %d\n",
+	fmt.Fprintf(w, "\nscan complete, took %s\n", r.Duration)
+	fmt.Fprintf(w, "  total requests %d  pages %d  endpoints %d  injection points %d\n",
 		r.Summary.Requests, r.Summary.Pages, r.Summary.Endpoints, r.Summary.InjectionPoints)
 	if len(r.Techs) > 0 {
-		fmt.Fprintf(w, "  识别到的技术: %s\n", strings.Join(SortedKeys2(r.Techs), ", "))
+		fmt.Fprintf(w, "  identified technologies: %s\n", strings.Join(SortedKeys2(r.Techs), ", "))
 	}
-	fmt.Fprintf(w, "  存在回显 %d 个, 其中防护有效 %d 个; 发出 payload %d 条, 浏览器验证 %d 次\n",
+	fmt.Fprintf(w, "  %d reflections exist, of which protection holds on %d; %d payloads sent, %d browser verifications\n",
 		r.Summary.ReflectedPoints, r.Summary.ProtectedPoints,
 		r.Summary.PayloadsSent, r.Summary.BrowserChecks)
 
@@ -510,18 +578,19 @@ func (r *Report) WriteText(w io.Writer) {
 	if len(r.Findings) == 0 {
 		if r.Trustworthy() {
 			if note != "" {
-				// 撞过限速但缺口不大: 结论仍然可信, 只是不能印一句干巴巴的「未发现」。
-				fmt.Fprintf(w, "\n未发现 XSS 漏洞 (被限速、没能判断的部分除外, 见上面的说明)。\n")
+				// Rate limiting was hit but the gap is not large: the conclusion is still
+				// trustworthy, it just cannot print a bare "No XSS vulnerabilities found".
+				fmt.Fprintf(w, "\nNo XSS vulnerabilities found (except the rate limited and inconclusive parts, see the notes above).\n")
 			} else {
-				fmt.Fprintf(w, "\n未发现 XSS 漏洞。\n")
+				fmt.Fprintf(w, "\nNo XSS vulnerabilities found.\n")
 			}
 		} else {
-			fmt.Fprintf(w, "\n没有得到有效结果。上面的问题不解决, 这次扫描说明不了任何事情。\n")
+			fmt.Fprintf(w, "\nno usable result. Until the problems above are fixed, this scan proves nothing.\n")
 		}
 		return
 	}
 
-	fmt.Fprintf(w, "\n共发现 %d 个漏洞:", len(r.Findings))
+	fmt.Fprintf(w, "\n%d vulnerabilities found in all:", len(r.Findings))
 	for _, sev := range []model.Severity{model.SevCritical, model.SevHigh, model.SevMedium, model.SevLow} {
 		if n := r.Summary.BySeverity[string(sev)]; n > 0 {
 			fmt.Fprintf(w, "  %s %d", severityLabel(sev), n)
@@ -531,48 +600,50 @@ func (r *Report) WriteText(w io.Writer) {
 
 	for i, f := range r.Findings {
 		fmt.Fprintf(w, "\n%d. [%s / %s] %s\n", i+1, severityLabel(f.Severity), kindLabel(f.Kind), f.URL)
-		fmt.Fprintf(w, "   参数: %s (%s)   上下文: %s   置信度: %s\n",
+		fmt.Fprintf(w, "   parameter: %s (%s)   context: %s   confidence: %s\n",
 			f.Param, locationLabel(f.Location), contextLabel(f.Context), confidenceLabel(f.Confidence))
 		if f.TriggerURL != "" && f.TriggerURL != f.URL {
-			fmt.Fprintf(w, "   触发页面: %s\n", f.TriggerURL)
+			fmt.Fprintf(w, "   trigger page: %s\n", f.TriggerURL)
 		}
 
-		// 跨主机重定向必须写出来。
+		// A cross-host redirect has to be written out.
 		//
-		// 上面那行地址是我们请求的, 而目标可能 301 到别的站点, 数据流是在
-		// 那边观测到的。不写清楚的话, 照着这份报告提赏金会提错项目 ——
-		// 实测 blogs.bing.com 的一篇文章就 301 到了 azure.microsoft.com。
+		// The URL on the line above is the one we requested, while the target may 301 to another
+		// site, and that is where the data flow was observed. Without spelling this out, filing a
+		// bounty from this report means filing it against the wrong project -- measured in practice,
+		// one article on blogs.bing.com 301s straight to azure.microsoft.com.
 		if f.FinalURL != "" {
-			fmt.Fprintf(w, "   注意: 该地址跳转到了另一个主机, 问题实际出在: %s\n", f.FinalURL)
+			fmt.Fprintf(w, "   Caution: this URL redirected to another host, the problem actually lies at: %s\n", f.FinalURL)
 		}
 		if f.DOMSink != "" {
-			fmt.Fprintf(w, "   数据流: %s -> %s\n", f.DOMSource, f.DOMSink)
+			fmt.Fprintf(w, "   data flow: %s -> %s\n", f.DOMSource, f.DOMSink)
 		}
 		if f.Kept != "" {
-			fmt.Fprintf(w, "   存活字符: %s\n", f.Kept)
+			fmt.Fprintf(w, "   chars kept: %s\n", f.Kept)
 		}
 		if f.Filtered != "" {
-			fmt.Fprintf(w, "   被过滤:   %s\n", f.Filtered)
+			fmt.Fprintf(w, "   filtered:   %s\n", f.Filtered)
 		}
 		if f.Payload != "" {
-			fmt.Fprintf(w, "   已验证载荷: %s\n", truncate(f.Payload, 120))
+			fmt.Fprintf(w, "   verified payload: %s\n", truncate(f.Payload, 120))
 		}
 		if len(f.Suggested) > 0 {
-			fmt.Fprintf(w, "   建议手工验证 (扫描器并未发送):\n")
+			fmt.Fprintf(w, "   verify by hand (the scanner did not send these):\n")
 			for _, sg := range f.Suggested {
 				fmt.Fprintf(w, "     %s\n", truncate(sg, 110))
 			}
 		}
 		if f.ProbeURL != "" {
-			fmt.Fprintf(w, "   探针地址: %s\n", truncate(f.ProbeURL, 160))
+			fmt.Fprintf(w, "   probe URL: %s\n", truncate(f.ProbeURL, 160))
 		}
-		fmt.Fprintf(w, "   修复: %s\n", f.Remediation)
+		fmt.Fprintf(w, "   fix: %s\n", f.Remediation)
 	}
 	fmt.Fprintln(w)
 }
 
-// truncate 按字节截断, 但不会把一个多字节字符从中间切开
-// (报告里的地址和错误文本含中文、IDN 主机名时, 从中间切会输出乱码字节)。
+// truncate clips by bytes, but never cuts a multi-byte character in half
+// (when a URL or an error message in the report contains Chinese or an IDN hostname, cutting in the
+// middle would emit garbage bytes).
 func truncate(s string, n int) string {
 	if len(s) <= n {
 		return s
@@ -586,25 +657,25 @@ func truncate(s string, n int) string {
 func severityLabel(s model.Severity) string {
 	switch s {
 	case model.SevCritical:
-		return "严重"
+		return "Critical"
 	case model.SevHigh:
-		return "高危"
+		return "High"
 	case model.SevMedium:
-		return "中危"
+		return "Medium"
 	case model.SevLow:
-		return "低危"
+		return "Low"
 	}
-	return "提示"
+	return "Info"
 }
 
 func kindLabel(k model.XSSKind) string {
 	switch k {
 	case model.KindReflected:
-		return "反射型"
+		return "Reflected"
 	case model.KindStored:
-		return "存储型"
+		return "Stored"
 	case model.KindDOM:
-		return "DOM 型"
+		return "DOM"
 	}
 	return string(k)
 }
@@ -612,34 +683,35 @@ func kindLabel(k model.XSSKind) string {
 func confidenceLabel(c model.Confidence) string {
 	switch c {
 	case model.ConfConfirmed:
-		return "已确认执行"
+		return "execution confirmed"
 	case model.ConfProbable:
-		return "很可能"
+		return "probable"
 	case model.ConfInjectable:
-		return "可注入 (未打载荷)"
+		return "injectable (no payload sent)"
 	case model.ConfPossible:
-		return "存疑"
+		return "possible"
 	}
 	return string(c)
 }
 
-// locationLabel 把参数位置翻成中文。
+// locationLabel gives the parameter location a readable display name.
 //
-// 原来是直接打印枚举值。对 query/path 还算看得懂, 但 DOM 型的源以前全落在
-// fragment 上, 报告里就会写着"参数 localStorage (fragment)" —— 自相矛盾,
-// localStorage 根本不在 URL 上。拿这种报告去提赏金, 评审第一眼就会
-// 怀疑提交者有没有搞清楚状况。
+// It used to print the enum value directly. For query/path that was still just about readable, but
+// every DOM-type source used to land on fragment, so the report would read "parameter localStorage
+// (fragment)" -- self-contradictory, localStorage is not on the URL at all. Take a report like that
+// to a bounty programme and the reviewer's very first thought is whether the submitter had
+// understood the situation.
 func locationLabel(l model.ParamLocation) string {
 	m := map[model.ParamLocation]string{
-		model.LocQuery:    "查询参数",
-		model.LocForm:     "表单字段",
-		model.LocJSON:     "JSON 字段",
-		model.LocMulti:    "multipart 字段",
-		model.LocHeader:   "请求头",
+		model.LocQuery:    "query parameter",
+		model.LocForm:     "form field",
+		model.LocJSON:     "JSON field",
+		model.LocMulti:    "multipart field",
+		model.LocHeader:   "request header",
 		model.LocCookie:   "Cookie",
-		model.LocPath:     "路径",
-		model.LocFragment: "URL 片段",
-		model.LocBrowser:  "浏览器端输入源",
+		model.LocPath:     "URL path",
+		model.LocFragment: "URL fragment",
+		model.LocBrowser:  "browser-side source",
 	}
 	if v, ok := m[l]; ok {
 		return v
@@ -649,24 +721,24 @@ func locationLabel(l model.ParamLocation) string {
 
 func contextLabel(c model.Context) string {
 	m := map[model.Context]string{
-		model.CtxHTMLText:      "HTML 文本",
-		model.CtxHTMLComment:   "HTML 注释",
-		model.CtxAttrDouble:    "双引号属性",
-		model.CtxAttrSingle:    "单引号属性",
-		model.CtxAttrUnquoted:  "无引号属性",
-		model.CtxAttrName:      "属性名",
-		model.CtxTagName:       "标签名",
-		model.CtxURLAttr:       "URL 属性",
-		model.CtxEventHandler:  "事件处理器",
-		model.CtxScriptString:  "脚本字符串",
-		model.CtxScriptTmpl:    "模板字符串",
-		model.CtxScriptRegex:   "正则字面量",
-		model.CtxScriptBlock:   "脚本代码块",
-		model.CtxScriptComment: "脚本注释",
-		model.CtxScriptData:    "脚本数据块 (不执行)",
-		model.CtxStyleBlock:    "样式块",
-		model.CtxRCDATA:        "原文区",
-		model.CtxUnknown:       "前端渲染",
+		model.CtxHTMLText:      "HTML text",
+		model.CtxHTMLComment:   "HTML comment",
+		model.CtxAttrDouble:    "double-quoted attribute",
+		model.CtxAttrSingle:    "single-quoted attribute",
+		model.CtxAttrUnquoted:  "unquoted attribute",
+		model.CtxAttrName:      "attribute name",
+		model.CtxTagName:       "tag name",
+		model.CtxURLAttr:       "URL attribute",
+		model.CtxEventHandler:  "event handler",
+		model.CtxScriptString:  "JS string",
+		model.CtxScriptTmpl:    "template literal",
+		model.CtxScriptRegex:   "regex literal",
+		model.CtxScriptBlock:   "script block",
+		model.CtxScriptComment: "script comment",
+		model.CtxScriptData:    "script data block (not executed)",
+		model.CtxStyleBlock:    "style block",
+		model.CtxRCDATA:        "RCDATA",
+		model.CtxUnknown:       "client-side render",
 	}
 	if v, ok := m[c]; ok {
 		return v
@@ -674,7 +746,7 @@ func contextLabel(c model.Context) string {
 	return string(c)
 }
 
-// SortedKeys 返回排序后的 map 键, 保证报告可复现。
+// SortedKeys returns the map keys sorted, so the report is reproducible.
 func SortedKeys(m map[string]int) []string {
 	out := make([]string, 0, len(m))
 	for k := range m {
@@ -684,85 +756,104 @@ func SortedKeys(m map[string]int) []string {
 	return out
 }
 
-// pageOnly 判断这次扫描是不是只抓到了入口: 页面不超过 1 个、没有一个带参数的端点。
+// pageOnly judges whether this scan fetched nothing but the entry: at most 1 page, and not one
+// endpoint with parameters.
 //
-// 路径段注入点不算"测过的面": 只要抓到一个页面, 路径段就会登记一个注入点 (默认开启),
-// 所以原来"注入点为 0"这个条件在默认配置下永远不成立 —— 入口 302 到单点登录、
-// 只抓到一个空跳转页的扫描照样走到"未发现 XSS 漏洞"。
+// A path-segment injection point is not "surface actually tested": as soon as one page is fetched
+// the path segment registers an injection point (on by default), so the old condition "zero
+// injection points" never held under the default configuration -- a scan whose entry 302s to single
+// sign-on and fetches one empty redirect page still walked all the way to "No XSS vulnerabilities
+// found".
 func (s Summary) pageOnly() bool {
 	return s.Pages <= 1 && s.Endpoints == 0
 }
 
-// entryOnly 判断这次扫描有没有真正看过站点: 只抓到入口 (pageOnly), 或者抓取到的响应里
-// 一个正常页面都没有 (Diagnostics.NoUsablePage: 全是站外跳转存根 / 被拦 / 失败)。
+// entryOnly judges whether this scan really looked at the site: only the entry was fetched
+// (pageOnly), or not a single normal page is among the fetched responses (Diagnostics.NoUsablePage:
+// all off-site redirect stubs / blocked / failed).
 //
-// 第二种不看页数和端点数: 入口地址带查询串、302 到站外时存根页也会登记一个带参数的端点
-// (页面 1、端点 1), 一堆页面全是跳去同一个单点登录的存根时页面数也不止 1 ——
-// 只数页面和端点, 这两种形态都会以"未发现 XSS 漏洞"收尾 (复审实测)。
+// The second case ignores the page and endpoint counts: when the entry URL carries a query string
+// and 302s off-site, the stub page registers an endpoint with parameters as well (1 page, 1
+// endpoint), and when a heap of pages are all stubs redirecting to the same single sign-on the page
+// count is more than 1 too -- counting pages and endpoints alone, both shapes would end with
+// "No XSS vulnerabilities found" (verified on review).
 func (s Summary) entryOnly() bool {
 	return s.pageOnly() || s.Diagnostics.NoUsablePage()
 }
 
-// Trustworthy 判断这次扫描的结论是否可信。
+// Trustworthy judges whether this scan's conclusion can be trusted.
 //
-// 不可信的情况下绝不能说"未发现漏洞" —— 这句话会被理解成"目标是安全的",
-// 而真实情况是扫描器压根没能好好看一眼。给出虚假的安全结论,
-// 比直接报错要危险得多: 报错至少会让人去查, 假的安全结论不会。
+// When it cannot, "no vulnerabilities found" must never be said -- that sentence is read as "the
+// target is safe", when the truth is that the scanner never managed a proper look at all. Handing
+// out a false verdict of safety is far more dangerous than erroring out: an error at least makes
+// someone go and check, a false verdict of safety does not.
 //
-// 只抓到入口页、没有任何带参数端点的扫描同样不可信 (见 entryOnly), 抓到的响应里
-// 一个正常页面都没有的扫描也一样 (它的账目会随报告一起带上, 见 Summary.Diagnostics)。
-// 调用方只有 WriteText 和 HTML 报告模板, 都只用它决定最后一句话怎么说, 不影响退出码
-// (退出码只看 --fail-on 和 HasBlocking): 用退出码做门禁的脚本行为不变,
-// 变的只是文本 / HTML 报告的最后一句话, 以及 JSON 在这类扫描里多带一项 diagnostics。
+// A scan that fetched only the entry page and has no endpoint with parameters is equally
+// untrustworthy (see entryOnly), and so is a scan with not a single normal page among the fetched
+// responses (its ledger travels with the report, see Summary.Diagnostics).
+// The only callers are WriteText and the HTML report template, and both use it only to decide how
+// the closing sentence reads; it does not affect the exit code (the exit code looks only at
+// --fail-on and HasBlocking): a script gating on the exit code behaves exactly as before, what
+// changes is only the closing sentence of the text / HTML report, plus the one extra diagnostics
+// item the JSON carries for scans of this kind.
 func (r *Report) Trustworthy() bool {
 	s := r.Summary
 	return s.Blocked == 0 && s.Pages > 0 && s.InjectionPoints > 0 && !s.entryOnly() && !s.rateLimitLarge()
 }
 
-// Warning 返回需要提醒使用者的问题, 没有问题时返回空串。
+// Warning returns the problems the user needs to be alerted to, and an empty string when there is no
+// problem.
 func (r *Report) Warning() string {
 	s := r.Summary
 	switch {
 	case s.Pages == 0 && s.Coverage.RateLimitNotable() && s.Coverage.RateLimitedRequests > 0 &&
 		(s.Blocked == 0 || s.rateLimitDominates()):
-		// 一个页面都没取到、而且目标在限速 (HTTP 429): 原因是限速, 不是目标不可达, 也不是被防护设备盯上了 ——
-		// 别把使用者引到错的方向。又短又没标题的 429 也会被判成「被拦」, 所以这一条排在「被拦」前面。
-		return "扫描未能进行: 一个页面都没取到, 目标在限速 (HTTP 429), 不是目标不可达。\n" + s.Coverage.RateLimitText()
+		// Not a single page was fetched and the target is rate limiting (HTTP 429): the cause is the
+		// rate limiting, not an unreachable target and not the target's WAF taking notice -- do not
+		// point the user in the wrong direction. A 429 that is short and has no title is judged
+		// "blocked" as well, so this case comes before the "blocked" one.
+		return "the scan could not proceed: not a single page was fetched, the target is rate limiting (HTTP 429), the target is not unreachable.\n" + s.Coverage.RateLimitText()
 	case s.Blocked > 0 && s.Pages == 0:
-		return fmt.Sprintf("扫描未能进行: %d 个请求被目标的防护设备拦截, 一个页面都没抓到。\n"+
-			"  这不是『目标很安全』, 而是『扫描器没被放进门』。\n"+
-			"  可尝试: 降低速率 --rate 2, 补充有效登录态 --cookie, 或改从被允许的来源 IP 发起。", s.Blocked)
+		return fmt.Sprintf("the scan could not proceed: %d requests were blocked by the WAF, not a single page was fetched.\n"+
+			"  this is not \"the target is safe\", it is \"the scanner was never let in\".\n"+
+			"  try: lower the rate --rate 2, supply a valid session --cookie, or send from an allowed source IP instead.", s.Blocked)
 	case s.Blocked > 0:
-		return fmt.Sprintf("注意: %d 个请求被目标的防护设备拦截, 被拦的部分等于没有扫描。\n"+
-			"  本次结果只覆盖了能正常访问的部分, 不能据此认为其余部分没有问题。", s.Blocked)
+		return fmt.Sprintf("Caution: %d requests were blocked by the WAF, the blocked part was not scanned.\n"+
+			"  this result covers only the part that could be reached normally, and is no basis for concluding that the rest has no problem.", s.Blocked)
 	case s.Pages == 0:
-		return "扫描未能进行: 一个页面都没抓到。请确认目标可达, 以及作用域配置是否正确。" + noPageCause(s.Diagnostics)
+		return "the scan could not proceed: not a single page was fetched. Check that the target is reachable and that the scope is configured correctly." + noPageCause(s.Diagnostics)
 	case s.rateLimitLarge():
-		// 因目标限速没看到的部分占比大 (见 rateLimitLarge): 单独点出来, 并且 Trustworthy 为假。
+		// The share that went unseen because of the target's rate limiting is large (see
+		// rateLimitLarge): name it on its own, and Trustworthy is false.
 		return s.Coverage.RateLimitText()
 	case s.entryOnly():
 		return s.entryOnlyWarning()
 	case s.InjectionPoints == 0:
-		return fmt.Sprintf("注意: 抓到了 %d 个页面, 但没有发现任何可注入的参数。\n"+
-			"  目标可能是纯静态站点, 也可能入口藏在前端脚本里爬虫没能发现。\n"+
-			"  可尝试: 提高深度 --depth 5, 或用 --url-file 直接喂入已知的 URL 列表。", s.Pages)
+		return fmt.Sprintf("Caution: %d pages were fetched, but no injectable parameter was found.\n"+
+			"  the target may be a purely static site, or its entry points may be hidden in front-end scripts the crawler could not find.\n"+
+			"  try: raise the depth --depth 5, or feed a known URL list in directly with --url-file.", s.Pages)
 	}
 	return ""
 }
 
-// entryOnlyWarning 是 entryOnly 的扫描该说的话。
+// entryOnlyWarning is what an entryOnly scan should say.
 func (s Summary) entryOnlyWarning() string {
 	d := s.Diagnostics
 	if !s.pageOnly() {
-		// 页面不止一个 / 有带参数的端点, 却一个正常页面都没拿到 (走到这里就是 NoUsablePage)。
+		// More than one page / an endpoint with parameters, and yet not a single normal page was
+		// obtained (reaching here means NoUsablePage).
 		return s.noUsablePageWarning()
 	}
-	// 只抓到入口页、一条带参数的链接都没引出来。几种形态要分开说, 按证据的硬度排:
-	// 入口被跳走 (单点登录 / 站外域名) 或返回错误, 扫描根本没进站点;
-	// 扫描被中断 / 请求预算用尽, 没来得及往下走;
-	// 被页数 / 深度上限截断;
-	// 最后才是接口主机——根目录空白, 真正的接口一个都没链出去。
-	// 这跟"扫了一圈没找到参数"是两回事, 否则使用者会以为提高深度就能解决。
+	// Only the entry page was fetched and it led to not one link with parameters. The several shapes
+	// have to be said apart, ordered by how hard the evidence is:
+	// the entry was redirected away (single sign-on / an off-site domain) or returned an error, so
+	// the scan never entered the site;
+	// the scan was interrupted / the request budget ran out, so it never got any further;
+	// it was truncated by the page / depth cap;
+	// and only last comes the API host -- a blank root that links out to not one of its real
+	// endpoints.
+	// That is a different thing from "it crawled around and found no parameter"; conflating them
+	// would make the user think raising the depth would fix it.
 	if msg := entryCause(d); msg != "" {
 		return msg
 	}
@@ -770,34 +861,39 @@ func (s Summary) entryOnlyWarning() string {
 		return msg
 	}
 	if c := s.Coverage; c != nil && (c.PagesCapped > 0 || c.DepthCapped > 0) {
-		return "注意: 抓取在入口页就被上限截断了, 结论只覆盖了入口这一页。\n" +
-			"  按覆盖说明里的提示调大对应的上限 (--max-pages / --depth) 再扫。"
+		return "Caution: the crawl was truncated by a cap at the entry page, the conclusion covers only that one page.\n" +
+			"  follow the hints in the coverage notice, raise the matching cap (--max-pages / --depth) and scan again."
 	}
-	return "注意: 只抓到入口页, 一条链接都没引出来, 也没有任何带参数的端点。\n" +
-		"  这是纯接口主机的典型形态 —— 根目录不返回内容, 接口由别处的前端调用,\n" +
-		"  自身不对外链出任何东西, 历史归档里也留不下足迹。加大深度没有用。\n" +
-		"  可尝试: --url-file 直接喂入已知的接口地址; 或加 --scope \"*.主域\",\n" +
-		"  把调用它的兄弟子域一并纳入, 从那些站点的前端脚本里挖出接口路径。"
+	return "Caution: only the entry page was fetched, it led to no link at all and to no endpoint with parameters.\n" +
+		"  this is the classic shape of an API-only host -- the root returns nothing, the endpoints are called by a front end elsewhere,\n" +
+		"  it links out to nothing itself, and leaves no footprint in the archives either. a larger depth will not help.\n" +
+		"  try: feed known API URLs in directly with --url-file; or add --scope \"*.apex-domain\",\n" +
+		"  to bring in the sibling subdomains that call it, and mine the API paths out of those sites' front-end scripts."
 }
 
-// stoppedCause: 扫描是被中断或被请求预算截断的 (而不是自然走完只剩入口页) 时返回说明, 否则返回空串。
+// stoppedCause: returns an explanation when the scan was interrupted or truncated by the request
+// budget (rather than running to its natural end with only the entry page left); otherwise it
+// returns an empty string.
 //
-// 被中断的扫描里排在队列里的地址和预算用尽都有账可查 (LeftoverAtStop / BudgetExhausted),
-// 这时再说"纯接口主机 / 加大深度没有用"就是错的 —— 该做的是让它跑完、或调大 --max-requests。
+// An interrupted scan has a ledger for both the queued URLs and the exhausted budget
+// (LeftoverAtStop / BudgetExhausted), and saying "API-only host / a larger depth will not help" at
+// that point is simply wrong -- what is called for is letting it run to the end, or raising
+// --max-requests.
 func (s Summary) stoppedCause() string {
 	var parts []string
 	if c := s.Diagnostics; c != nil && c.Crawl != nil && (c.Crawl.LeftoverAtStop > 0 || c.Crawl.LeftoverSeeds > 0) {
-		parts = append(parts, fmt.Sprintf("注意: 扫描在入口页之后就被中断了, 还有 %d 个已发现的地址排在队列里没来得及抓取,\n"+
-			"  结论只覆盖了入口这一页。这不是『站点没有问题』, 让扫描跑完再看。", c.Crawl.LeftoverAtStop))
+		parts = append(parts, fmt.Sprintf("Caution: the scan was interrupted right after the entry page, %d discovered URLs were still queued and never fetched,\n"+
+			"  the conclusion covers only that one entry page. this is not \"the site is fine\", let the scan run to the end before reading it.", c.Crawl.LeftoverAtStop))
 	}
 	if s.Coverage != nil && s.Coverage.BudgetExhausted {
-		parts = append(parts, "注意: 请求预算 (--max-requests) 已用尽, 扫描很可能是在入口页附近被它截断的,\n"+
-			"  结论只覆盖了入口这一页。这不是『站点没有问题』, 调大 --max-requests 重新扫描。")
+		parts = append(parts, "Caution: the request budget (--max-requests) is exhausted, and the scan was most likely truncated by it near the entry page,\n"+
+			"  the conclusion covers only that one entry page. this is not \"the site is fine\", raise --max-requests and scan again.")
 	}
 	return strings.Join(parts, "\n")
 }
 
-// noUsablePageWarning: 抓到了页面 (甚至登记了端点), 但抓取到的响应全是站外跳转存根 / 被拦 / 失败。
+// noUsablePageWarning: pages were fetched (endpoints were even registered), but every response the
+// crawl got was an off-site redirect stub / blocked / failed.
 func (s Summary) noUsablePageWarning() string {
 	d := s.Diagnostics
 	var mix []string
@@ -805,22 +901,22 @@ func (s Summary) noUsablePageWarning() string {
 		if st.Count <= 0 {
 			continue
 		}
-		name := "被防护设备拦截"
+		name := "blocked by the WAF"
 		if st.Bucket == bucketOffsiteRedirect {
-			name = "跳转到站外"
+			name = "off-site redirect"
 		}
-		mix = append(mix, fmt.Sprintf("%s %d 次", name, st.Count))
+		mix = append(mix, fmt.Sprintf("%s %d times", name, st.Count))
 	}
 	if d.Fetch.Failures > 0 {
-		mix = append(mix, fmt.Sprintf("没有拿到响应 %d 次", d.Fetch.Failures))
+		mix = append(mix, fmt.Sprintf("got no response %d times", d.Fetch.Failures))
 	}
-	msg := fmt.Sprintf("注意: 抓到的 %d 个页面里没有一个是站点的正常页面 (%s), 扫描没有真正进入站点。\n"+
-		"  这不是『站点没有问题』, 而是扫描器没能进去 —— 站点里的页面一个都没扫过。",
+	msg := fmt.Sprintf("Caution: of the %d pages fetched, not one was a normal page of the site (%s); the scan never got inside.\n"+
+		"  this is not \"the site is fine\", the scanner could not get in -- not a single page inside the site was ever scanned.",
 		s.Pages, strings.Join(mix, ", "))
 	for _, e := range d.Entry {
 		if e.Redirect != "" {
-			msg += fmt.Sprintf("\n  入口 %d -> %s (超出作用域)。如果 %s 在授权范围内, 加 --scope \"%s\" 重新扫描; 若是单点登录, 还需要提供登录态 --cookie。\n"+
-				"  (入口: %s)", e.Status, e.Redirect, e.Redirect, e.Redirect, truncate(e.URL, 120))
+			msg += fmt.Sprintf("\n  entry %d -> %s (out of scope). if %s is within the authorised scope, add --scope \"%s\" and scan again; if it is single sign-on, a valid session is needed too, --cookie.\n"+
+				"  (entry: %s)", e.Status, e.Redirect, e.Redirect, e.Redirect, truncate(e.URL, 120))
 			break
 		}
 	}
@@ -830,58 +926,62 @@ func (s Summary) noUsablePageWarning() string {
 	return msg
 }
 
-// errClassLabel 是失败原因类别的中文名, 括号里留英文类别名方便对照 JSON。
+// errClassLabel is the display name of a failure cause class, keeping the English class name in
+// parentheses so it can be matched against the JSON.
 func errClassLabel(c string) string {
 	switch c {
 	case ErrClassDNS:
-		return "域名解析失败 (dns)"
+		return "domain resolution failed (dns)"
 	case ErrClassRefused:
-		return "连接被拒绝 (refused)"
+		return "connection refused (refused)"
 	case ErrClassReset:
-		return "连接被对方重置 (reset)"
+		return "connection reset by peer (reset)"
 	case ErrClassTimeout:
-		return "连接或响应超时 (timeout)"
+		return "connect or response timeout (timeout)"
 	case ErrClassTLS:
-		return "TLS 握手失败 (tls)"
+		return "TLS handshake failed (tls)"
 	case ErrClassBudget:
-		return "请求预算已用尽 (budget)"
+		return "the request budget is exhausted (budget)"
 	case ErrClassSkippedScope:
-		return "入口地址不在作用域内 (skipped_scope)"
+		return "the entry URL is outside the scope (skipped_scope)"
 	case ErrClassSkippedDangerous:
-		return "入口地址命中了破坏性操作关键字 (skipped_dangerous)"
+		return "the entry URL matched a destructive-action keyword (skipped_dangerous)"
 	}
-	return "其他网络错误 (other)"
+	return "other network error (other)"
 }
 
-// errClassAdvice 给每类失败一句下一步该做什么。
+// errClassAdvice gives each class of failure one sentence on what to do next.
 func errClassAdvice(c string) string {
 	switch c {
 	case ErrClassDNS:
-		return "确认域名拼写, 以及这台机器的 DNS / 代理能解析它。"
+		return "check the spelling of the domain, and that this machine's DNS / proxy can resolve it."
 	case ErrClassRefused:
-		return "端口没开或被防火墙拒绝, 确认协议 (http / https) 和端口写对了。"
+		return "the port is not open or the firewall refused it; check that the protocol (http / https) and the port are written correctly."
 	case ErrClassReset, ErrClassTimeout:
-		return "目标或它前面的防护设备断开了连接 / 没有响应, 可降低速率 --rate 2, 并确认来源 IP 没有被限制。"
+		return "the target, or the WAF in front of it, dropped the connection / did not respond; you can lower the rate --rate 2, and check that the source IP is not restricted."
 	case ErrClassTLS:
-		return "确认该端口说的是 https 还是 http。"
+		return "check whether that port speaks https or http."
 	case ErrClassBudget:
-		return "请求预算在抓取前就用完了, 调大 --max-requests。"
+		return "the request budget ran out before the crawl even began; raise --max-requests."
 	case ErrClassSkippedScope:
-		return "检查 --scope / --exclude / --include 有没有把入口自己排除在外。"
+		return "check whether --scope / --exclude / --include have excluded the entry itself."
 	case ErrClassSkippedDangerous:
-		return "入口路径或查询串里带登出 / 删除一类的关键字, 按只读约定不会访问。"
+		return "the entry path or query string carries a keyword of the logout / delete kind, and is not visited under the read-only rule."
 	}
 	return ""
 }
 
-// noPageCause 在 0 页扫描里点出抓取失败的主要原因 (有账目时), 没有可说的返回空串。
+// noPageCause names the main cause of the fetch failures in a 0-page scan (when there is a ledger),
+// and returns an empty string when there is nothing to say.
 func noPageCause(d *Diagnostics) string {
 	if d == nil {
 		return ""
 	}
-	// "入口被挡在门外所以一个请求都没发"只在所有入口都被挡下时才成立。只要有一个入口真的发出过请求
-	// (有失败原因、有状态码、被拦), 主要原因就该看抓取失败 —— 目标拒绝连接时,
-	// 夹在 --url-file 里的几个站外种子不能抢了这个结论 (复审实测)。
+	// "the entry was blocked at the door so no request was sent" holds only when every entry was
+	// blocked. As soon as one entry really did send a request (it has a failure cause, a status code,
+	// or was blocked), the main cause should be read from the fetch failures -- when the target
+	// refuses connections, a few off-site seeds tucked into --url-file must not steal that
+	// conclusion (verified on review).
 	var skipped *EntryOutcome
 	fetched := false
 	for i := range d.Entry {
@@ -895,15 +995,15 @@ func noPageCause(d *Diagnostics) string {
 		fetched = true
 	}
 	if skipped != nil && !fetched {
-		return "\n  原因: " + errClassLabel(skipped.Class) + ", 所以一个请求都没发。\n  " + errClassAdvice(skipped.Class)
+		return "\n  cause: " + errClassLabel(skipped.Class) + ", so no request was sent.\n  " + errClassAdvice(skipped.Class)
 	}
 	if d.Fetch == nil || len(d.Fetch.Errors) == 0 {
 		return ""
 	}
 	top := d.Fetch.Errors[0]
-	msg := fmt.Sprintf("\n  主要原因: %s, 共 %d 次", errClassLabel(top.Class), top.Count)
+	msg := fmt.Sprintf("\n  main cause: %s, %d times in all", errClassLabel(top.Class), top.Count)
 	if top.Example != "" {
-		msg += "; 例如: " + truncate(top.Example, 160)
+		msg += "; e.g. " + truncate(top.Example, 160)
 	}
 	if a := errClassAdvice(top.Class); a != "" {
 		msg += "\n  " + a
@@ -911,45 +1011,47 @@ func noPageCause(d *Diagnostics) string {
 	return msg
 }
 
-// entryCause 在"只抓到入口页"的扫描里说明入口落到了哪里, 没有可说的返回空串。
+// entryCause explains where the entry landed in a scan that "fetched only the entry page", and
+// returns an empty string when there is nothing to say.
 func entryCause(d *Diagnostics) string {
 	if d == nil || len(d.Entry) == 0 {
 		return ""
 	}
 	for _, e := range d.Entry {
 		if e.Redirect != "" {
-			return fmt.Sprintf("注意: 入口 %d -> %s (超出作用域), 扫描没有进入站点, 只看到了一个跳转页。\n"+
-				"  这不是『站点没有问题』, 而是扫描器没能进去 —— 站点里的页面一个都没扫过。\n"+
-				"  如果 %s 在授权范围内, 加 --scope \"%s\" 重新扫描; 若是单点登录, 还需要提供登录态 --cookie。\n"+
-				"  (入口: %s)", e.Status, e.Redirect, e.Redirect, e.Redirect, truncate(e.URL, 120))
+			return fmt.Sprintf("Caution: entry %d -> %s (out of scope), the scan did not enter the site, it only saw a redirect stub.\n"+
+				"  this is not \"the site is fine\", the scanner could not get in -- not a single page inside the site was ever scanned.\n"+
+				"  if %s is within the authorised scope, add --scope \"%s\" and scan again; if it is single sign-on, a valid session is needed too, --cookie.\n"+
+				"  (entry: %s)", e.Status, e.Redirect, e.Redirect, e.Redirect, truncate(e.URL, 120))
 		}
 	}
 	for _, e := range d.Entry {
 		if (e.Status == 401 || e.Status == 403) && !e.Blocked {
-			// 401 / 403 多半不是地址写错: 要么需要登录态, 要么被机器人防护 / WAF 按来源挡了
-			// (没被识别为拦截页的那种)。只劝"确认地址"会把人引到错的方向。
-			return fmt.Sprintf("注意: 入口返回 HTTP %d (拒绝访问), 没有可抓取的内容, 扫描只看到了这一页。\n"+
-				"  这不是『站点没有问题』。常见原因: 需要登录 —— 提供有效登录态 --cookie / --header; 或被机器人防护 / WAF 按来源或指纹挡了 ——\n"+
-				"  降低速率 --rate 2、换被允许的来源 IP; 也可能是入口地址本身写错了。\n"+
-				"  (入口: %s)", e.Status, truncate(e.URL, 120))
+			// A 401 / 403 is usually not a mistyped URL: either a session is required, or bot
+			// protection / a WAF blocked it by source (the kind that is not recognised as a block
+			// page). Advising only "check the URL" would point people in the wrong direction.
+			return fmt.Sprintf("Caution: the entry returned HTTP %d (access denied), nothing to crawl, the scan only saw this one page.\n"+
+				"  this is not \"the site is fine\". Usual causes: login required -- supply a valid session with --cookie / --header; or bot protection / a WAF blocked you by source or fingerprint --\n"+
+				"  lower the rate --rate 2, switch to an allowed source IP; or the entry URL itself may simply be wrong.\n"+
+				"  (entry: %s)", e.Status, truncate(e.URL, 120))
 		}
 		if e.Status >= 400 && !e.Blocked {
-			return fmt.Sprintf("注意: 入口返回 HTTP %d, 没有可抓取的内容, 扫描只看到了这一页错误页。\n"+
-				"  这不是『站点没有问题』。确认入口地址写对了, 或换一个能正常打开的页面作为起点 (--url-file 可以喂入多个)。\n"+
-				"  (入口: %s)", e.Status, truncate(e.URL, 120))
+			return fmt.Sprintf("Caution: the entry returned HTTP %d, nothing to crawl, the scan only saw this one error page.\n"+
+				"  this is not \"the site is fine\". Check that the entry URL is written correctly, or pick a page that opens normally as the starting point (--url-file can feed several).\n"+
+				"  (entry: %s)", e.Status, truncate(e.URL, 120))
 		}
 	}
 	for _, e := range d.Entry {
 		if e.Status >= 300 && e.Status < 400 {
-			return fmt.Sprintf("注意: 入口返回 %d 跳转, 没有跟进去, 扫描只看到了一个跳转页。\n"+
-				"  这不是『站点没有问题』。确认入口地址写对了, 或直接用跳转后的地址作为起点。\n"+
-				"  (入口: %s)", e.Status, truncate(e.URL, 120))
+			return fmt.Sprintf("Caution: the entry returned a %d redirect, which was not followed, the scan only saw a redirect stub.\n"+
+				"  this is not \"the site is fine\". Check that the entry URL is written correctly, or use the redirect target itself as the starting point.\n"+
+				"  (entry: %s)", e.Status, truncate(e.URL, 120))
 		}
 	}
 	return ""
 }
 
-// SortedKeys2 返回排序后的字符串 map 键, 保证报告可复现。
+// SortedKeys2 returns the keys of a string map sorted, so the report is reproducible.
 func SortedKeys2(m map[string]string) []string {
 	out := make([]string, 0, len(m))
 	for k := range m {

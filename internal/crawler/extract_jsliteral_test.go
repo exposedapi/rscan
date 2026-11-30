@@ -10,19 +10,22 @@ import (
 	"testing"
 )
 
-// 内联事件处理器和 javascript: 地址里的字面地址。
+// Literal URLs inside inline event handlers and javascript: URLs.
 //
-// 这一组是整体撤掉两个读取面之后的口径 (负责人的决定): 读取面只有 BASE 原有的一个 ——
-// on* 处理器里以 / 开头的站内字面路径, 最多 8 条。下面两类曾经加过, 复审证明它们会 GET 带删除 / 禁用 / 关闭
-// 语义的端点 (/admin/users/disable?id=5、/account/close?id=1), 而 IsDangerous 只有十几个英文关键词拦不住:
+// This group is the criterion after both read surfaces were withdrawn entirely (the owner's
+// decision): there is only the one read surface BASE always had -- a same-site literal path starting
+// with / inside an on* handler, at most 8 of them. The two kinds below were added once, and the
+// review proved they GET endpoints that carry delete / disable / close semantics
+// (/admin/users/disable?id=5, /account/close?id=1), which IsDangerous, with only a dozen or so
+// English keywords, cannot stop:
 //
-//	(a) href / action / formaction="javascript:..." 脚本体里的字面地址
-//	(b) on* 处理器里写完整地址 (https://host/p) 的写法
+//	(a) literal URLs inside the script body of href / action / formaction="javascript:..."
+//	(b) the spelling that writes a full URL (https://host/p) inside an on* handler
 //
-// 老 ASP / PHP / JSP 站点不带斜杠的相对写法 (location.href='list.asp?cat=1') 同样不读,
-// 见 TestRelativeHandlerLiteralsAreNotRead。
+// The slash-less relative spelling of old ASP / PHP / JSP sites (location.href='list.asp?cat=1') is
+// not read either, see TestRelativeHandlerLiteralsAreNotRead.
 
-// (a)(b) 两类和不带斜杠的写法一条链接都不产出。
+// Neither of kinds (a) and (b), nor the slash-less spelling, yields a single link.
 func TestRemovedSurfacesYieldNoLinks(t *testing.T) {
 	cases := []struct{ name, html string }{
 		{"javascript-href-rooted", `<a href="javascript:openDetail('/detail.jsp?id=5')">x</a>`},
@@ -40,35 +43,39 @@ func TestRemovedSurfacesYieldNoLinks(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			links := linksOf(t, "https://ex.com/dir/page.html", "<html><body>"+c.html+"</body></html>")
 			for _, l := range links {
-				// /f-ok 是 formaction 用例里那个普通表单自己的 action, 不是被撤掉的读取面产出的
+				// /f-ok is the ordinary form's own action in the formaction case, it is not produced by
+				// a withdrawn read surface
 				if strings.HasSuffix(l, "/f-ok") {
 					continue
 				}
-				t.Errorf("已撤掉的读取面不该产出 %s", l)
+				t.Errorf("a withdrawn read surface should not yield %s", l)
 			}
 		})
 	}
 }
 
-// 对照: BASE 原有的读取面 (on* 处理器里以 / 开头的站内路径, 含 // 开头的协议相对写法被同一条正则吃进来) 不受影响。
+// control: the read surface BASE always had (a same-site path starting with / inside an on* handler,
+// including the protocol-relative spelling starting with // which the same regex takes in) is
+// unaffected.
 func TestRootedHandlerLiteralsStillReadAfterRemoval(t *testing.T) {
 	cases := []struct{ name, html, want string }{
 		{"handler-rooted", `<div onclick="window.open('/rooted/p?z=1')">x</div>`, "https://ex.com/rooted/p?z=1"},
 		{"handler-rooted-location", `<div onclick="location='/sub/page.jsp?a=1'">x</div>`, "https://ex.com/sub/page.jsp?a=1"},
-		// 协议相对写法在 BASE 里就是被 jsPathRe 当成 /ex.com/pr/p 读进来的 (斜杠在字符集里), 一字不差地保持
+		// In BASE the protocol-relative spelling is read by jsPathRe as /ex.com/pr/p (the slash is in the
+		// character class), kept word for word
 		{"handler-protocol-relative", `<div onclick="window.open('//ex.com/pr/p?z=1')">x</div>`, "https://ex.com/pr/p?z=1"},
-		// confirm 之后的 rooted 字面量 BASE 也读 —— 不收紧也不放宽
+		// BASE reads a rooted literal that follows a confirm too -- neither tightened nor loosened
 		{"handler-rooted-after-confirm", `<a href="#" onclick="if(confirm('sure')){location.href='/admin/users/disable4?id=5'}">x</a>`, "https://ex.com/admin/users/disable4?id=5"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			links := linksOf(t, "https://ex.com/dir/page.html", "<html><body>"+c.html+"</body></html>")
 			if !hasLink(links, c.want) {
-				t.Errorf("缺少 %s, Links=%v", c.want, links)
+				t.Errorf("missing %s, Links=%v", c.want, links)
 			}
 			for _, l := range links {
 				if strings.Contains(l, "javascript") || strings.Contains(l, "%20") && strings.Contains(l, "(") {
-					t.Errorf("伪协议或脚本片段被当成了地址: %s", l)
+					t.Errorf("a pseudo-protocol or a script fragment was taken for a URL: %s", l)
 				}
 			}
 		})
@@ -80,8 +87,9 @@ func linksOfBase(t *testing.T, base, body string) []string {
 	return linksOf(t, base, body)
 }
 
-// 不该产出的: 没有跳转动作的调用 (showTab('tab1.html'))、静态资源扩展名、纯 void/分号、
-// 没有扩展名的字面量、不是字面量的拼接。
+// What must not be yielded: a call with no navigation action (showTab('tab1.html')), a static asset
+// extension, a bare void/semicolon, a literal with no extension, and a concatenation that is not a
+// literal.
 func TestJavascriptLiteralNegatives(t *testing.T) {
 	body := `<html><body>
 <a href="javascript:void(0)" onclick="showTab('tab1.html')">t</a>
@@ -96,11 +104,12 @@ func TestJavascriptLiteralNegatives(t *testing.T) {
 <div onclick="alert('list.asp?cat=1')"></div>
 </body></html>`
 	for _, l := range linksOf(t, "https://ex.com/dir/page.html", body) {
-		t.Errorf("不该收却收了: %s", l)
+		t.Errorf("should not have been accepted but was: %s", l)
 	}
 }
 
-// 每个属性的产出有上限: 站内路径 8 条 (BASE 原样); 完整写法的地址不再读, 一条也没有。
+// Every attribute has a cap on what it yields: 8 same-site paths (BASE verbatim); full-form URLs are
+// no longer read, so there are none at all.
 func TestJavascriptLiteralCapsPerAttribute(t *testing.T) {
 	var abs, root []string
 	for i := 0; i < 12; i++ {
@@ -124,15 +133,17 @@ func TestJavascriptLiteralCapsPerAttribute(t *testing.T) {
 			prefix, want = "https://ex.com/abs/", 0
 		}
 		if n := count(links, prefix); n != want {
-			t.Errorf("%s: 单个属性应当恰好产出 %d 条, 实际 %d: %v", name, want, n, links)
+			t.Errorf("%s: a single attribute should yield exactly %d, got %d: %v", name, want, n, links)
 		}
 	}
 }
 
-// 抓取层 (复审的夹具): 已撤掉的读取面产出的端点一个请求都不发; BASE 原有的 rooted 字面量照 BASE 请求。
+// Crawl layer (the review's fixture): not a single request is sent to an endpoint yielded by a
+// withdrawn read surface; a rooted literal BASE always had is requested just as BASE did.
 //
-// 页面: javascript: href / action 里的 disable? 与 close?, on* 里的完整地址 disable3, 以及两个 rooted 字面量
-// (disable2 普通、disable4 在 confirm 之后 —— BASE 对 rooted 字面量不看 confirm, 这里一字不差地保持)。
+// The page: disable? and close? inside a javascript: href / action, the full URL disable3 inside an
+// on*, and two rooted literals (disable2 plain, disable4 after a confirm -- BASE does not look at
+// confirm for a rooted literal, and that is kept word for word here).
 func TestRemovedSurfacesAreNeverRequested(t *testing.T) {
 	var mu sync.Mutex
 	var hits []string
@@ -170,17 +181,18 @@ func TestRemovedSurfacesAreNeverRequested(t *testing.T) {
 	}
 	for _, bad := range []string{"/admin/users/disable?id=5", "/admin/users/disable3?id=5", "/account/close?id=1"} {
 		if has(bad) {
-			t.Errorf("已撤掉的读取面产出的端点不该被请求: %s, 实际 %v", bad, hits)
+			t.Errorf("an endpoint yielded by a withdrawn read surface should not be requested: %s, got %v", bad, hits)
 		}
 	}
 	for _, want := range []string{"/admin/users/disable2?id=5", "/admin/users/disable4?id=5", "/ok-link?x=1"} {
 		if !has(want) {
-			t.Errorf("对照: BASE 原有读取面 / 普通链接应当照常请求 %s, 实际 %v", want, hits)
+			t.Errorf("control: the read surface BASE always had / an ordinary link should be requested as usual %s, got %v", want, hits)
 		}
 	}
 }
 
-// 抓取层: javascript: 地址一个都不请求 (也就没有"危险词放行"的问题); rooted 的 on* 字面量照常。
+// Crawl layer: not one javascript: URL is requested (so there is no "a dangerous word got through"
+// problem either); rooted on* literals go as usual.
 func TestJavascriptLiteralsGoThroughTheSameGates(t *testing.T) {
 	var mu sync.Mutex
 	var paths []string
@@ -209,11 +221,11 @@ func TestJavascriptLiteralsGoThroughTheSameGates(t *testing.T) {
 	sort.Strings(paths)
 	got := strings.Join(paths, " ")
 	if !strings.Contains(got, "/rooted/list.asp") {
-		t.Errorf("对照: rooted 的处理器字面量应当请求 /rooted/list.asp, 实际 %s", got)
+		t.Errorf("control: a rooted handler literal should request /rooted/list.asp, got %s", got)
 	}
 	for _, bad := range []string{"/js/detail.jsp", "delete", "/js/logout", "/go/list.asp", "/rooted/logout.asp"} {
 		if strings.Contains(got, bad) {
-			t.Errorf("不该被请求的地址 (%s): %s", bad, got)
+			t.Errorf("a URL that should not be requested (%s): %s", bad, got)
 		}
 	}
 }

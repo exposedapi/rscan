@@ -15,11 +15,12 @@ import (
 	"github.com/r1s1226/rscan/internal/config"
 )
 
-// 通配符扫描: 目标只有主域一个, 发现的主机只出现在 cfg.SeedURLs 里
-// (见 cmd/rscan/main.go 与 engine/recon.go 的 discoverHosts)。
-// 下面的测试都按这个形态搭: 第一个站点是目标, 其余是"已发现的主机"。
+// Wildcard scan: the target is the apex domain alone, and the discovered hosts appear only in
+// cfg.SeedURLs (see cmd/rscan/main.go and discoverHosts in engine/recon.go).
+// The tests below are all built to that shape: the first site is the target, the rest are
+// "discovered hosts".
 
-// wktHostSite 起一个已发现主机: robots / sitemap 为 nil 表示该文件不存在。
+// wktHostSite starts a discovered host: a nil robots / sitemap means that file does not exist.
 func wktHostSite(t *testing.T, robots, sitemap func(origin string) string) *wktSite {
 	t.Helper()
 	return newWktSite(t, func(w http.ResponseWriter, r *http.Request, origin string) {
@@ -43,14 +44,15 @@ func wktRoots(sites ...*wktSite) []string {
 	return out
 }
 
-// 已发现的主机, 其 robots.txt 与 sitemap 也要读。
+// The robots.txt and sitemap of a discovered host must be read too.
 //
-// 通配符扫描下 seedWellKnown 只看目标 (主域), 几十个已发现主机各自 robots.txt
-// 里写明的后台、导出接口和 sitemap 里的入口一条都没读过 —— 而这些主机上
-// 平时靠链接根本爬不到的地方, 恰恰是站点自己声明得最清楚的。
+// Under a wildcard scan seedWellKnown looked only at the target (the apex domain), and not one of
+// the admin areas and export endpoints spelled out in the robots.txt of dozens of discovered
+// hosts, nor one of the entries in their sitemaps, was ever read -- yet the places on those hosts
+// that links alone can never reach are exactly the ones the site declares most clearly itself.
 func TestDiscoveredHostsRobotsAndSitemapAreRead(t *testing.T) {
 	apex := wktHostSite(t, nil, nil)
-	// b 声明了自己的 sitemap, 默认名字不必再试
+	// b declares its own sitemap, so the default names need not be tried
 	b := newWktSite(t, func(w http.ResponseWriter, r *http.Request, o string) {
 		switch r.URL.Path {
 		case "/robots.txt":
@@ -72,28 +74,30 @@ func TestDiscoveredHostsRobotsAndSitemapAreRead(t *testing.T) {
 		c.origin() + "/c-page",
 	} {
 		if !wktHas(seeds, want) {
-			t.Errorf("已发现主机的入口 %s 没有读出来, 实际 %v", want, seeds)
+			t.Errorf("the discovered host entry %s was not read out, got %v", want, seeds)
 		}
 	}
 
-	// 请求账: 目标源和以前一样 (robots + 两个默认名); 已发现主机每家只发必要的几个。
+	// request ledger: the target origin is as it was (robots + the two default names); each
+	// discovered host sends only the few requests it needs.
 	if got := apex.requests(); !reflect.DeepEqual(got, []string{"/robots.txt", "/sitemap.xml", "/sitemap_index.xml"}) {
-		t.Errorf("目标源的请求变了: %v", got)
+		t.Errorf("the requests to the target origin changed: %v", got)
 	}
 	if got := b.requests(); !reflect.DeepEqual(got, []string{"/robots.txt", "/sm-b.xml"}) {
-		t.Errorf("主机 b 应恰好发 robots.txt + 声明的 sitemap, 实际 %v", got)
+		t.Errorf("host b should send exactly robots.txt + the declared sitemap, got %v", got)
 	}
 	if got := c.requests(); !reflect.DeepEqual(got, []string{"/robots.txt", "/sitemap.xml"}) {
-		t.Errorf("没有 robots.txt 的主机 c 应恰好发 2 个请求 (robots.txt + sitemap.xml), 实际 %v", got)
+		t.Errorf("host c, which has no robots.txt, should send exactly 2 requests (robots.txt + sitemap.xml), got %v", got)
 	}
 	st := crawler.WellKnownStats()
 	if st.Hosts != 2 || st.HostRequests != 4 || st.HostSeeds != 4 || st.HostTimedOut != 0 {
-		t.Errorf("账目不对: %+v", st)
+		t.Errorf("the ledger is wrong: %+v", st)
 	}
 }
 
-// 已发现主机每家的请求数有硬上限: robots.txt 1 个 + 至多 4 个 sitemap 文件 = 5。
-// 声明了十个 sitemap 也只采纳前三个, 索引再展开也只补到四个为止。
+// The request count for each discovered host has a hard cap: 1 robots.txt + at most 4 sitemap
+// files = 5. Even with ten sitemaps declared only the first three are adopted, and however far
+// an index expands it tops up only to four.
 func TestDiscoveredHostRequestCostIsBounded(t *testing.T) {
 	apex := wktHostSite(t, nil, nil)
 	d := newWktSite(t, func(w http.ResponseWriter, r *http.Request, o string) {
@@ -119,24 +123,25 @@ func TestDiscoveredHostRequestCostIsBounded(t *testing.T) {
 
 	reqs := d.requests()
 	if len(reqs) != 5 {
-		t.Errorf("最坏情况应恰好 5 个请求 (robots.txt + 3 个声明 + 1 个索引子文件), 实际 %d: %v", len(reqs), reqs)
+		t.Errorf("the worst case should be exactly 5 requests (robots.txt + 3 declared + 1 index child file), got %d: %v", len(reqs), reqs)
 	}
 	if d.count("/decl4") != 0 || d.count("/decl10") != 0 {
-		t.Errorf("第 4 条及以后的 Sitemap 声明不该读: %v", reqs)
+		t.Errorf("the 4th and later Sitemap declarations should not be read: %v", reqs)
 	}
 	if st := crawler.WellKnownStats(); st.HostRequests != 5 {
-		t.Errorf("账上的请求数应为 5, 实际 %+v", st)
+		t.Errorf("the request count on the ledger should be 5, got %+v", st)
 	}
-	// 索引 decl1 里的子文件没读完, 不能当页面入口
+	// the child files in index decl1 were not all read, they cannot be page entries
 	for _, s := range seeds {
 		if strings.Contains(s, ".xml") && !strings.HasSuffix(s, "-page") {
-			t.Errorf("没读的子 sitemap 成了入口: %s", s)
+			t.Errorf("an unread child sitemap became an entry: %s", s)
 		}
 	}
 }
 
-// 读取是并发的, 而且并发数有上限: 几十个主机不能排成一条长队让抓取白屏几分钟,
-// 也不能一下子把几十个连接同时打出去。
+// The reading is concurrent, and the concurrency has a cap: dozens of hosts must not line up in
+// one long queue and leave the crawl blank for minutes, nor may dozens of connections all be
+// opened at once.
 func TestDiscoveredHostsAreReadConcurrentlyAndBounded(t *testing.T) {
 	var inflight, peak atomic.Int32
 	slow := func(t *testing.T) *wktSite {
@@ -167,22 +172,24 @@ func TestDiscoveredHostsAreReadConcurrentlyAndBounded(t *testing.T) {
 	elapsed := time.Since(start)
 
 	if got := peak.Load(); got < 2 {
-		t.Errorf("已发现主机应并发读取, 同时在途最多只有 %d", got)
+		t.Errorf("discovered hosts should be read concurrently, at most %d were in flight at once", got)
 	}
-	// 字面量 8, 不引用 discoveredWorkers: 常量被改成 100 时这里要能发现
+	// the literal 8, not a reference to discoveredWorkers: this must catch the constant being changed to 100
 	if got := peak.Load(); got > 8 {
-		t.Errorf("并发数应不超过 8, 实际同时在途 %d", got)
+		t.Errorf("the concurrency should not exceed 8, got %d in flight at once", got)
 	}
-	// 串行要 24 x 150ms = 3.6s 以上; 并发 8 路约 0.5s。给足余量, 只防退化成串行。
+	// serial would take 24 x 150ms = 3.6s or more; 8-way concurrency about 0.5s. Plenty of headroom
+	// is given, this only guards against regressing to serial.
 	if elapsed > 3*time.Second {
-		t.Errorf("24 个主机读了 %v, 像是串行了", elapsed)
+		t.Errorf("reading 24 hosts took %v, which looks serial", elapsed)
 	}
 	if len(seeds) != 24 {
-		t.Errorf("每个主机一个入口 (/slow-dir/), 应有 24 个, 实际 %d", len(seeds))
+		t.Errorf("one entry per host (/slow-dir/), there should be 24, got %d", len(seeds))
 	}
 }
 
-// 每个已发现主机最多采纳 15 个入口, 按第一段路径轮转, 站点亲口声明的 robots 路径排在前面。
+// At most 15 entries are adopted per discovered host, round-robin by the first path segment, with
+// the robots paths the site declared itself coming first.
 func TestDiscoveredHostSeedsAreSampledByFirstSegment(t *testing.T) {
 	apex := wktHostSite(t, nil, nil)
 	h := wktHostSite(t, func(o string) string {
@@ -204,31 +211,32 @@ func TestDiscoveredHostSeedsAreSampledByFirstSegment(t *testing.T) {
 	seeds := wktSeeds(t, wktCrawler(t, wktRoots(apex), wktRoots(h), nil))
 
 	if len(seeds) != maxDiscoveredSeedsPerOrigin {
-		t.Fatalf("每主机应恰好采纳 %d 个入口, 实际 %d: %v", maxDiscoveredSeedsPerOrigin, len(seeds), seeds)
+		t.Fatalf("exactly %d entries should be adopted per host, got %d: %v", maxDiscoveredSeedsPerOrigin, len(seeds), seeds)
 	}
 	first := map[string]int{}
 	for _, s := range seeds {
 		u, _ := url.Parse(s)
 		first[strings.SplitN(strings.TrimPrefix(u.Path, "/"), "/", 2)[0]]++
 	}
-	// 12 个不同的第一段 (3 个 robots 目录 + blog + 8 个根目录单页) 各取一个,
-	// 第二轮再从 robots 目录里补 3 个深层路径凑满 15
+	// one each for the 12 distinct first segments (3 robots directories + blog + 8 root-level single
+	// pages), then a second round tops up 3 deep paths from the robots directories to make 15
 	if first["blog"] != 1 {
-		t.Errorf("300 篇文章只该占一个名额, 实际 %d: %v", first["blog"], first)
+		t.Errorf("300 articles should take only one slot, got %d: %v", first["blog"], first)
 	}
 	for _, d := range []string{"admin", "export", "internal"} {
 		if !wktHas(seeds, h.origin()+"/"+d+"/") {
-			t.Errorf("robots 声明的 /%s/ 应当在入口里: %v", d, seeds)
+			t.Errorf("/%s/ declared in robots should be among the entries: %v", d, seeds)
 		}
 	}
 	for _, s := range []string{"about-us", "pricing", "contact", "careers", "press", "help", "status", "docs"} {
 		if !wktHas(seeds, h.origin()+"/"+s) {
-			t.Errorf("根目录单页 /%s 被饿死了: %v", s, seeds)
+			t.Errorf("the root-level single page /%s was starved: %v", s, seeds)
 		}
 	}
 }
 
-// 合计最多 300 个入口, 而且按轮转均摊: 主机多了每家分到的少, 但谁也不会被排在前面的吃光。
+// At most 300 entries in all, split evenly by round-robin: with more hosts each gets fewer, but
+// nobody is eaten out by the ones that come first.
 func TestDiscoveredSeedsTotalCapIsFair(t *testing.T) {
 	apex := wktHostSite(t, nil, nil)
 	var hosts []*wktSite
@@ -244,7 +252,7 @@ func TestDiscoveredSeedsTotalCapIsFair(t *testing.T) {
 	seeds := wktSeeds(t, wktCrawler(t, wktRoots(apex), wktRoots(hosts...), nil))
 
 	if len(seeds) != maxDiscoveredSeedsTotal {
-		t.Fatalf("30 个主机 x 每家 15 = 450, 应被合计上限压到 %d, 实际 %d", maxDiscoveredSeedsTotal, len(seeds))
+		t.Fatalf("30 hosts x 15 each = 450, which should be squeezed down to %d by the total cap, got %d", maxDiscoveredSeedsTotal, len(seeds))
 	}
 	per := map[string]int{}
 	for _, s := range seeds {
@@ -252,19 +260,21 @@ func TestDiscoveredSeedsTotalCapIsFair(t *testing.T) {
 		per[u.Host]++
 	}
 	if len(per) != 30 {
-		t.Errorf("每个主机都该分到名额, 实际只有 %d 个主机有入口", len(per))
+		t.Errorf("every host should get slots, got only %d hosts with entries", len(per))
 	}
 	for h, n := range per {
 		if n != maxDiscoveredSeedsTotal/30 {
-			t.Errorf("均摊下每家应恰好 %d 个, %s 有 %d", maxDiscoveredSeedsTotal/30, h, n)
+			t.Errorf("with an even split each host should have exactly %d, %s has %d", maxDiscoveredSeedsTotal/30, h, n)
 		}
 	}
 }
 
-// 已发现主机的入口计入单主机页数上限, 而且最多占一半。
+// The entries of a discovered host count against the per-host page cap, and take at most half of
+// it.
 //
-// 入口是第一层, 先于任何靠链接爬到的页面。不占名额的话, 单主机上限
-// (--pages-per-host) 就成了摆设: 站点写多少条就抓多少页。
+// The entries are the first level, ahead of any page reached by a link. If they took no slot, the
+// per-host cap (--pages-per-host) would be mere decoration: however many lines the site writes,
+// that many pages get fetched.
 func TestDiscoveredSeedsCountAgainstPerHostCap(t *testing.T) {
 	apex := wktHostSite(t, nil, nil)
 	robots := func(o string) string {
@@ -278,55 +288,56 @@ func TestDiscoveredSeedsCountAgainstPerHostCap(t *testing.T) {
 	hostname := hostOfURL(h.origin())
 
 	cases := []struct{ limit, wantSeeds int }{
-		{40, 15}, // 命令行默认: 半数是 20, 取 15
-		{10, 5},  // 半数
+		{40, 15}, // the command-line default: half is 20, take 15
+		{10, 5},  // half
 		{3, 1},
-		{1, 0},  // 半数为 0: 一个都不读, 名额全留给首页链接
-		{0, 15}, // 不限: 不记账
+		{1, 0},  // half is 0: read none, all slots left to the home page's links
+		{0, 15}, // unlimited: nothing is recorded
 	}
 	for _, tc := range cases {
 		c := wktCrawler(t, wktRoots(apex), wktRoots(h), func(_ *config.Config, cw *Crawler) { cw.MaxPagesPerHost = tc.limit })
 		h.reset()
 		seeds := wktSeeds(t, c)
 		if len(seeds) != tc.wantSeeds {
-			t.Errorf("每主机上限 %d: 入口应为 %d, 实际 %d", tc.limit, tc.wantSeeds, len(seeds))
+			t.Errorf("per-host cap %d: entries should be %d, got %d", tc.limit, tc.wantSeeds, len(seeds))
 		}
 		c.mu.Lock()
 		got := c.hostPages[hostname]
 		c.mu.Unlock()
 		want := tc.wantSeeds
 		if tc.limit == 0 {
-			want = 0 // 不设上限时 hostPages 本来就不记
+			want = 0 // with no cap set hostPages records nothing in the first place
 		}
 		if got != want {
-			t.Errorf("每主机上限 %d: hostPages 应记 %d, 实际 %d", tc.limit, want, got)
+			t.Errorf("per-host cap %d: hostPages should record %d, got %d", tc.limit, want, got)
 		}
 		if tc.limit == 1 && len(h.requests()) != 0 {
-			t.Errorf("名额为 0 时不该白发请求: %v", h.requests())
+			t.Errorf("with 0 slots no request should be wasted: %v", h.requests())
 		}
 	}
 }
 
-// 防御这一道: 万一别处已经占满了主机名额, 入口不能把主机顶过上限, 而且要记进"少抓"的账。
+// One more line of defence: should the host's slots already be full from elsewhere, the entries
+// must not push the host past the cap, and must be recorded on the "fetched fewer" ledger.
 func TestDiscoveredSeedsRespectAlreadyFullHost(t *testing.T) {
 	apex := wktHostSite(t, nil, nil)
 	h := wktHostSite(t, func(o string) string { return "Disallow: /a/\nDisallow: /b/\nDisallow: /c/\n" }, nil)
 	hostname := hostOfURL(h.origin())
 	c := wktCrawler(t, wktRoots(apex), wktRoots(h), func(_ *config.Config, cw *Crawler) {
 		cw.MaxPagesPerHost = 10
-		cw.hostPages[hostname] = 9 // 只剩一个名额
+		cw.hostPages[hostname] = 9 // only one slot left
 	})
 	seeds := wktSeeds(t, c)
 	if len(seeds) != 1 {
-		t.Errorf("只剩一个名额, 应只放行 1 个入口, 实际 %v", seeds)
+		t.Errorf("with only one slot left only 1 entry should be let through, got %v", seeds)
 	}
 	dropped, hosts := c.HostCapped()
 	if dropped != 2 || len(hosts) != 1 || hosts[0].Host != hostname {
-		t.Errorf("被上限挡掉的 2 个入口应记进单主机账, 实际 %d %+v", dropped, hosts)
+		t.Errorf("the 2 entries blocked by the cap should be recorded on the per-host ledger, got %d %+v", dropped, hosts)
 	}
 }
 
-// 端到端: 入口第一层就被抓, 而主机页数上限依然是上限。
+// end-to-end: the entries are fetched at the first level, while the per-host page cap is still a cap.
 func TestDiscoveredSeedsEndToEndHonourPerHostCap(t *testing.T) {
 	apex := wktHostSite(t, nil, nil)
 	var pagesHit sync.Map
@@ -373,18 +384,19 @@ func TestDiscoveredSeedsEndToEndHonourPerHostCap(t *testing.T) {
 		return true
 	})
 	if robotsDirs != 5 {
-		t.Errorf("上限 10 的一半 (5) 给 robots 入口, 实际抓了 %d 个", robotsDirs)
+		t.Errorf("half of the cap of 10 (5) goes to the robots entries, got %d fetched", robotsDirs)
 	}
-	// 首页本身是喂入的种子, 不占名额; 入口 5 个 + 链接 5 个 = 10
+	// the home page is itself a fed seed and takes no slot; 5 entries + 5 links = 10
 	if robotsDirs+links > 10 {
-		t.Errorf("单主机页数上限 10, 却抓了 %d 个页面 (入口 %d + 链接 %d)", robotsDirs+links, robotsDirs, links)
+		t.Errorf("the per-host page cap is 10, yet %d pages were fetched (entries %d + links %d)", robotsDirs+links, robotsDirs, links)
 	}
 	if links == 0 {
-		t.Error("另一半名额应留给顺着首页链接爬到的页面, 实际一个都没抓")
+		t.Error("the other half of the slots should be left to pages crawled along the home page's links, not one was fetched")
 	}
 }
 
-// 已发现主机上的入口同样过作用域和破坏性闸门, 且不重复采纳已经是抓取入口的地址。
+// The entries on a discovered host go through the scope gate and the destructive gate too, and a
+// URL that is already a crawl entry is not adopted again.
 func TestDiscoveredSeedsGoThroughScopeAndDangerGates(t *testing.T) {
 	apex := wktHostSite(t, nil, nil)
 	h := wktHostSite(t, func(o string) string {
@@ -395,11 +407,11 @@ func TestDiscoveredSeedsGoThroughScopeAndDangerGates(t *testing.T) {
 	seeds := wktSeeds(t, wktCrawler(t, wktRoots(apex), wktRoots(h), nil))
 	want := []string{h.origin() + "/reports/", h.origin() + "/keep-me"}
 	if !reflect.DeepEqual(seeds, want) {
-		t.Errorf("入口应为 %v, 实际 %v", want, seeds)
+		t.Errorf("entry should be %v, got %v", want, seeds)
 	}
 }
 
-// 整体时限: 个别主机把请求挂着不回, 不能拖住抓取开始。
+// Overall time limit: a few hosts leaving requests hanging must not hold up the start of the crawl.
 func TestDiscoveredPhaseHasWallClockLimit(t *testing.T) {
 	old := discoveredPhaseTimeout
 	discoveredPhaseTimeout = 1500 * time.Millisecond
@@ -424,25 +436,26 @@ func TestDiscoveredPhaseHasWallClockLimit(t *testing.T) {
 		hosts = append(hosts, hang())
 	}
 	crawler := wktCrawler(t, wktRoots(apex), wktRoots(hosts...), nil)
-	// 挂着的处理器要在服务器关闭之前放走, 否则 Close 会一直等它们
+	// the hanging handlers must be released before the server closes, otherwise Close waits for them
+	// forever
 	defer close(release)
 
 	start := time.Now()
 	seeds := wktSeeds(t, crawler)
 	if elapsed := time.Since(start); elapsed > 5*time.Second {
-		t.Errorf("整体时限 1.5s, 却等了 %v", elapsed)
+		t.Errorf("the overall time limit is 1.5s, yet it waited %v", elapsed)
 	}
 	if !wktHas(seeds, f1.origin()+"/fast-dir/") || !wktHas(seeds, f2.origin()+"/fast-dir/") {
-		t.Errorf("响应快的主机的入口应当保留, 实际 %v", seeds)
+		t.Errorf("the entries of the fast-responding hosts should be kept, got %v", seeds)
 	}
-	// 8 路并发, 前 8 个 (2 个快的 + 6 个挂着的) 占满, 快的读完后 2 个名额被挂着的接走,
-	// 剩下 2 个从没轮到
+	// 8-way concurrency, the first 8 (2 fast + 6 hanging) fill it up, and once the fast ones are read
+	// their 2 slots are taken over by hanging ones, so the remaining 2 never got its turn
 	if st := crawler.WellKnownStats(); st.HostTimedOut != 2 {
-		t.Errorf("应记 2 个主机没轮到, 实际 %+v", st)
+		t.Errorf("should record 2 hosts that never got its turn, got %+v", st)
 	}
 }
 
-// 请求预算耗尽时读取立刻收手, 不 panic、不超发。
+// When the request budget is exhausted the reading stops at once, with no panic and no overspend.
 func TestDiscoveredReadingStopsAtBudget(t *testing.T) {
 	apex := wktHostSite(t, nil, nil)
 	var hosts []*wktSite
@@ -451,17 +464,18 @@ func TestDiscoveredReadingStopsAtBudget(t *testing.T) {
 	}
 	c := wktCrawler(t, wktRoots(apex), wktRoots(hosts...), func(cfg *config.Config, _ *Crawler) { cfg.MaxRequests = 5 })
 	wktSeeds(t, c)
-	// 数服务端真的收到多少: 客户端的计数在并发下可能多记几个被拒的尝试
+	// count what the server really received: under concurrency the client's counter may record a few
+	// extra refused attempts
 	total := len(apex.requests())
 	for _, h := range hosts {
 		total += len(h.requests())
 	}
 	if total > 5 {
-		t.Errorf("请求预算 5, 服务端却收到了 %d 个请求", total)
+		t.Errorf("the request budget is 5, yet the server received %d requests", total)
 	}
 }
 
-// 连不上的主机不能拖累别的主机。
+// A host that cannot connect must not drag down the other hosts.
 func TestDiscoveredDeadHostDoesNotBlockOthers(t *testing.T) {
 	apex := wktHostSite(t, nil, nil)
 	dead := wktHostSite(t, nil, nil)
@@ -470,48 +484,50 @@ func TestDiscoveredDeadHostDoesNotBlockOthers(t *testing.T) {
 	live := wktHostSite(t, func(o string) string { return "Disallow: /live-dir/\n" }, nil)
 	seeds := wktSeeds(t, wktCrawler(t, wktRoots(apex), []string{deadURL, live.origin() + "/"}, nil))
 	if !wktHas(seeds, live.origin()+"/live-dir/") {
-		t.Errorf("连不上的主机不该影响存活主机, 实际 %v", seeds)
+		t.Errorf("a host that cannot connect should not affect the live hosts, got %v", seeds)
 	}
 }
 
-// 已发现主机的读取只取决于 SeedURLs: 每个主机只读一次, 与 SeedURLs 里它出现几次无关;
-// 目标主机、作用域外的主机不算。
+// Reading discovered hosts depends only on SeedURLs: each host is read once, no matter how many
+// times it appears in SeedURLs; the target host and hosts outside the scope do not count.
 func TestDiscoveredOriginsAreDeduplicatedAndScoped(t *testing.T) {
 	apex := wktHostSite(t, nil, nil)
 	h := wktHostSite(t, func(o string) string { return "Disallow: /x/\n" }, nil)
 	seedURLs := []string{
-		h.origin() + "/", h.origin() + "/page1", h.origin() + "/page2?q=1", // 同一个主机三条
-		apex.origin() + "/other",     // 目标自己: 不算已发现
-		"http://elsewhere.invalid/z", // 作用域外
+		h.origin() + "/", h.origin() + "/page1", h.origin() + "/page2?q=1", // three lines for the same host
+		apex.origin() + "/other",     // the target itself: not counted as discovered
+		"http://elsewhere.invalid/z", // outside the scope
 		"not a url",
 	}
 	c := wktCrawler(t, wktRoots(apex), seedURLs, nil)
 	origins, skipped := c.discoveredOrigins()
 	if !reflect.DeepEqual(origins, []string{h.origin()}) || skipped != 0 {
-		t.Errorf("已发现的源应只有 %s, 实际 %v (略过 %d)", h.origin(), origins, skipped)
+		t.Errorf("the only discovered origin should be %s, got %v (skipped %d)", h.origin(), origins, skipped)
 	}
 	wktSeeds(t, c)
 	if got := h.count("/robots.txt"); got != 1 {
-		t.Errorf("robots.txt 应只读一次, 实际 %d", got)
+		t.Errorf("robots.txt should be read only once, got %d", got)
 	}
 }
 
-// 主机数超过上限时只读前面的, 并记下略过了多少。
+// When the host count goes over the cap only the leading ones are read, and how many were skipped
+// is recorded.
 func TestDiscoveredOriginsAreCapped(t *testing.T) {
 	apex := wktHostSite(t, nil, nil)
 	var seedURLs []string
-	// 字面量 100 / 107, 不引用 maxDiscoveredOrigins: 常量被调大时这里要能发现
+	// the literals 100 / 107, not a reference to maxDiscoveredOrigins: this must catch the constant being raised
 	for i := 0; i < 107; i++ {
 		seedURLs = append(seedURLs, fmt.Sprintf("http://127.0.0.1:%d/", 20000+i))
 	}
 	c := wktCrawler(t, wktRoots(apex), seedURLs, nil)
 	origins, skipped := c.discoveredOrigins()
 	if len(origins) != 100 || skipped != 7 {
-		t.Errorf("应取 100 个、略过 7 个, 实际 %d 个、略过 %d", len(origins), skipped)
+		t.Errorf("100 should be taken and 7 skipped, got %d and %d skipped", len(origins), skipped)
 	}
 }
 
-// 已发现主机的读取过程要实时出声 (产品标准: 实时进度), 每读完一个主机就有一行 robots.txt 日志。
+// Reading the discovered hosts must speak up live (product standard: live progress), with one
+// robots.txt log line for every host finished.
 func TestDiscoveredHostsReportProgress(t *testing.T) {
 	apex := wktHostSite(t, nil, nil)
 	h1 := wktHostSite(t, func(o string) string { return "Disallow: /one/\n" }, nil)
@@ -530,15 +546,16 @@ func TestDiscoveredHostsReportProgress(t *testing.T) {
 	joined := strings.Join(lines, "\n")
 	for _, s := range []*wktSite{h1, h2} {
 		if !strings.Contains(joined, "robots.txt: "+s.origin()) {
-			t.Errorf("主机 %s 读完之后没有进度日志:\n%s", s.origin(), joined)
+			t.Errorf("no progress log after host %s was read:\n%s", s.origin(), joined)
 		}
 	}
-	if !strings.Contains(joined, "通配符主机: 读了 2 个主机") {
-		t.Errorf("结尾应有汇总行:\n%s", joined)
+	if !strings.Contains(joined, "wildcard hosts: read 2 hosts") {
+		t.Errorf("there should be a summary line at the end:\n%s", joined)
 	}
 }
 
-// 目标源已经采纳的入口, 已发现主机的 sitemap 再列一遍时不重复采纳, 也不白占主机配额。
+// An entry the target origin already adopted is not adopted again when a discovered host's
+// sitemap lists it once more, and does not waste the host's quota.
 func TestDiscoveredSeedsSkipWhatTargetAlreadyAdopted(t *testing.T) {
 	apex := wktAdminSite(t)
 	h := newWktSite(t, func(w http.ResponseWriter, r *http.Request, o string) {
@@ -554,25 +571,28 @@ func TestDiscoveredSeedsSkipWhatTargetAlreadyAdopted(t *testing.T) {
 
 	want := []string{apex.origin() + "/admin/", h.origin() + "/own-page"}
 	if !reflect.DeepEqual(seeds, want) {
-		t.Errorf("入口应为 %v, 实际 %v", want, seeds)
+		t.Errorf("entry should be %v, got %v", want, seeds)
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if got := c.hostPages[hostOfURL(apex.origin())]; got != 0 {
-		t.Errorf("目标源已经采纳的入口不该再记进主机配额, 实际记了 %d", got)
+		t.Errorf("an entry the target origin already adopted should not be recorded against the host quota again, got %d recorded", got)
 	}
 }
 
-// wktAdminSite 起一个 robots.txt 里声明 /admin/ 的站点, 作为"目标源已经采纳了 /admin/"的前提。
+// wktAdminSite starts a site whose robots.txt declares /admin/, as the precondition for "the
+// target origin has already adopted /admin/".
 func wktAdminSite(t *testing.T) *wktSite {
 	t.Helper()
 	return wktHostSite(t, func(o string) string { return "Disallow: /admin/\n" }, nil)
 }
 
-// 入口列表只取决于 SeedURLs 的顺序和各主机的内容, 与哪个主机先答完无关。
+// The entry list depends only on the order of SeedURLs and the content of each host, not on which
+// host answers first.
 //
-// 并发读取的顺序是不确定的, 但结果必须是确定的: 同一个目标两次扫描交出的
-// 入口一字不差, 报告和复现才有意义。
+// The order of the concurrent reads is not deterministic, but the result must be: only when two
+// scans of the same target hand out word for word the same entries do the report and the
+// reproduction mean anything.
 func TestDiscoveredSeedsDoNotDependOnResponseOrder(t *testing.T) {
 	apex := wktHostSite(t, nil, nil)
 	var pattern atomic.Int32
@@ -584,7 +604,7 @@ func TestDiscoveredSeedsDoNotDependOnResponseOrder(t *testing.T) {
 				http.NotFound(w, r)
 				return
 			}
-			// 第一遍前面的主机答得慢, 第二遍反过来
+			// on the first pass the leading hosts answer slowly, on the second the other way round
 			d := i
 			if pattern.Load() == 1 {
 				d = 11 - i
@@ -601,15 +621,16 @@ func TestDiscoveredSeedsDoNotDependOnResponseOrder(t *testing.T) {
 	pattern.Store(1)
 	second := wktSeeds(t, wktCrawler(t, wktRoots(apex), wktRoots(hosts...), cfgTune))
 	if len(first) == 0 {
-		t.Fatal("对照前提: 应当有入口")
+		t.Fatal("control precondition: there should be entries")
 	}
 	if !reflect.DeepEqual(first, second) {
-		t.Errorf("响应顺序变了, 入口列表不该变\n第一遍: %v\n第二遍: %v", first, second)
+		t.Errorf("the response order changed, the entry list should not\nfirst pass: %v\nsecond pass: %v", first, second)
 	}
 }
 
-// 已发现主机是新增的读取, 没有老行为要保留: 声明的 sitemap 和索引展开出来的子文件,
-// 只要地址指向破坏性操作就一个都不读 (读它是一次 GET, /logout 这类地址 GET 就生效)。
+// Discovered hosts are newly added reading with no old behaviour to keep: of the declared
+// sitemaps and the child files an index expands to, not one is read whose URL points at a
+// destructive action (reading one is a GET, and URLs like /logout take effect on a GET).
 func TestDiscoveredHostSitemapsGoThroughDangerGate(t *testing.T) {
 	apex := wktHostSite(t, nil, nil)
 	h := newWktSite(t, func(w http.ResponseWriter, r *http.Request, o string) {
@@ -626,11 +647,11 @@ func TestDiscoveredHostSitemapsGoThroughDangerGate(t *testing.T) {
 	})
 	seeds := wktSeeds(t, wktCrawler(t, wktRoots(apex), wktRoots(h), nil))
 	if !reflect.DeepEqual(seeds, []string{h.origin() + "/from-good"}) {
-		t.Errorf("入口应只有 /from-good, 实际 %v", seeds)
+		t.Errorf("the only entry should be /from-good, got %v", seeds)
 	}
 	for _, r := range h.requests() {
 		if strings.Contains(r, "logout") || strings.Contains(r, "purge") || strings.Contains(r, "delete") {
-			t.Errorf("破坏性的 sitemap 地址不该被请求: %s (全部请求 %v)", r, h.requests())
+			t.Errorf("a destructive sitemap URL should not be requested: %s (all requests %v)", r, h.requests())
 		}
 	}
 }

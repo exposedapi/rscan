@@ -19,9 +19,9 @@ func sample() []*model.Finding {
 			Confidence: model.ConfConfirmed, URL: "https://t.example.com/s?q=1", Method: "GET",
 			Location: model.LocQuery, Param: "q", Context: model.CtxHTMLText,
 			Payload:     "<svg onload=alert(123456789)>",
-			Evidence:    "<div>搜索: <svg onload=alert(123456789)></div>",
+			Evidence:    "<div>Search: <svg onload=alert(123456789)></div>",
 			CURL:        "curl -i -sk 'https://t.example.com/s?q=x'",
-			Remediation: "做 HTML 实体编码。",
+			Remediation: "Apply HTML entity encoding.",
 		},
 		{
 			ID: "bbb22222", Kind: model.KindStored, Severity: model.SevCritical,
@@ -29,26 +29,26 @@ func sample() []*model.Finding {
 			Location: model.LocForm, Param: "text", Context: model.CtxHTMLText,
 			Payload:     "<img src=x onerror=alert(1)>",
 			TriggerURL:  "https://t.example.com/comments",
-			Remediation: "展示环节做编码。",
+			Remediation: "Encode at the point of display.",
 		},
 		{
 			ID: "ccc33333", Kind: model.KindDOM, Severity: model.SevMedium,
 			Confidence: model.ConfProbable, URL: "https://t.example.com/p#x", Method: "GET",
 			Location: model.LocFragment, Param: "location.hash", Context: model.CtxUnknown,
 			DOMSink: "innerHTML", DOMSource: "location.hash",
-			Remediation: "改用 textContent。",
+			Remediation: "Use textContent instead.",
 		},
 	}
 }
 
-// TestHTMLReportEscapesPayloads 是这一层最关键的一条。
-// 报告要展示的内容恰恰是 XSS payload, 如果模板不做转义,
-// 这份报告本身就会被它所报告的 payload 打穿。安全工具出这种问题很难看。
+// TestHTMLReportEscapesPayloads is the single most important case at this layer.
+// What the report has to display is precisely the XSS payload, so if the template does not escape it,
+// this report itself gets popped by the very payload it reports. A security tool with that flaw looks very bad.
 func TestHTMLReportEscapesPayloads(t *testing.T) {
 	r := Build([]string{"https://t.example.com/"}, time.Now(), sample(), Summary{})
 	path := filepath.Join(t.TempDir(), "report.html")
 	if err := r.WriteHTML(path); err != nil {
-		t.Fatalf("写 HTML 报告失败: %v", err)
+		t.Fatalf("writing the HTML report failed: %v", err)
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -58,16 +58,16 @@ func TestHTMLReportEscapesPayloads(t *testing.T) {
 
 	for _, raw := range []string{"<svg onload=", "<img src=x onerror="} {
 		if strings.Contains(html, raw) {
-			t.Errorf("payload 未被转义, 报告自身可被注入: %q", raw)
+			t.Errorf("payload was not escaped, the report itself can be injected: %q", raw)
 		}
 	}
 	if !strings.Contains(html, "&lt;svg onload=") {
-		t.Error("payload 应以实体编码形式出现在报告里")
+		t.Error("payload should appear in the report in entity-encoded form")
 	}
-	// 转义之后内容依然要看得见
-	for _, want := range []string{"aaa11111", "location.hash", "innerHTML", "做 HTML 实体编码。"} {
+	// after escaping, the content must still be visible
+	for _, want := range []string{"aaa11111", "location.hash", "innerHTML", "Apply HTML entity encoding."} {
 		if !strings.Contains(html, want) {
-			t.Errorf("报告中缺少内容: %q", want)
+			t.Errorf("content missing from the report: %q", want)
 		}
 	}
 }
@@ -80,7 +80,7 @@ func TestJSONReportRoundTrip(t *testing.T) {
 	})
 	path := filepath.Join(t.TempDir(), "report.json")
 	if err := r.WriteJSON(path); err != nil {
-		t.Fatalf("写 JSON 报告失败: %v", err)
+		t.Fatalf("writing the JSON report failed: %v", err)
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -89,62 +89,63 @@ func TestJSONReportRoundTrip(t *testing.T) {
 
 	var back Report
 	if err := json.Unmarshal(data, &back); err != nil {
-		t.Fatalf("JSON 报告无法解析: %v", err)
+		t.Fatalf("the JSON report could not be parsed: %v", err)
 	}
 	if len(back.Findings) != 3 {
-		t.Errorf("漏洞条数应为 3, 实际 %d", len(back.Findings))
+		t.Errorf("vulnerability count should be 3, got %d", len(back.Findings))
 	}
 	if back.Summary.Requests != 421 {
-		t.Errorf("统计数据丢失: %+v", back.Summary)
+		t.Errorf("summary statistics lost: %+v", back.Summary)
 	}
-	// payload 必须保持原文, 否则研发照着 JSON 复现不出来
+	// the payload must stay verbatim, otherwise the developers cannot reproduce it from the JSON
 	if !strings.Contains(string(data), "<svg onload=alert(123456789)>") {
-		t.Error("JSON 中的 payload 不应被转义, 否则无法直接用于复现")
+		t.Error("the payload in the JSON should not be escaped, otherwise it cannot be used directly for reproduction")
 	}
 	if back.Summary.BySeverity["critical"] != 1 || back.Summary.BySeverity["high"] != 1 {
-		t.Errorf("严重级别统计不正确: %+v", back.Summary.BySeverity)
+		t.Errorf("severity counts are wrong: %+v", back.Summary.BySeverity)
 	}
 }
 
-// TestFindingsSortedBySeverity 验证最该先看的排在最前。
+// TestFindingsSortedBySeverity verifies that what most needs to be read first comes first.
 func TestFindingsSortedBySeverity(t *testing.T) {
 	r := Build([]string{"x"}, time.Now(), sample(), Summary{})
 	want := []model.Severity{model.SevCritical, model.SevHigh, model.SevMedium}
 	for i, w := range want {
 		if r.Findings[i].Severity != w {
-			t.Errorf("第 %d 条应为 %s, 实际 %s", i, w, r.Findings[i].Severity)
+			t.Errorf("item %d should be %s, got %s", i, w, r.Findings[i].Severity)
 		}
 	}
 }
 
-// TestHasBlocking 验证 CI 门禁判定。
+// TestHasBlocking verifies the CI gate verdict.
 func TestHasBlocking(t *testing.T) {
 	r := Build([]string{"x"}, time.Now(), sample(), Summary{})
 	if !r.HasBlocking(model.SevHigh) {
-		t.Error("存在严重和高危漏洞, 高危门禁应当拦截")
+		t.Error("Critical and High vulnerabilities exist, the High gate should block")
 	}
 	if !r.HasBlocking(model.SevCritical) {
-		t.Error("存在严重漏洞, 严重门禁应当拦截")
+		t.Error("a Critical vulnerability exists, the Critical gate should block")
 	}
 
 	empty := Build([]string{"x"}, time.Now(), nil, Summary{})
 	if empty.HasBlocking(model.SevLow) {
-		t.Error("没有漏洞时不应拦截")
+		t.Error("should not block when there is no vulnerability")
 	}
 
 	onlyLow := Build([]string{"x"}, time.Now(), []*model.Finding{
 		{Severity: model.SevLow, Kind: model.KindDOM},
 	}, Summary{})
 	if onlyLow.HasBlocking(model.SevHigh) {
-		t.Error("只有低危漏洞时, 高危门禁不应拦截")
+		t.Error("with only Low vulnerabilities, the High gate should not block")
 	}
 	if !onlyLow.HasBlocking(model.SevLow) {
-		t.Error("低危门禁应当拦截低危漏洞")
+		t.Error("the Low gate should block a Low vulnerability")
 	}
 }
 
-// TestEmptyReportDistinguishesCleanFromBlocked 区分两种"零漏洞":
-// 一种是确实扫干净了, 一种是压根没扫成。把后者说成前者, 等于给出虚假的安全结论。
+// TestEmptyReportDistinguishesCleanFromBlocked distinguishes the two kinds of "zero vulnerabilities":
+// one is that the scan really did come out clean, the other is that the scan never got anywhere at all.
+// Presenting the second as the first amounts to handing out a false conclusion of safety.
 func TestEmptyReportDistinguishesCleanFromBlocked(t *testing.T) {
 	cases := []struct {
 		name        string
@@ -153,28 +154,28 @@ func TestEmptyReportDistinguishesCleanFromBlocked(t *testing.T) {
 		wantInHTML  string
 	}{
 		{
-			name:        "扫干净了",
+			name:        "scanned clean",
 			summary:     Summary{Requests: 300, Pages: 20, Endpoints: 15, InjectionPoints: 40},
 			trustworthy: true,
-			wantInHTML:  "未发现 XSS 漏洞",
+			wantInHTML:  "No XSS vulnerabilities found",
 		},
 		{
-			name:        "被防护拦死",
+			name:        "blocked dead by the WAF",
 			summary:     Summary{Requests: 12, Pages: 0, Blocked: 12},
 			trustworthy: false,
-			wantInHTML:  "没有得到有效结果",
+			wantInHTML:  "no usable result",
 		},
 		{
-			name:        "抓到页面但没有参数",
+			name:        "pages fetched but no parameter",
 			summary:     Summary{Requests: 40, Pages: 18, InjectionPoints: 0},
 			trustworthy: false,
-			wantInHTML:  "没有得到有效结果",
+			wantInHTML:  "no usable result",
 		},
 		{
-			name:        "部分被拦",
+			name:        "partly blocked",
 			summary:     Summary{Requests: 200, Pages: 10, InjectionPoints: 12, Blocked: 30},
 			trustworthy: false,
-			wantInHTML:  "被目标的防护设备拦截",
+			wantInHTML:  "blocked by the WAF",
 		},
 	}
 
@@ -182,13 +183,13 @@ func TestEmptyReportDistinguishesCleanFromBlocked(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			r := Build([]string{"https://t.example.com/"}, time.Now(), nil, c.summary)
 			if got := r.Trustworthy(); got != c.trustworthy {
-				t.Errorf("Trustworthy() = %v, 期望 %v", got, c.trustworthy)
+				t.Errorf("Trustworthy() = %v, want %v", got, c.trustworthy)
 			}
 			if !c.trustworthy && r.Warning() == "" {
-				t.Error("结果不可信时必须给出说明")
+				t.Error("an explanation must be given when the result is not trustworthy")
 			}
 			if c.trustworthy && r.Warning() != "" {
-				t.Errorf("结果可信时不应有告警, 实际 %q", r.Warning())
+				t.Errorf("there should be no warning when the result is trustworthy, got %q", r.Warning())
 			}
 
 			path := filepath.Join(t.TempDir(), "r.html")
@@ -197,32 +198,32 @@ func TestEmptyReportDistinguishesCleanFromBlocked(t *testing.T) {
 			}
 			data, _ := os.ReadFile(path)
 			if !strings.Contains(string(data), c.wantInHTML) {
-				t.Errorf("HTML 报告中应包含 %q", c.wantInHTML)
+				t.Errorf("the HTML report should contain %q", c.wantInHTML)
 			}
 
 			var buf bytes.Buffer
 			r.WriteText(&buf)
-			if c.trustworthy && !strings.Contains(buf.String(), "未发现 XSS 漏洞") {
-				t.Error("可信的空结果应当明确说未发现漏洞")
+			if c.trustworthy && !strings.Contains(buf.String(), "No XSS vulnerabilities found") {
+				t.Error("a trustworthy empty result should say plainly that no vulnerabilities found")
 			}
-			if !c.trustworthy && strings.Contains(buf.String(), "未发现 XSS 漏洞") {
-				t.Errorf("不可信的结果不能说成未发现漏洞:\n%s", buf.String())
+			if !c.trustworthy && strings.Contains(buf.String(), "No XSS vulnerabilities found") {
+				t.Errorf("an untrustworthy result must not be stated as no vulnerabilities found:\n%s", buf.String())
 			}
 		})
 	}
 }
 
-// TestBlockedScanNeverClaimsSafe 是这一层的底线用例。
+// TestBlockedScanNeverClaimsSafe is the bottom-line case at this layer.
 func TestBlockedScanNeverClaimsSafe(t *testing.T) {
 	r := Build([]string{"https://t.example.com/"}, time.Now(), nil,
 		Summary{Requests: 9, Pages: 0, Blocked: 9})
 	var buf bytes.Buffer
 	r.WriteText(&buf)
 	out := buf.String()
-	if !strings.Contains(out, "防护设备拦截") {
-		t.Errorf("必须说明是被拦截了:\n%s", out)
+	if !strings.Contains(out, "blocked by the WAF") {
+		t.Errorf("it must state that it was blocked:\n%s", out)
 	}
-	if !strings.Contains(out, "扫描器没被放进门") {
-		t.Errorf("必须说清这不等于目标安全:\n%s", out)
+	if !strings.Contains(out, "the scanner was never let in") {
+		t.Errorf("it must make clear that this does not mean the target is safe:\n%s", out)
 	}
 }

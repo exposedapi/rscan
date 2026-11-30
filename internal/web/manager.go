@@ -1,8 +1,9 @@
-// Package web 提供 rscan 的本地 Web 界面。
+// Package web provides the local web UI for rscan.
 //
-// 扫描始终在使用者自己的机器上跑, 请求从他们自己的 IP 发出 ——
-// 赏金项目常要求登记扫描来源 IP, 托管式扫描满足不了这个要求, 也会让
-// 服务方为每一次扫描担责。这里只做界面, 不做代理。
+// The scan always runs on the user's own machine, and the requests go out from their own IP --
+// bounty programmes often require the scan source IP to be registered, which a hosted scanner
+// cannot satisfy, and which would also make the service provider liable for every single scan.
+// This package is only the UI; it is not a proxy.
 package web
 
 import (
@@ -24,7 +25,7 @@ import (
 	"github.com/r1s1226/rscan/internal/scanner"
 )
 
-// State 是一次扫描的状态。
+// State is the state of one scan.
 type State string
 
 const (
@@ -34,7 +35,7 @@ const (
 	StateStopped State = "stopped"
 )
 
-// Event 是推给界面的一条实时消息。
+// Event is one live message pushed to the UI.
 type Event struct {
 	Seq  int             `json:"seq"`
 	Kind string          `json:"kind"` // log | crawl | probe | finding | state
@@ -43,7 +44,7 @@ type Event struct {
 	Data json.RawMessage `json:"data,omitempty"`
 }
 
-// CrawlTick 是抓取进度。
+// CrawlTick is crawl progress.
 type CrawlTick struct {
 	Done   int    `json:"done"`
 	Queued int    `json:"queued"`
@@ -51,7 +52,7 @@ type CrawlTick struct {
 	Note   string `json:"note"`
 }
 
-// ProbeTick 是检测进度。
+// ProbeTick is detection progress.
 type ProbeTick struct {
 	Stage  string `json:"stage"`
 	Done   int    `json:"done"`
@@ -62,7 +63,7 @@ type ProbeTick struct {
 	Result string `json:"result"`
 }
 
-// Scan 是一次扫描的全部记录。
+// Scan is the complete record of one scan.
 type Scan struct {
 	ID       string    `json:"id"`
 	Target   string    `json:"target"`
@@ -71,18 +72,19 @@ type Scan struct {
 	Finished time.Time `json:"finished,omitempty"`
 	Error    string    `json:"error,omitempty"`
 
-	// Findings 按发现顺序排列, 编号即下标加一。
+	// Findings is ordered by discovery order; the number is the index plus one.
 	Findings []*model.Finding `json:"findings"`
 	Summary  *report.Summary  `json:"summary,omitempty"`
 
-	// Opts 留档这次扫描是怎么配的, 方便"照这个再跑一遍"。
+	// Opts records how this scan was configured, which makes "run it again like this" easy.
 	Opts ScanRequest `json:"opts"`
 
-	// CapHits 是扫描进行中已经撞顶的上限种类 (engine.CapPages 等)。
+	// CapHits are the kinds of cap already reached while the scan is running (engine.CapPages and so on).
 	//
-	// 控制台里的提示会被后面几万条进度冲走, 事件日志也只留最近几千条,
-	// 翻回一个跑了几小时的扫描时就看不到那句话了。单独存一份, 界面随时能取。
-	// 扫描结束后以 Summary.Coverage 为准。
+	// The hint in the console gets washed away by the tens of thousands of progress lines that follow,
+	// and the event log only keeps the last few thousand, so that sentence is no longer visible when
+	// you page back to a scan that ran for hours. Keep a separate copy so the UI can fetch it at any
+	// time. Once the scan has finished, Summary.Coverage is authoritative.
 	CapHits []string `json:"capHits,omitempty"`
 
 	mu      sync.RWMutex
@@ -92,15 +94,17 @@ type Scan struct {
 	cancel  context.CancelFunc
 	maxKeep int
 
-	// pmu 串行化落盘, removed 标记记录已被删除 (都由 pmu 保护)。
+	// pmu serialises writing to disk; removed marks the record as deleted (both are guarded by pmu).
 	//
-	// 落盘现在有两个写手 (定期存档和收尾), 不串行的话较早取的快照可能盖掉较新的;
-	// 已经删掉的记录也不能被还在收尾的扫描再写回磁盘。
+	// Writing to disk now has two writers (the periodic checkpoint and the finishing step), and
+	// without serialising them a snapshot taken earlier could overwrite a newer one; a record that
+	// has already been deleted must also not be written back to disk by a scan that is still
+	// finishing up.
 	pmu     sync.Mutex
 	removed bool
 }
 
-// ScanRequest 是界面发起一次扫描时给的参数。
+// ScanRequest holds the parameters the UI gives when it starts a scan.
 type ScanRequest struct {
 	Target      string  `json:"target"`
 	Depth       int     `json:"depth"`
@@ -108,7 +112,8 @@ type ScanRequest struct {
 	MaxRequests int     `json:"maxRequests"`
 	Rate        float64 `json:"rate"`
 	Concurrency int     `json:"concurrency"`
-	// PagesPerHost 是通配符扫描下单个主机最多抓几页, 0 或缺省表示用默认值。
+	// PagesPerHost is how many pages a wildcard scan fetches at most from a single host; 0 or absent
+	// means use the default.
 	PagesPerHost int    `json:"pagesPerHost"`
 	Cookie       string `json:"cookie"`
 	NoBrowser    bool   `json:"noBrowser"`
@@ -117,52 +122,57 @@ type ScanRequest struct {
 	NoCombo      bool   `json:"noCombo"`
 	Sequential   bool   `json:"sequential"`
 	Wildcard     bool   `json:"wildcard"`
-	// ParallelDOM 为真时抓取期间就对已抓完的页面提前做 DOM 检测 (--parallel-dom)。
-	// 老的历史记录里没有这一项, 读出来是 false, 即默认行为。
+	// ParallelDOM true means DOM detection is done early, during the crawl, on pages already fetched
+	// (--parallel-dom). An old record does not have this item; it reads back as false, which is the
+	// default behaviour.
 	ParallelDOM bool `json:"parallelDom"`
 
-	// 五个可调的固定上限 (高级参数), 0 或缺省 = 默认, 含义与取值范围见 crawler.CapOptions。
-	// 老版本留档的记录没有这几项, 读出来是 0, 按默认处理。
-	DeepFetches      int `json:"deepFetches"`      // 深挖全局配额; 0 = 按请求预算自动推算
-	DeepPerHost      int `json:"deepPerHost"`      // 深挖每主机份额; 0 = 默认
-	SitemapEntries   int `json:"sitemapEntries"`   // 目标站点 robots/sitemap 采纳入口数; 0 = 默认
-	HostEntries      int `json:"hostEntries"`      // 通配符发现的每个主机采纳入口数; 0 = 默认
-	HostEntriesTotal int `json:"hostEntriesTotal"` // 通配符发现的主机合计采纳入口数; 0 = 默认
+	// The five adjustable fixed caps (advanced parameters); 0 or absent = default. For their meaning
+	// and value ranges see crawler.CapOptions.
+	// Records kept by older versions do not have these items; they read back as 0 and are handled as
+	// the default.
+	DeepFetches      int `json:"deepFetches"`      // deep-mining global quota; 0 = derived from the request budget automatically
+	DeepPerHost      int `json:"deepPerHost"`      // deep-mining per-host share; 0 = default
+	SitemapEntries   int `json:"sitemapEntries"`   // entries adopted from the target site robots/sitemap; 0 = default
+	HostEntries      int `json:"hostEntries"`      // entries adopted per host discovered by the wildcard; 0 = default
+	HostEntriesTotal int `json:"hostEntriesTotal"` // total entries adopted across the hosts discovered by the wildcard; 0 = default
 }
 
-// 通配符扫描的固定闸门。
+// The fixed gates of a wildcard scan.
 //
-// 每主机页数以前是写死在 buildScanConfig 里的, 界面上既看不到也调不了,
-// 而它撞顶时又不出声 —— 使用者只会觉得"页数怎么没到上限就停了"。
-// 现在可以在界面上调, 默认值不变。最多主机数暂时不开放: 归档按主机单独查询那条路
-// (passive.perHostMaxHosts) 也卡着同一个数, 只调这一头会造成半截生效。
+// Pages per host used to be hard-coded in buildScanConfig, where the UI could neither see it nor
+// change it, and it said nothing when it was reached -- the user only felt that "the scan stopped
+// before the page cap". It can be set from the UI now, with the default unchanged. The maximum
+// number of hosts is not exposed yet: the per-host archive query path (passive.perHostMaxHosts) is
+// held back by the same number, so changing only this end would take effect half way.
 const (
 	DefaultPagesPerHost = 200
 	defaultMaxHosts     = 40
 )
 
-// maxEventsKept 限制单次扫描在内存里留多少条事件。
+// maxEventsKept limits how many events one scan keeps in memory.
 //
-// 一次大站点扫描能产出几万条进度, 全留着会把内存吃光, 界面也渲染不动。
-// 发现本身不受这个限制 —— 那是结果, 一条都不能丢。
+// One large-site scan can produce tens of thousands of progress lines; keeping all of them eats the
+// memory and the UI can no longer render. The findings themselves are not subject to this limit --
+// those are the results, and not one of them may be lost.
 const maxEventsKept = 4000
 
-// Manager 管理所有扫描。
+// Manager manages all scans.
 type Manager struct {
 	mu    sync.RWMutex
 	scans map[string]*Scan
-	order []string // 按开始时间倒序
-	dir   string   // 历史落盘目录
+	order []string // in reverse order of start time
+	dir   string   // the directory history is written to
 }
 
-// NewManager 构造管理器, dir 用于把历史扫描落盘。
+// NewManager builds the manager; dir is used to write the scan history to disk.
 func NewManager(dir string) *Manager {
 	m := &Manager{scans: map[string]*Scan{}, dir: dir}
 	m.loadHistory()
 	return m
 }
 
-// Start 发起一次扫描, 立刻返回, 扫描在后台跑。
+// Start kicks off a scan, returns immediately, and the scan runs in the background.
 func (m *Manager) Start(req ScanRequest) (*Scan, error) {
 	cfg, opts, err := buildScanConfig(req)
 	if err != nil {
@@ -187,8 +197,10 @@ func (m *Manager) Start(req ScanRequest) (*Scan, error) {
 	m.trimEventsLocked()
 	m.mu.Unlock()
 
-	// 扫描一开始就存一份, 之后每隔一段时间存当前的发现 (见 checkpointLoop)。
-	// 以前只在收尾时写盘, 服务进程中途没了, 这次扫描连"跑过"的痕迹都没有。
+	// Save a copy as soon as the scan starts, and then save the current findings every so often
+	// (see checkpointLoop).
+	// It used to write to disk only when finishing up, so if the service process disappeared half
+	// way, the scan left not even a trace of having run.
 	m.persist(s)
 	done := make(chan struct{})
 	go m.checkpointLoop(s, done)
@@ -197,11 +209,12 @@ func (m *Manager) Start(req ScanRequest) (*Scan, error) {
 		defer cancel()
 		sink := &scanSink{s: s}
 		res, err := engine.Run(ctx, cfg, opts, sink)
-		// 收尾前把合流缓冲里攒着的最后一条进度冲出去。
+		// Before finishing up, flush the last progress line still held in the merge buffer.
 		//
-		// 进度是按频率取样发出的, 最后一条多半还在缓冲里。不冲的话,
-		// 界面上的计数会停在采样到的那一刻 —— 短扫描尤其明显,
-		// 整轮只采到一两次, 数字看起来像是扫了个寂寞。
+		// Progress is sampled and emitted at a fixed rate, so the last line is most likely still in
+		// the buffer. Without the flush, the counters in the UI stop at the moment of the last
+		// sample -- which is especially obvious on a short scan, where the whole round only sampled
+		// once or twice and the numbers make it look as if the scan found nothing to do.
 		sink.close()
 		s.finish(res, err, ctx.Err() != nil)
 		close(done)
@@ -210,14 +223,17 @@ func (m *Manager) Start(req ScanRequest) (*Scan, error) {
 	return s, nil
 }
 
-// checkpointEvery 是扫描进行中把当前结果写盘的间隔 (变量: 测试要调小)。
+// checkpointEvery is the interval at which the current result is written to disk while the scan runs
+// (a variable: the tests need to shorten it).
 var checkpointEvery = 15 * time.Second
 
-// checkpointLoop 在扫描进行中定期把当前的发现存到磁盘。
+// checkpointLoop periodically saves the current findings to disk while the scan runs.
 //
-// 服务进程可能在扫描中途消失 (被杀、机器内存吃紧、断电), 那时内存里的发现就全没了。
-// 存档之后, 重启只会丢最后一个间隔内的发现, 记录也会以"已停止"留在历史里。
-// 只有发现数或撞顶记录变了才写: 没变化的间隔什么都不做, 大扫描的开销就是几十秒一次的小文件写。
+// The service process may disappear in the middle of a scan (killed, the machine running short of
+// memory, a power cut), and the findings in memory are then all gone. With the checkpoint, a restart
+// only loses the findings from the last interval, and the record stays in the history as "Stopped".
+// It only writes when the finding count or the cap-hit record changed: an interval with no change
+// does nothing, so the cost on a large scan is one small file write every few tens of seconds.
 func (m *Manager) checkpointLoop(s *Scan, done <-chan struct{}) {
 	t := time.NewTicker(checkpointEvery)
 	defer t.Stop()
@@ -234,7 +250,8 @@ func (m *Manager) checkpointLoop(s *Scan, done <-chan struct{}) {
 			if !running || (nf == lastFindings && nc == lastCaps) {
 				continue
 			}
-			// 写成功了才记"已存": 失败 (磁盘满、文件被占用) 下个间隔还要再试。
+			// Only count it as "saved" once the write succeeded: on failure (disk full, file in use)
+			// the next interval has to try again.
 			if m.persist(s) {
 				lastFindings, lastCaps = nf, nc
 			}
@@ -242,7 +259,7 @@ func (m *Manager) checkpointLoop(s *Scan, done <-chan struct{}) {
 	}
 }
 
-// Get 取一次扫描。
+// Get fetches one scan.
 func (m *Manager) Get(id string) (*Scan, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -250,7 +267,7 @@ func (m *Manager) Get(id string) (*Scan, bool) {
 	return s, ok
 }
 
-// List 按开始时间倒序返回全部扫描。
+// List returns every scan in reverse order of start time.
 func (m *Manager) List() []*Scan {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -263,7 +280,7 @@ func (m *Manager) List() []*Scan {
 	return out
 }
 
-// Stop 请求停止一次扫描。已经跑出来的结果会保留。
+// Stop asks for a scan to stop. The results already produced are kept.
 func (m *Manager) Stop(id string) bool {
 	s, ok := m.Get(id)
 	if !ok {
@@ -278,7 +295,7 @@ func (m *Manager) Stop(id string) bool {
 	return true
 }
 
-// Delete 删除一次扫描的记录。
+// Delete removes the record of one scan.
 func (m *Manager) Delete(id string) bool {
 	m.mu.Lock()
 	s, ok := m.scans[id]
@@ -300,18 +317,20 @@ func (m *Manager) Delete(id string) bool {
 	}
 	if m.dir != "" {
 		s.pmu.Lock()
-		s.removed = true // 还在收尾的扫描不能再把它写回磁盘
+		s.removed = true // a scan that is still finishing up must not write it back to disk
 		_ = os.Remove(filepath.Join(m.dir, s.ID+".json"))
 		s.pmu.Unlock()
 	}
 	return true
 }
 
-// ---- Scan 自身的事件收发 ----
+// ---- Scan's own event send and receive ----
 
-// Subscribe 订阅实时事件, 返回已发生的事件与后续事件的通道。
+// Subscribe subscribes to live events and returns the events that have already happened plus a
+// channel for the ones that follow.
 //
-// 先给历史再给增量, 中间不加锁间隙, 否则页面刷新时会漏掉正在发生的那几条。
+// The history comes first and the increments second, with no unlocked gap in between; otherwise a
+// page refresh would miss the few events happening right then.
 func (s *Scan) Subscribe() ([]Event, chan Event, func()) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -331,7 +350,7 @@ func (s *Scan) Subscribe() ([]Event, chan Event, func()) {
 	return past, ch, cancel
 }
 
-// emit 记录并广播一条事件。
+// emit records and broadcasts one event.
 func (s *Scan) emit(kind, text string, data any) {
 	var raw json.RawMessage
 	if data != nil {
@@ -345,20 +364,22 @@ func (s *Scan) emit(kind, text string, data any) {
 	ev := Event{Seq: s.seq, Kind: kind, At: time.Now(), Text: text, Data: raw}
 	s.events = append(s.events, ev)
 	if len(s.events) > s.maxKeep {
-		// 丢最旧的。界面上翻到几万条之前的进度没有意义,
-		// 真正要留的结果在 Findings 里, 不受影响。
+		// Drop the oldest. Paging back to progress from tens of thousands of lines ago is pointless
+		// in the UI, and the results that really have to be kept are in Findings, which is unaffected.
 		s.events = s.events[len(s.events)-s.maxKeep:]
 	}
 	s.broadcastLocked(ev)
 	s.mu.Unlock()
 }
 
-// broadcastLocked 把事件推给所有订阅者, 调用时必须已持有 s.mu。
+// broadcastLocked pushes the event to every subscriber; s.mu must already be held when calling it.
 //
-// 发送必须在锁里做: 订阅者取消和扫描收尾都是在同一把锁里 close(ch) 的,
-// 如果先解锁再发, 就可能对一个刚被关掉的通道发送 —— 那是不可恢复的 panic,
-// 会把整个服务进程 (连同正在跑的其他长扫描) 一起带走。
-// 发送是非阻塞的, 订阅者跟不上就丢这一条, 不能让它把扫描拖住, 所以在锁里做没有死锁风险。
+// The send has to happen inside the lock: a subscriber cancelling and a scan finishing up both
+// close(ch) under that same lock, so if we unlocked first and sent afterwards, we could send on a
+// channel that was just closed -- that is an unrecoverable panic, and it would take the whole
+// service process down with it (along with the other long scans still running).
+// The send is non-blocking: if a subscriber cannot keep up, this event is dropped rather than being
+// allowed to hold the scan back, so doing it inside the lock carries no deadlock risk.
 func (s *Scan) broadcastLocked(ev Event) {
 	for ch := range s.subs {
 		select {
@@ -368,7 +389,7 @@ func (s *Scan) broadcastLocked(ev Event) {
 	}
 }
 
-// emitRaw 发一条已经序列化好的事件。合流补发时用。
+// emitRaw emits an event that is already serialised. Used when the merge buffer flushes a late one.
 func (s *Scan) emitRaw(kind string, raw json.RawMessage) {
 	s.mu.Lock()
 	s.seq++
@@ -381,7 +402,7 @@ func (s *Scan) emitRaw(kind string, raw json.RawMessage) {
 	s.mu.Unlock()
 }
 
-// Events 返回当前已记录的事件副本。
+// Events returns a copy of the events recorded so far.
 func (s *Scan) Events() []Event {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -390,7 +411,7 @@ func (s *Scan) Events() []Event {
 	return out
 }
 
-// Snapshot 返回一份可以直接序列化的快照。
+// Snapshot returns a copy that can be serialised directly.
 func (s *Scan) Snapshot() *Scan {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -419,14 +440,18 @@ func (s *Scan) finish(res *engine.Result, err error, canceled bool) {
 	}
 	if res != nil && res.Report != nil {
 		sum := res.Report.Summary
-		// 引擎在没有任何上限卡住时不写覆盖情况 (命令行的 JSON 报告保持原样)。
-		// 网页版的历史记录要靠"有没有这一项"分辨"确实没被截断"和"加这个功能之前的老记录",
-		// 所以这里补一个全零的。
+		// The engine does not write the coverage when no cap held anything back (the JSON report of
+		// the command line stays as it is).
+		// The history record of the web version has to tell "genuinely not truncated" from "an old
+		// record from before this feature" by whether there is a coverage item, so here we fill in
+		// an all-zero one.
 		if sum.Coverage == nil {
 			sum.Coverage = &report.Coverage{}
 		}
-		// 历史记录一律带上完整的抓取账目 (命令行 JSON 只在退化的扫描里才带): 界面要在没有任何
-		// 上限撞顶时也能告诉使用者"发现的地址为什么没抓", 老记录没有这一项, 界面按没有处理。
+		// A history record always carries the full crawl ledger (the command-line JSON only carries
+		// it for a degenerate scan): the UI has to be able to tell the user "why discovered URLs were
+		// not fetched" even when no cap was reached at all. An old record does not have this item,
+		// and the UI treats it as absent.
 		if res.Diagnostics != nil {
 			sum.Diagnostics = res.Diagnostics
 		}
@@ -441,7 +466,8 @@ func (s *Scan) finish(res *engine.Result, err error, canceled bool) {
 	s.mu.Unlock()
 
 	s.emit("state", string(state), map[string]any{"state": state})
-	// 收尾时关掉所有订阅, 让 SSE 连接干净地结束而不是一直挂着。
+	// On finishing up, close every subscription so the SSE connections end cleanly instead of
+	// hanging around forever.
 	s.mu.Lock()
 	for _, ch := range subs {
 		if _, ok := s.subs[ch]; ok {
@@ -452,34 +478,37 @@ func (s *Scan) finish(res *engine.Result, err error, canceled bool) {
 	s.mu.Unlock()
 }
 
-// ---- 引擎回调 ----
+// ---- engine callbacks ----
 
-// progressHz 是进度事件推给界面的最高频率。
+// progressHz is the maximum rate at which progress events are pushed to the UI.
 //
-// 扫描器每测完一个注入点就回调一次, 一次大扫描能推出几万条。浏览器要为
-// 每条 SSE 消息单独调度一个任务, 量一大主线程就被这些任务填满 ——
-// 表现出来就是页面卡、鼠标移动都发黏。
+// The scanner calls back once for every injection point it finishes, and one large scan can push
+// out tens of thousands of them. The browser has to schedule a separate task for each SSE message,
+// and once the volume is high the main thread is filled with those tasks -- which shows up as a
+// stuttering page where even moving the mouse feels sticky.
 //
-// 进度是"最新的那条说了算"的东西: 中间掉几条没有任何损失, 因为每条都带着
-// 完整的 done/total。所以按固定频率取最新的一条推出去就够了,
-// 一秒二十次已经远超人眼能分辨的更新速度。
+// Progress is the kind of thing where "the latest one wins": dropping a few in between loses
+// nothing, because every one of them carries the complete done/total. So taking the latest one at a
+// fixed rate and pushing that is enough, and twenty times a second is already far beyond the update
+// rate the human eye can tell apart.
 const progressHz = 20
 
-// 发现和日志不受这个限制。它们是结果不是进度, 一条都不能丢,
-// 而且本来就稀疏, 不会造成压力。
+// Findings and logs are not subject to this limit. They are results, not progress; not one of them
+// may be lost, and they are sparse to begin with, so they put no pressure on anything.
 type scanSink struct {
 	s *Scan
 
 	mu       sync.Mutex
 	lastSent time.Time
-	pending  *Event // 攒下的最新一条进度, 到点就发
+	pending  *Event // the latest progress line held back, to be sent when the time comes
 	timer    *time.Timer
 }
 
-// throttle 按频率上限发出一条进度事件。
+// throttle emits one progress event within the rate limit.
 //
-// 没到点就把它记下来覆盖掉上一条, 并安排一个定时器把最后这条补发出去 ——
-// 否则扫描结束前的最后几条会永远卡在缓冲里, 界面上的数字停在半路。
+// If the time has not come, it records the line, overwriting the previous one, and schedules a timer
+// to send this last one later -- otherwise the last few lines before the scan ends would be stuck in
+// the buffer forever and the numbers in the UI would stop half way.
 func (k *scanSink) throttle(kind string, data any) {
 	raw, err := json.Marshal(data)
 	if err != nil {
@@ -494,8 +523,9 @@ func (k *scanSink) throttle(kind string, data any) {
 		k.s.emitRaw(kind, raw)
 		return
 	}
-	// 还没到点: 覆盖掉上一条攒着的, 并安排补发。
-	// 覆盖是对的 —— 每条进度都自带完整的 done/total, 旧的那条已经没有意义。
+	// The time has not come yet: overwrite the previous held-back line and schedule the late send.
+	// Overwriting is right -- every progress line carries its own complete done/total, so the old
+	// one no longer means anything.
 	k.pending = &Event{Kind: kind, Data: raw}
 	if k.timer == nil {
 		k.timer = time.AfterFunc(interval, k.flushPending)
@@ -505,7 +535,7 @@ func (k *scanSink) throttle(kind string, data any) {
 	k.mu.Unlock()
 }
 
-// close 停掉定时器并立刻发出最后一条待发进度。
+// close stops the timer and immediately emits the last pending progress line.
 func (k *scanSink) close() {
 	k.mu.Lock()
 	if k.timer != nil {
@@ -531,11 +561,13 @@ func (k *scanSink) Log(format string, args ...any) {
 	k.s.emit("log", strings.TrimRight(fmt.Sprintf(format, args...), "\n"), nil)
 }
 
-// 编译期确认 scanSink 满足可选的 CapNotifier —— 方法名一旦改错, 类型断言会静默失败,
-// 界面上就再也收不到撞顶通知。
+// Confirm at compile time that scanSink satisfies the optional CapNotifier -- the moment a method
+// name is changed wrongly, the type assertion fails silently and the UI never receives a cap-hit
+// notification again.
 var _ engine.CapNotifier = (*scanSink)(nil)
 
-// CapHit 实现 engine.CapNotifier: 某道上限第一次撞顶时记一笔并推给界面。
+// CapHit implements engine.CapNotifier: when some cap is reached for the first time, record it and
+// push it to the UI.
 func (k *scanSink) CapHit(kind string) {
 	k.s.mu.Lock()
 	for _, h := range k.s.CapHits {
@@ -549,8 +581,8 @@ func (k *scanSink) CapHit(kind string) {
 	k.s.emit("cap", kind, nil)
 }
 
-// Verbose 不推给界面。详细日志的量太大, 而且对使用者没有意义 ——
-// 需要排查时用命令行加 -v。
+// Verbose is not pushed to the UI. The volume of verbose logging is too large, and it means nothing
+// to the user -- when it is needed for troubleshooting, use the command line with -v.
 func (k *scanSink) Verbose(format string, args ...any) {}
 
 func (k *scanSink) CrawlProgress(done, queued int, url, note string) {
@@ -571,17 +603,18 @@ func (k *scanSink) Finding(f *model.Finding, seq int) {
 	k.s.emit("finding", "", map[string]any{"seq": seq, "finding": f})
 }
 
-// ---- 配置转换 ----
+// ---- configuration conversion ----
 
-// buildScanConfig 把界面发来的参数变成引擎需要的配置。
+// buildScanConfig turns the parameters sent by the UI into the configuration the engine needs.
 func buildScanConfig(req ScanRequest) (*config.Config, engine.Options, error) {
 	var opts engine.Options
 	target := strings.TrimSpace(req.Target)
 	if target == "" {
-		return nil, opts, fmt.Errorf("请填写扫描目标")
+		return nil, opts, fmt.Errorf("enter a scan target")
 	}
 
-	// 可调上限先校验: 负数、超过最大值的取值直接报错并写明最大值, 不悄悄夹小。
+	// Validate the adjustable caps first: a negative value or one above the max value is reported as
+	// an error, stating the max value, instead of being quietly clamped.
 	caps := crawler.CapOptions{
 		DeepFetches: req.DeepFetches, DeepPerHost: req.DeepPerHost, SitemapEntries: req.SitemapEntries,
 		HostEntries: req.HostEntries, HostEntriesTotal: req.HostEntriesTotal,
@@ -620,30 +653,35 @@ func buildScanConfig(req ScanRequest) (*config.Config, engine.Options, error) {
 	cfg.Cookies = req.Cookie
 	cfg.TestPath = !req.NoPath
 	cfg.TestCombo = !req.NoCombo
-	// 界面上不提供"发送攻击载荷"和"存储型"两个开关。
+	// The UI offers no switch for "send attack payloads" or for "stored".
 	//
-	// 前者会把扫描特征暴露给防护设备, 值不值得冒这个险只有人能判断,
-	// 放在按钮后面太容易误点; 后者会往目标系统写数据。两件事都该在
-	// 命令行上显式要求 (--confirm / --stored), 不该是界面上的一个勾。
+	// The former exposes the scan's signature to the WAF, and only a human can judge whether that
+	// risk is worth taking; behind a button it is far too easy to click by mistake. The latter writes
+	// data into the target system. Both are things that should be asked for explicitly on the command
+	// line (--confirm / --stored), not be a checkbox in the UI.
 	cfg.EnableStored = false
 	cfg.VerifyExec = !req.NoBrowser
 	cfg.EnableDOM = !req.NoBrowser
 
 	opts.NoPassive = req.NoPassive
 	opts.Sequential = req.Sequential
-	// 原样传给引擎, 不和 Sequential / NoBrowser 折叠: 同时勾选时引擎会在日志里说明为什么没生效。
+	// Passed to the engine as it is, not folded together with Sequential / NoBrowser: when they are
+	// checked at the same time the engine explains in the log why it was ignored.
 	opts.ParallelDOM = req.ParallelDOM
-	// 0 表示按请求预算自动推算。
+	// 0 derives it from the request budget automatically.
 	//
-	// 原来这里写死 3000, 而命令行写死 800 —— 同一个工具两套覆盖面,
-	// 谁都没说过为什么。现在两边都走同一套推算, 预算调大覆盖面就跟着涨。
+	// This used to be hard-coded at 3000 while the command line was hard-coded at 800 -- one tool
+	// with two coverage figures, and nobody ever said why. Both sides now go through the same
+	// derivation, so raising the budget makes the coverage grow with it.
 	//
-	// 统一本身是对的, 但第一版统一到了错误的基数上: 推算用的
-	// requestsPerEndpoint 高估了二十多倍, 默认预算只推出 914 个端点,
-	// 等于把网页版的归档覆盖面砍掉三分之二。example.com 上的后果是
-	// 反射型发现从 8 条掉到 2 条, 丢的全是只存在于归档里的端点。
-	// 基数重新标定之后默认推出三千二百个, 回到了原来那个经验值附近。
-	// 教训: 把两个数统一成一个之前, 先确认新的那个不比旧的差。
+	// Unifying them was right in itself, but the first version unified them onto the wrong base: the
+	// requestsPerEndpoint used in the derivation overestimated by more than twentyfold, so the
+	// default budget only derived 914 endpoints -- which cut the archive coverage of the web version
+	// by two thirds. On example.com the consequence was that Reflected findings fell from 8 to 2,
+	// and everything lost was an endpoint that existed only in the archives. After the base was
+	// recalibrated the default derives three thousand two hundred, back near that original empirical
+	// value. The lesson: before unifying two numbers into one, confirm that the new one is not worse
+	// than the old one.
 	opts.PassiveMax = 0
 	opts.PagesPerHost = DefaultPagesPerHost
 	if req.PagesPerHost > 0 {
@@ -657,35 +695,42 @@ func buildScanConfig(req ScanRequest) (*config.Config, engine.Options, error) {
 	return cfg, opts, nil
 }
 
-// effectiveRequest 把请求里的数值替换成引擎实际采用的值。
+// effectiveRequest replaces the numbers in the request with the values the engine actually adopted.
 //
-// 界面发来 0 或负数时引擎会悄悄改回默认值 (每秒请求数除外: API 传 0 表示不限速,
-// 引擎照办), 留档如果照抄请求, 历史里就会写着"并发 -3"而实际跑的是 10 ——
-// 事后没法靠留档还原这次扫描是怎么配的。
+// When the UI sends 0 or a negative number the engine quietly puts the default back (requests per
+// second excepted: the API passing 0 means no rate limit, and the engine does as it is told). If the
+// record copied the request verbatim, the history would say "concurrency -3" while what actually ran
+// was 10 -- and afterwards there would be no way to reconstruct from the record how this scan was
+// configured.
 func effectiveRequest(req ScanRequest, cfg *config.Config, opts engine.Options) ScanRequest {
-	// 目标写成 *.example.com 时不勾选项也是通配符模式 (buildScanConfig 里认的),
-	// 留档要记生效的模式, 界面才知道该显示每主机页数、再扫时才会勾上。
+	// A target written as *.example.com is wildcard mode even without the checkbox (buildScanConfig
+	// recognises it), and the record has to note the mode that took effect, so the UI knows to show
+	// Pages per host and so a rescan has it checked.
 	req.Wildcard = len(opts.Wildcards) > 0
-	// ParallelDOM 是纯开关, 按请求里给的原样留档 ("再扫一次"会带上它)。
+	// ParallelDOM is a pure switch, recorded exactly as the request gave it ("scan it again" will
+	// carry it along).
 	req.Depth = cfg.MaxDepth
 	req.MaxPages = cfg.MaxPages
 	req.MaxRequests = cfg.MaxRequests
 	req.Rate = cfg.RateLimit
 	req.Concurrency = cfg.Concurrency
 	req.PagesPerHost = opts.PagesPerHost
-	// 五个可调上限原样留档: 进来时已经过 Validate (没有负数、没有超限), 缺省的 0 就是默认,
-	// 老记录没有这几项读出来也是 0 —— 界面一律按"0 = 默认"显示, 所以不必在这里换成数字。
+	// The five adjustable caps are recorded as they are: they have already been through Validate on
+	// the way in (no negative value, nothing over the limit), and an absent 0 is the default; an old
+	// record does not have these items and also reads back as 0 -- the UI always displays "0 =
+	// default", so there is no need to turn them into numbers here.
 	return req
 }
 
-// ---- 历史落盘 ----
+// ---- writing the history to disk ----
 
-// persist 把一次扫描当前的记录写到磁盘, 返回是否写成功。
+// persist writes the current record of one scan to disk and returns whether the write succeeded.
 func (m *Manager) persist(s *Scan) bool {
 	if m.dir == "" {
 		return false
 	}
-	// 快照要在锁里取: 较晚拿到锁的写手一定取到较新的内容。
+	// The snapshot has to be taken inside the lock: the writer that gets the lock later is certain to
+	// take the newer content.
 	s.pmu.Lock()
 	defer s.pmu.Unlock()
 	if s.removed {
@@ -701,11 +746,14 @@ func (m *Manager) persist(s *Scan) bool {
 	return writeFileSafely(filepath.Join(m.dir, s.ID+".json"), b)
 }
 
-// writeFileSafely 先写临时文件再改名: 写到一半进程没了, 旧的完整存档还在,
-// 不会留下一个读不出来的半截文件 (读不出来的会在加载时被整条跳过)。
+// writeFileSafely writes a temporary file first and then renames it: if the process dies half way
+// through the write, the old complete record is still there and no unreadable half file is left
+// behind (an unreadable one is skipped entirely when loading).
 //
-// Windows 上改名覆盖一个正被别的进程打开着的文件会失败 (杀毒软件、索引服务扫到它时常见),
-// 所以改名重试几次; 仍不行就退回到直接覆盖写 —— 这是改动之前的做法, 至少不比以前差。
+// On Windows, renaming over a file that another process has open fails (common when antivirus or
+// the indexing service is scanning it), so the rename is retried a few times; if it still does not
+// work, it falls back to overwriting directly -- that is what was done before the change, so at
+// least it is no worse than before.
 func writeFileSafely(path string, b []byte) bool {
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, b, 0o600); err == nil {
@@ -741,13 +789,15 @@ func (m *Manager) loadHistory() {
 		if err := json.Unmarshal(b, &s); err != nil || s.ID == "" {
 			continue
 		}
-		// 上次没跑完就退出的, 状态停在 running, 纠正成中断。
-		// 结束时间取存档文件最后一次写入的时刻 (最后一次有进展的时间), 界面算耗时要用;
-		// Error 里说明原因, 区别于使用者自己点的"停止"。
+		// One that exited last time before finishing has its state stuck at running; correct it to
+		// interrupted.
+		// The finish time is taken from the moment the record file was last written (the last time
+		// there was any progress), which the UI needs to work out the elapsed time; Error explains
+		// the reason, telling it apart from a "Stop" the user clicked themselves.
 		if s.State == StateRunning {
 			s.State = StateStopped
 			if s.Error == "" {
-				s.Error = "服务在扫描进行中退出, 保留的是最后一次存档时的发现"
+				s.Error = "the service exited while the scan was running; what is kept are the findings as of the last checkpoint"
 			}
 			if s.Finished.IsZero() {
 				if fi, err := e.Info(); err == nil {
@@ -766,19 +816,20 @@ func (m *Manager) loadHistory() {
 	}
 }
 
-// maxScansWithEvents 限制内存里保留事件日志的扫描数。
+// maxScansWithEvents limits how many scans keep their event log in memory.
 //
-// 事件是给"正在看"的界面用的实时进度, 每次扫描最多 maxEventsKept 条。
-// 服务模式一开就是几天不关, 每跑一轮就多留一份, 只增不减 —— 这是这个
-// map 上唯一没有上界的东西。
+// Events are the live progress used by a UI that is "watching right now", at most maxEventsKept per
+// scan. Service mode is started and left running for days, and every round that runs leaves one more
+// copy behind, growing and never shrinking -- this is the only thing on that map with no upper bound.
 //
-// 结束了的旧扫描不需要事件: 真正的结果在 Findings 和 Summary 里, 它们
-// 一条不动; 而事件本来就不落盘 (见 Snapshot), 重启之后同样是空的。
-// 所以过了这个数就把更旧的那些事件放掉, 内存占用从"随开机时长线性增长"
-// 变成有上界。
+// An old scan that has finished does not need its events: the real results are in Findings and
+// Summary, and those are not touched at all; events are not written to disk anyway (see Snapshot),
+// so after a restart they are empty just the same. So past this number the events of the older ones
+// are released, and the memory use changes from "growing linearly with uptime" to having an upper
+// bound.
 const maxScansWithEvents = 20
 
-// trimEventsLocked 释放较旧的已结束扫描的事件日志。调用方必须持有 m.mu。
+// trimEventsLocked releases the event logs of the older finished scans. The caller must hold m.mu.
 func (m *Manager) trimEventsLocked() {
 	if len(m.order) <= maxScansWithEvents {
 		return
@@ -789,8 +840,9 @@ func (m *Manager) trimEventsLocked() {
 			continue
 		}
 		s.mu.Lock()
-		// 还在跑的, 或还有界面连着看进度的, 都不能动 ——
-		// 前者还在往里写, 后者刷新页面时要靠它补历史。
+		// One still running, or one that still has a UI connected watching the progress, must not be
+		// touched -- the former is still writing into it, and the latter needs it to fill in the
+		// history when the page is refreshed.
 		if s.State != StateRunning && len(s.subs) == 0 {
 			s.events = nil
 		}

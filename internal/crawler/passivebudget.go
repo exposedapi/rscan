@@ -1,70 +1,82 @@
 package crawler
 
-// 归档端点配额与请求预算的换算。
+// Converting between the archive endpoint quota and the request budget.
 //
-// 原来的 800 是个写死的数, 而它的理由写着"防止超大站点把预算吃光" ——
-// 一道本该保护预算的闸门, 自己却不看预算有多大。这是设计上的缺陷:
-// 把 --max-requests 调到十万, 采纳的端点数一点不变, 多出来的预算白放着;
-// 反过来把预算压到两千, 800 个端点又会把它吃穿。
+// The old 800 was a hard-coded number, and the reason given for it was "keeps a huge site from
+// eating the whole budget" -- a gate that was supposed to protect the budget, yet never looked at
+// how large the budget was. That is a design flaw: turn --max-requests up to a hundred thousand and
+// the number of adopted endpoints does not move at all, so the extra budget sits there unused; turn
+// the budget down to two thousand the other way and 800 endpoints will eat right through it.
 //
-// 换算基数见下面 requestsPerEndpoint 的注释 —— 它被重新标定过一次,
-// 上一版高估了二十多倍, 直接导致归档覆盖面塌到 3.5%, 扫不到东西。
+// For the conversion base see the comment on requestsPerEndpoint below -- it was recalibrated once,
+// the previous version overestimated it by more than twentyfold, and that directly collapsed
+// archive coverage to 3.5%, so nothing was found.
 const (
-	// requestsPerEndpoint 是一个归档端点实际折合多少个请求。
+	// requestsPerEndpoint is how many requests one archive endpoint actually works out to.
 	//
-	// 四。这个数被重新标定过一次, 上一版是 14, 高估了二十多倍,
-	// 而代价是实打实的漏报 —— 详情值得写清楚, 免得再犯。
+	// Four. This number was recalibrated once; the previous version was 14, an overestimate of more
+	// than twentyfold, and the price was genuine missed findings -- the details are worth writing
+	// down so it does not happen again.
 	//
-	// 错在哪: 14 是拿"一次扫描的总请求数 ÷ 当时的归档配额"算出来的。
-	// 那个分子里装着爬页面、抓脚本、探测爬虫自己发现的端点 —— 全部成本
-	// 都被记到了归档端点头上。这不是测量, 是记账记错了科目。
+	// Where it went wrong: 14 was computed as "the total request count of one scan / the archive
+	// quota at the time". That numerator holds crawling pages, fetching scripts and probing the
+	// endpoints the crawler found itself -- every one of those costs was booked against the archive
+	// endpoints. That is not a measurement, it is booking costs to the wrong account.
 	//
-	// 真正的边际成本是这么测的 (某科研站, --max-pages 1 把爬取成本压到常数,
-	// 只变归档配额):
+	// The real marginal cost was measured like this (a research site, --max-pages 1 to hold the crawl
+	// cost constant, varying only the archive quota):
 	//
-	//     配额  50 -> 总请求  853
-	//     配额 400 -> 总请求 1056
-	//     多采纳 350 个端点, 多花 203 个请求 —— 每个 0.58 个。
+	//     quota  50 -> total requests  853
+	//     quota 400 -> total requests 1056
+	//     350 more endpoints adopted, 203 more requests spent -- 0.58 each.
 	//
-	// 便宜得多的原因: 归档地址的参数登记成注入点时按签名去重,
-	// 多采纳的端点里很大一部分是已见形状的变体, 不产生新的探测。
+	// Why it is so much cheaper: when the parameters on an archive URL are registered as injection
+	// points they are deduplicated by signature, and a large share of the extra adopted endpoints are
+	// variants of a shape already seen, which produce no new probe.
 	//
-	// 取 4 而不是 0.58: 头几十个端点是全新的, 单价接近 5;
-	// 而且不同站点的归档密度差很远。留七倍余量, 宁可保守。
-	// 按 4 算, 默认两万预算对应三千二百个端点 —— 正好落在网页版
-	// 原来那个经验值 3000 附近, 而那个值在 example.com 上扫出过 8 条反射型。
-	// 上一版的 914 在同一个目标上只剩 2 条。
+	// 4 rather than 0.58 was chosen: the first few dozen endpoints are brand new and their unit cost
+	// is close to 5; and the archive density of different sites varies widely. Leave sevenfold
+	// headroom, be conservative by preference.
+	// At 4, the default budget of twenty thousand corresponds to three thousand two hundred endpoints
+	// -- right around the 3000 the web UI used to carry as an empirical value, and that value found 8
+	// Reflected findings on example.com. The previous version's 914 left only 2 on the same target.
 	requestsPerEndpoint = 4
 
-	// endpointShare 是归档端点可以占用请求预算的比例, 按百分之几写。
+	// endpointShare is the proportion of the request budget the archive endpoints may take up,
+	// written as a percentage.
 	//
-	// 64%。剩下的留给抓取本身、DOM 检测和浏览器验证。
-	// 这个数原本是倒推出来的: 按改进前每端点 16 个请求算, 默认预算 20000
-	// 正好得到 800, 也就是原来那个写死的值 —— 说明它对默认预算校准得不错,
-	// 问题只在于不跟着预算走。路径去重把每端点成本降到 14 之后,
-	// 同样的比例自然得到 914, 省下的时间直接变成了多扫的端点。
+	// 64%. The rest is left for the crawl itself, DOM detection and browser verification.
+	// This number was originally derived backwards: at the pre-improvement 16 requests per endpoint,
+	// the default budget of 20000 comes out at exactly 800, which is the old hard-coded value -- so it
+	// was calibrated well against the default budget, and the only problem was that it did not follow
+	// the budget. Once path deduplication brought the per-endpoint cost down to 14, the same
+	// proportion naturally gave 914, and the time saved turned directly into more endpoints scanned.
 	endpointSharePercent = 64
 
-	// 上下界。
+	// Lower and upper bounds.
 	//
-	// 下界防止小预算下配额掉到没意义的个位数; 上界防止超大预算下
-	// 一次采纳几万个端点, 那已经超出"一次扫描"该有的规模了。
+	// The lower bound keeps the quota from dropping to a meaningless single digit on a small budget;
+	// the upper bound keeps a huge budget from adopting tens of thousands of endpoints in one go,
+	// which is already beyond the scale "one scan" ought to have.
 	minPassiveEndpoints = 200
-	// 上界从 5000 提到 20000。
+	// The upper bound was raised from 5000 to 20000.
 	//
-	// 五千是按两万预算定的, 预算提到六万之后它会抢先卡住 ——
-	// 推算值 9600 会被它砍回 5000, 等于预算白加。
+	// Five thousand was set against a budget of twenty thousand; once the budget goes up to sixty
+	// thousand it becomes the first thing to bind -- the derived value 9600 gets cut back to 5000, so
+	// the added budget is wasted.
 	//
-	// 两万这个数有实测依据: example.com 归并出 20807 个不同端点,
-	// 也就是说这个上界足够把一个巨型站点的归档端点全部收下。
-	// 按实测边际成本每端点 0.58 个请求算, 两万个端点约合一万两千个请求,
-	// 六万的预算撑得住。
+	// Twenty thousand has measured evidence behind it: example.com merges down to 20807 distinct
+	// endpoints, which is to say this upper bound is enough to take in every archive endpoint of a
+	// giant site. At the measured marginal cost of 0.58 requests per endpoint, twenty thousand
+	// endpoints work out to about twelve thousand requests, which a budget of sixty thousand can
+	// carry.
 	maxPassiveEndpointsCap = 20000
 )
 
-// passiveEndpointBudget 按请求预算算出该采纳多少个归档端点。
+// passiveEndpointBudget works out how many archive endpoints should be adopted, from the request
+// budget.
 //
-// budget <= 0 表示没有预算限制, 这时用上界。
+// budget <= 0 means there is no budget limit, in which case the upper bound is used.
 func passiveEndpointBudget(budget int) int {
 	if budget <= 0 {
 		return maxPassiveEndpointsCap

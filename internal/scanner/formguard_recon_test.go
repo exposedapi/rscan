@@ -16,13 +16,13 @@ import (
 	"github.com/r1s1226/rscan/internal/httpx"
 )
 
-// TestReconNeverPostsDestructiveFormDefaults 守的是: 侦察阶段不能把"默认值说删除"的表单发出去。
+// TestReconNeverPostsDestructiveFormDefaults guards this: the recon stage must not send out a form whose "default value says delete".
 //
-// 破坏性端点的禁令原来只看 action 的地址。Rails/Laravel 的删除按钮是
-// <form method=post action=/posts/5> + _method=delete + 合法的 CSRF 令牌, 隐藏字段 action=remove_all 的批量操作也一样,
-// 地址里一个危险词都没有。登录态扫描 (--cookie) 下, 侦察会把它们和其余字段的默认值一起 POST 出去。
-// 改前: 6 个 POST 里 3 个是破坏性的 (/posts/5 带 _method=delete, /admin/items 带 action=remove_all 两次);
-// 同一个页面上正常的评论表单必须照旧被探测。
+// The ban on destructive endpoints originally looked only at the action's URL. The Rails/Laravel
+// delete button is <form method=post action=/posts/5> + _method=delete + a valid CSRF token, and a bulk operation with the hidden field action=remove_all is the same,
+// with not a single dangerous word in the URL. Under a logged-in scan (--cookie), recon POSTs them out together with the default values of the remaining fields.
+// Before the change: 3 of the 6 POSTs were destructive (/posts/5 with _method=delete, /admin/items with action=remove_all twice);
+// the normal comment form on the same page must still be probed.
 func TestReconNeverPostsDestructiveFormDefaults(t *testing.T) {
 	const index = `<html><body>
 <form method="post" action="/posts/5">
@@ -46,7 +46,7 @@ func TestReconNeverPostsDestructiveFormDefaults(t *testing.T) {
 
 	var (
 		mu    sync.Mutex
-		posts []string // 方法 + 路径 + 请求体
+		posts []string // method + path + body
 	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -59,7 +59,7 @@ func TestReconNeverPostsDestructiveFormDefaults(t *testing.T) {
 			mu.Lock()
 			posts = append(posts, r.URL.Path+" "+r.PostForm.Encode())
 			mu.Unlock()
-			// 把 body / reason 回显出来, 让评论表单的探测有东西可读
+			// reflect body / reason back, so the comment form's probe has something to read
 			fmt.Fprintf(w, "<html><body><p>%s</p></body></html>", r.PostForm.Get("body")+r.PostForm.Get("reason")+r.PostForm.Get("note"))
 			return
 		}
@@ -80,7 +80,7 @@ func TestReconNeverPostsDestructiveFormDefaults(t *testing.T) {
 	cli := httpx.New(cfg)
 	cw := crawler.New(cfg, cli)
 	if err := cw.Run(ctx); err != nil {
-		t.Fatalf("抓取失败: %v", err)
+		t.Fatalf("crawl failed: %v", err)
 	}
 	New(cfg, cli, nil).ScanRecon(ctx, cw.Points())
 
@@ -92,13 +92,13 @@ func TestReconNeverPostsDestructiveFormDefaults(t *testing.T) {
 		vals, _ := url.ParseQuery(body)
 		if strings.EqualFold(vals.Get("_method"), "delete") || vals.Get("action") == "remove_all" ||
 			path == "/session" {
-			t.Errorf("侦察阶段发出了破坏性表单的请求: POST %s", p)
+			t.Errorf("the recon stage sent a request for a destructive form: POST %s", p)
 		}
 		if path == "/comment" {
 			comment++
 		}
 	}
 	if comment == 0 {
-		t.Errorf("正常的评论表单必须照旧探测, 实际 POST 记录: %v", posts)
+		t.Errorf("the normal comment form must still be probed, got POST records: %v", posts)
 	}
 }

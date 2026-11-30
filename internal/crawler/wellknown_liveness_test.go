@@ -13,24 +13,32 @@ import (
 	"github.com/r1s1226/rscan/internal/config"
 )
 
-// 已发现主机 (只出现在 cfg.SeedURLs 里的主机) 的 robots.txt 与 sitemap 读取, 有两个被复审量出来
-// "比改动之前更差"的地方, 这个文件把它们钉死:
+// Reading the robots.txt and the sitemap of a discovered host (a host that appears only in
+// cfg.SeedURLs) has two places the review measured as "worse than before the change", and this
+// file pins them down:
 //
-//  1. 死主机 (--url-file / 通配符里域名已经不存在的): 读取阶段给每个死主机多发 robots.txt 和 sitemap.xml
-//     两个请求, 每个请求都要付满 (1+Retries) 次尝试。40 个死主机: 请求 266 -> 511, DNS 查询 480 -> 960。
-//  2. 读取阶段排在第 0 层之前: 一个把 robots.txt 挂着不回的主机让第一个目标请求白等整个阶段时限
-//     (改动之前 1ms, 之后 10s)。
+//  1. Dead hosts (the ones from --url-file / a wildcard whose domain no longer exists): the read
+//     stage sends two extra requests, robots.txt and sitemap.xml, per dead host, and each request
+//     has to be paid for in full, (1+Retries) attempts. With 40 dead hosts: requests 266 -> 511,
+//     DNS queries 480 -> 960.
+//  2. The read stage used to come before level 0: a single host that hangs on robots.txt without
+//     replying made the first target request wait out the whole phase timeout (1ms before the
+//     change, 10s after).
 //
-// 这个文件里的测试只用 Run、Sent 和公共的构造函数, 不引用任何新增符号, 能原样放到改动之前的代码上跑 ——
-// 那正是"改前失败"的证据。断言都是请求数、DNS 查询数这类不靠运气的量, 时间只留了很宽的余量。
+// The tests in this file use only Run, Sent and the shared constructors, they reference no newly
+// added symbol, and can be run as-is against the code before the change -- which is exactly the
+// evidence that they "fail before the change". The assertions are all request counts and DNS
+// query counts, quantities that do not depend on luck, and the timing ones are left a very wide
+// margin.
 
-// wklHTML 是一个最小的 HTML 页面。
+// wklHTML is a minimal HTML page.
 func wklHTML(w http.ResponseWriter, body string) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	fmt.Fprint(w, "<html><body>"+body+"</body></html>")
 }
 
-// wklFirstHit 记下某个站点上第一次请求 "/" 的时刻: 用来量"第一个目标请求什么时候到"。
+// wklFirstHit records the moment of the first request for "/" on a given site: used to measure
+// "when the first target request arrives".
 type wklFirstHit struct {
 	mu sync.Mutex
 	t  time.Time
@@ -56,7 +64,8 @@ func (f *wklFirstHit) since(start time.Time) time.Duration {
 	return f.t.Sub(start)
 }
 
-// wklLiveHost 是一个存活的已发现主机: robots.txt 声明 /live-dir/, 页面都是普通 HTML。
+// wklLiveHost is a live discovered host: its robots.txt declares /live-dir/, and every page is
+// ordinary HTML.
 func wklLiveHost(t *testing.T) *wktSite {
 	return newWktSite(t, func(w http.ResponseWriter, r *http.Request, o string) {
 		switch r.URL.Path {
@@ -68,27 +77,34 @@ func wklLiveHost(t *testing.T) *wktSite {
 	})
 }
 
-// 死主机 (域名不存在) 不该比没有"读已发现主机"这一步时多花任何请求和 DNS 查询, 也不该拖住第一个目标请求。
+// A dead host (the domain does not exist) must not cost a single request or DNS query more than
+// it would without the "read the discovered hosts" step, and must not hold up the first target
+// request either.
 //
-// 死主机的种子地址本来就要抓 (改动之前就抓), 每个 Do 付满 (1+Retries)=3 次尝试; 那次抓取的结果免费告诉我们
-// 这个主机是死的, 再去读它的 robots.txt 和 sitemap 只是白付两个 Do (6 次尝试)。
-// 存活主机照读, 入口照采纳。
+// The seed URLs of a dead host have to be fetched anyway (they were fetched before the change
+// too), and each Do pays (1+Retries)=3 attempts in full; that fetch tells us for free that the
+// host is dead, so going on to read its robots.txt and sitemap is just paying for two more Do
+// calls (6 attempts) for nothing. A live host is read as before, and its entries are adopted as
+// before.
 func TestDeadSeedHostsCostNothingExtraAndDoNotDelayTheFirstRequest(t *testing.T) {
 	for _, urlsPerHost := range []int{1, 2} {
-		t.Run(fmt.Sprintf("每个死主机%d个种子", urlsPerHost), func(t *testing.T) {
+		t.Run(fmt.Sprintf("%d seeds per dead host", urlsPerHost), func(t *testing.T) {
 			dns := wkStartFakeDNS(t)
 
-			// 先量出一次失败解析要发几个 DNS 查询。这个数随本机配置变:
-			// Linux 上 /etc/resolv.conf 的 search 域会让解析器把名字拼上每个后缀各试一遍,
-			// 而 NXDOMAIN 不像成功解析那样能提前收手, 整张搜索表都得走完 ——
-			// 于是一次解析远不止 A / AAAA 两个查询 (CI 的 ubuntu runner 上实测是本机的两倍)。
-			// 写死 2 的话, 这条断言量的就不是被测行为, 而是跑它的那台机器。
+			// First measure how many DNS queries one failing resolution sends. The number varies
+			// with the local configuration: on Linux the search domains in /etc/resolv.conf make
+			// the resolver append each suffix to the name and try every one of them, and
+			// NXDOMAIN cannot stop early the way a successful resolution does, so the whole
+			// search list has to be walked -- which means one resolution is far more than just
+			// the two A / AAAA queries (measured on the CI ubuntu runner as twice the local
+			// figure). Hard-coding 2 would make this assertion measure not the behaviour under
+			// test but the machine running it.
 			if _, err := net.DefaultResolver.LookupHost(t.Context(), "deadprobe.test"); err == nil {
-				t.Fatal("deadprobe.test 应解析失败")
+				t.Fatal("deadprobe.test should fail to resolve")
 			}
 			perLookup := dns.queries("deadprobe.test")
 			if perLookup < 1 {
-				t.Fatal("假 DNS 一个查询都没收到, 夹具没有生效")
+				t.Fatal("the fake DNS received no query at all, the fixture is not in effect")
 			}
 			var first wklFirstHit
 			apex := newWktSite(t, func(w http.ResponseWriter, r *http.Request, o string) {
@@ -111,7 +127,7 @@ func TestDeadSeedHostsCostNothingExtraAndDoNotDelayTheFirstRequest(t *testing.T)
 				}
 			}
 			c := wktCrawler(t, wktRoots(apex), seeds, func(cfg *config.Config, _ *Crawler) {
-				cfg.Retries = 2 // 默认值: 一个 Do 最多三次尝试, 假 NXDOMAIN 靠它吸收
+				cfg.Retries = 2 // the default: one Do makes at most three attempts, and the fake NXDOMAIN is absorbed by it
 				cfg.AllowHosts = append(cfg.AllowHosts, "*.test")
 				cfg.MaxDepth = 1
 			})
@@ -122,50 +138,59 @@ func TestDeadSeedHostsCostNothingExtraAndDoNotDelayTheFirstRequest(t *testing.T)
 				t.Fatal(err)
 			}
 
-			// 死主机上的请求数 = 客户端总尝试数 - 服务端真的收到的 (存活主机上尝试一次就收到一次)。
-			// 没有任何额外读取时, 恰好是 "种子数 x 三次尝试" (改动之前的花费); 多读 robots.txt 和 sitemap.xml
-			// 每个死主机再多 6 次。
+			// Requests on the dead hosts = total client attempts - what the servers really
+			// received (on a live host one attempt is one receipt). With no extra read at all it
+			// is exactly "number of seeds x three attempts" (the cost before the change); reading
+			// robots.txt and sitemap.xml as well adds 6 more per dead host.
 			deadAttempts := int(c.cli.Sent()) - len(apex.requests()) - len(live.requests())
 			if want := deadURLs * 3; deadAttempts != want {
-				t.Errorf("死主机上的请求数应恰为 %d (%d 个种子 x 3 次尝试, 不多读 robots.txt / sitemap), 实际 %d",
+				t.Errorf("requests on the dead hosts should be exactly %d (%d seeds x 3 attempts, no extra read of robots.txt / sitemap), got %d",
 					want, deadURLs, deadAttempts)
 			}
-			// DNS 查询: 每个种子每次尝试解析一次, 不该比 "种子数 x 三次尝试" 更多。
-			// 减掉标定那次 —— deadprobe.test 也是 "dead" 开头, 会被算进来。
+			// DNS queries: every seed resolves once per attempt, which must not be more than
+			// "number of seeds x three attempts". Subtract the calibration lookup --
+			// deadprobe.test also starts with "dead" and would be counted in.
 			if got, max := dns.queries("dead")-perLookup, perLookup*deadURLs*3; got > max {
-				t.Errorf("死主机的 DNS 查询 %d 次, 不该超过没有读取阶段时的 %d 次 (每次解析 %d 个查询)",
+				t.Errorf("the dead hosts made %d DNS queries, which must not exceed the %d of a run without the read stage (%d queries per resolution)",
 					got, max, perLookup)
 			} else if got < deadURLs*3 {
-				t.Errorf("测试前提不成立: 死主机的 DNS 查询只有 %d 次, 假 DNS 没有接管解析", got)
+				t.Errorf("test precondition not met: the dead hosts made only %d DNS queries, the fake DNS did not take over resolution", got)
 			}
 
-			// 第一个目标请求不等在死主机后面。改动之前它要等在 6 个死主机的 robots.txt + sitemap 重试后面
-			// (每个 Do 光退避就 0.6s, 两个串行 >= 1.2s); 现在是毫秒级。留很宽的余量, 只防退化。
+			// The first target request does not queue behind the dead hosts. Before the change it
+			// had to wait behind the robots.txt + sitemap retries of 6 dead hosts (the backoff
+			// alone is 0.6s per Do, and two of them in series is >= 1.2s); now it is a matter of
+			// milliseconds. A very wide margin is left, this only guards against a regression.
 			if d := first.since(start); d < 0 || d > 700*time.Millisecond {
-				t.Errorf("第一个目标页面请求应在 0.7s 之内, 实际 %v", d)
+				t.Errorf("the first target page request should be within 0.7s, got %v", d)
 			}
 
-			// 存活的已发现主机照读: robots.txt 里声明的目录被抓了。
+			// The live discovered host is read as before: the directory declared in its
+			// robots.txt was fetched.
 			if live.count("/live-dir/") == 0 {
-				t.Errorf("存活主机的 robots.txt 入口没有被抓, 它的请求: %v", live.requests())
+				t.Errorf("the robots.txt entry of the live host was not fetched, its requests: %v", live.requests())
 			}
 			if st := c.WellKnownStats(); st.Hosts != 1 {
-				t.Errorf("只有存活的那一个主机应被读取, 账目 %+v", st)
+				t.Errorf("only that one live host should have been read, ledger %+v", st)
 			}
 		})
 	}
 }
 
-// 一个把 robots.txt 和 sitemap 挂着不回的已发现主机, 不该拖住第一个目标请求。
+// A discovered host that hangs on robots.txt and the sitemap without replying must not hold up
+// the first target request.
 //
-// 读取阶段原来排在第 0 层之前, 挂着的主机让整个阶段跑满时限 (默认 10 秒) 才轮到第一个目标请求,
-// 而改动之前这是 1 毫秒。现在读取排在第 0 层之后: 目标请求马上就发, 存活主机的入口照样采纳。
-// 单并发的时候在途闸门只有一个位置, 也不能让挂着的请求占住它挡在目标请求前面。
+// The read stage used to come before level 0, so a hanging host made the whole stage run out its
+// timeout (10 seconds by default) before the first target request got its turn, where before the
+// change this was 1 millisecond. The read stage now comes after level 0: the target request goes
+// out at once, and the entries of a live host are adopted as before. With a concurrency of one
+// there is only a single in-flight slot, and a hanging request must not be allowed to hold it and
+// block the target request either.
 func TestTarpitDiscoveredHostDoesNotDelayTheFirstTargetRequest(t *testing.T) {
 	for _, conc := range []int{1, 4, 10} {
-		t.Run(fmt.Sprintf("并发%d", conc), func(t *testing.T) {
+		t.Run(fmt.Sprintf("concurrency %d", conc), func(t *testing.T) {
 			old := discoveredPhaseTimeout
-			discoveredPhaseTimeout = 3 * time.Second // 只为让测试不必真等默认时限
+			discoveredPhaseTimeout = 3 * time.Second // only so the test does not have to really wait out the default timeout
 			t.Cleanup(func() { discoveredPhaseTimeout = old })
 
 			var first wklFirstHit
@@ -189,12 +214,12 @@ func TestTarpitDiscoveredHostDoesNotDelayTheFirstTargetRequest(t *testing.T) {
 				}
 				wklHTML(w, "hang host page")
 			})
-			defer close(release) // 挂着的处理器要在服务器关闭之前放走
+			defer close(release) // the hanging handlers have to be released before the server shuts down
 
 			c := wktCrawler(t, wktRoots(apex), wktRoots(live, hang), func(cfg *config.Config, _ *Crawler) {
 				cfg.Concurrency = conc
 				cfg.MaxDepth = 1
-				cfg.Timeout = 15 * time.Second // 与默认一致: 单个请求的超时盖不住阶段时限
+				cfg.Timeout = 15 * time.Second // same as the default: the timeout of a single request does not cover the phase timeout
 			})
 			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 			defer cancel()
@@ -204,28 +229,35 @@ func TestTarpitDiscoveredHostDoesNotDelayTheFirstTargetRequest(t *testing.T) {
 			}
 			total := time.Since(start)
 
-			// 改动之前第一个目标请求要等满阶段时限 (这里 3 秒)。要求 1 秒之内: 留了三倍的余量。
+			// Before the change the first target request had to wait out the whole phase timeout
+			// (3 seconds here). We require it within 1 second: three times the margin.
 			if d := first.since(start); d < 0 || d > time.Second {
-				t.Errorf("挂着的已发现主机让第一个目标请求等了 %v, 应在 1s 之内", d)
+				t.Errorf("the hanging discovered host made the first target request wait %v, it should be within 1s", d)
 			}
-			// 阶段时限本身仍然生效: 整个扫描不会等挂着的主机超过它 (加上抓取本身的余量)。
+			// The phase timeout itself still holds: the whole scan does not wait on the hanging
+			// host for longer than that (plus a margin for the crawl itself).
 			if total > 3*time.Second+2*time.Second {
-				t.Errorf("整个扫描跑了 %v: 挂着的主机不该拖过阶段时限 (3s)", total)
+				t.Errorf("the whole scan took %v: the hanging host must not drag it past the phase timeout (3s)", total)
 			}
-			// 并发 1 时唯一的在途位置被挂着的请求占到阶段时限, 别的主机的读取可能排不上 ——
-			// 老代码同样如此; 并发够用时存活主机的入口必须照样采纳。
+			// At concurrency 1 the single in-flight slot is held by the hanging request until the
+			// phase timeout, so the reads of the other hosts may never get their turn -- the old
+			// code behaves the same way; where there is enough concurrency the entries of the
+			// live host must be adopted as before.
 			if conc >= 4 && live.count("/live-dir/") == 0 {
-				t.Errorf("存活主机的 robots.txt 入口没有被抓, 它的请求: %v", live.requests())
+				t.Errorf("the robots.txt entry of the live host was not fetched, its requests: %v", live.requests())
 			}
 		})
 	}
 }
 
-// 对照: 已发现主机的入口仍然是第 0 层的入口, 后代拿到完整的深度。
+// Control: the entries of a discovered host are still level 0 entries, so their descendants get
+// the full depth.
 //
-// 读取挪到第 0 层之后时, 最省事的写法是把读到的入口当作"途中到达的种子"送进下一层 —— 那样它们的
-// 深度多一层, 最深的那一层页面就抓不到了。这里用一条深度刚好等于 --depth 的链验证: robots.txt 声明 /d0/,
-// /d0/ -> /d1/ -> /d2/, --depth 2 时 /d2/ 必须被抓到 (改动之前也是)。
+// When the read stage moved to after level 0, the laziest way to write it was to feed the entries
+// it read into the next level as "seeds that arrived along the way" -- that would make their
+// depth one level deeper, and the deepest layer of pages would no longer be fetched. This test
+// verifies it with a chain whose depth is exactly --depth: robots.txt declares /d0/, then
+// /d0/ -> /d1/ -> /d2/, and with --depth 2 /d2/ must be fetched (as it was before the change).
 func TestDiscoveredSeedsKeepTheirFullDepth(t *testing.T) {
 	apex := newWktSite(t, func(w http.ResponseWriter, r *http.Request, o string) {
 		if r.URL.Path == "/" {
@@ -261,20 +293,24 @@ func TestDiscoveredSeedsKeepTheirFullDepth(t *testing.T) {
 	}
 	for _, p := range []string{"/d0/", "/d1/", "/d2/"} {
 		if h.count(p) == 0 {
-			t.Errorf("%s 应被抓到 (入口是第 0 层, --depth 2 走得到第 2 层), 请求: %v", p, h.requests())
+			t.Errorf("%s should have been fetched (the entry is at level 0, --depth 2 reaches level 2), requests: %v", p, h.requests())
 		}
 	}
 	if h.count("/d3/") != 0 {
-		t.Errorf("/d3/ 超出 --depth 2, 不该被抓: %v", h.requests())
+		t.Errorf("/d3/ is beyond --depth 2 and should not be fetched: %v", h.requests())
 	}
 }
 
-// 对照: 页数上限撞顶时, 第 0 层里没轮到的地址 (含已发现主机的入口) 仍然记进 cappedPages,
-// 与老代码里"入口在第 0 层的队列里"的记法一样。
+// Control: when the page cap is reached, the URLs at level 0 that never got their turn (including
+// the entries of a discovered host) are still recorded in cappedPages, the same way the old code
+// recorded them when "the entries sat in the level 0 queue".
 //
-// 第 0 层 = 目标首页 + 种子首页 + 6 个 robots 入口 = 8 个地址, --max-pages 6。守恒的是"每个地址要么抓了、
-// 要么记进被页数上限挡下的账里", 一个都不能凭空消失 (页数上限的检查在派发时做, 单并发下比抓完慢一拍,
-// 所以抓 7 个、挡下 1 个 —— 改动之前也是这样, 这里不钉具体拆分)。
+// Level 0 = the target home page + the seed home page + 6 robots entries = 8 URLs, with
+// --max-pages 6. What is conserved is "every URL was either fetched or recorded in the ledger of
+// what the page cap held back", not one of them may vanish into thin air (the page cap check is
+// done at dispatch time, which at concurrency 1 is a beat behind the fetch finishing, so 7 are
+// fetched and 1 is held back -- that is how it was before the change too, and the exact split is
+// not pinned here).
 func TestDiscoveredSeedsCountAgainstThePageCapAtLevelZero(t *testing.T) {
 	apex := newWktSite(t, func(w http.ResponseWriter, r *http.Request, o string) {
 		if r.URL.Path == "/" {
@@ -305,9 +341,9 @@ func TestDiscoveredSeedsCountAgainstThePageCapAtLevelZero(t *testing.T) {
 	}
 	byPages, _ := c.Capped()
 	if byPages == 0 {
-		t.Errorf("--max-pages 6 撞顶了, 没轮到的地址应记进被页数上限挡下的账里, 实际 0 (抓了 %d 页)", len(c.Pages()))
+		t.Errorf("--max-pages 6 was reached, the URLs that never got their turn should be recorded in the ledger of what the page cap held back, got 0 (%d pages fetched)", len(c.Pages()))
 	}
 	if got := len(c.Pages()) + byPages; got != 8 {
-		t.Errorf("第 0 层的 8 个地址要么抓了要么记账, 抓 %d + 记账 %d = %d, 应为 8", len(c.Pages()), byPages, got)
+		t.Errorf("each of the 8 URLs at level 0 was either fetched or recorded, fetched %d + recorded %d = %d, should be 8", len(c.Pages()), byPages, got)
 	}
 }

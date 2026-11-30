@@ -7,7 +7,8 @@ import (
 	"github.com/r1s1226/rscan/internal/model"
 )
 
-// seqCS 是带序列判断能力的字符集, 用来模拟"逐字符都活着但整串被拦"的防护。
+// seqCS is a character set with sequence judgement, used to simulate protection where "every
+// character survives but the whole string is blocked".
 type seqCS struct {
 	fakeCS
 	blocked map[string]bool
@@ -15,62 +16,71 @@ type seqCS struct {
 
 func (c seqCS) AllowsSeq(seq string) bool { return !c.blocked[seq] }
 
-// 逐个字符都活着, 不等于它们连起来也活着。
+// Every character surviving on its own does not mean they survive joined together.
 //
-// 这条守的是一次真实误报。2026-09-23 扫 cafe.example.com 的 OpenerRedirect,
-// 参数被拼进 var resultUrl = "<反射点>"; 引号和反斜杠都转义了,
-// 唯一的出路是 </script> 把脚本块整个闭掉。而 < > / 逐个探测全部存活,
-// 于是判成高危可利用。
+// This one guards a real false positive. On 2026-09-23, scanning the OpenerRedirect on
+// cafe.example.com, the parameter was joined into var resultUrl = "<reflection point>"; quotes
+// and backslashes were both escaped, and the only way out was </script> closing the whole
+// script block. Yet < > / all survived when probed one by one, so it was judged High and
+// exploitable.
 //
-// 真发过去才发现服务端专门盯着 </script 这一串: 一出现就把 < 转成 &lt;,
-// 大小写、空格、斜杠、制表符各种变体统统拦下。那条"高危"根本打不通。
+// Only when it was actually sent did we find the server side watching for exactly the string
+// </script: the moment it appears, < is turned into &lt;, and case, space, slash and tab
+// variants are all blocked. That "High" finding simply does not go through.
 //
-// 字符探针天生看不见这件事 —— 它在每个字符之间插了定界符,
-// 那几个字符从来没有相邻出现过。
+// A character probe is blind to this by construction -- it inserts a delimiter between every
+// character, so those few characters never once appear adjacent.
 func TestScriptCloseSequenceGatesFeasibility(t *testing.T) {
-	// 脚本字符串, 引号和反斜杠被转义, 只剩 </script> 这一条路
+	// a JS string, quotes and backslashes escaped, leaving only the </script> route
 	cs := seqCS{fakeCS: allowAll().without('"', 0x27, 0x5c), blocked: map[string]bool{}}
 
 	if !Feasible(model.CtxScriptString, '"', cs) {
-		t.Fatal("序列没被拦时应当判成可利用 —— </script> 这条路是通的")
+		t.Fatal("it should be judged exploitable when the sequence is not blocked -- the </script> route is open")
 	}
 
 	cs.blocked[ScriptClose] = true
 	if Feasible(model.CtxScriptString, '"', cs) {
-		t.Error("</script 被整串拦下, 引号又出不去, 这里不该再判成可利用")
+		t.Error("</script is blocked as a whole string and the quote cannot get out either, so this should no longer be judged exploitable")
 	}
 }
 
-// 引号没被转义时不该受这个序列影响 —— 闭合引号就够了, 犯不着动脚本块。
+// When the quote is not escaped this sequence should make no difference -- closing the quote is
+// enough, there is no need to touch the script block.
 func TestSequenceBlockDoesNotAffectOtherEscapeRoutes(t *testing.T) {
 	cs := seqCS{fakeCS: allowAll(), blocked: map[string]bool{ScriptClose: true}}
 	if !Feasible(model.CtxScriptString, '"', cs) {
-		t.Error("引号还活着时闭合引号就能出去, 不该因为 </script 被拦就判成打不通")
+		t.Error("when the quote still survives, closing the quote is a way out, so it should not be judged as not going through just because </script is blocked")
 	}
-	// 选出来的载荷里不该再有依赖该序列的那条
+	// the selected payloads should no longer include the one that depends on that sequence
 	for _, c := range Select(model.CtxScriptString, '"', "", cs, 0) {
 		if c.Name == "js-close-script" {
-			t.Error("</script 被拦时不该再推荐 js-close-script")
+			t.Error("js-close-script should no longer be recommended when </script is blocked")
 		}
 	}
 }
 
-// 不支持序列判断的字符集要按老行为走, 不能因为问不到就把结论判没了。
+// A character set that does not support sequence judgement must follow the old behaviour: the
+// verdict must not be thrown away just because it cannot be asked.
 //
-// 语气和字符判定相反, 是刻意的: 字符问不出结论时返回 false (保守, 不凭空
-// claim 可利用); 而序列默认根本不问, 一律返回 false 会把一整类真漏洞连坐掉。
+// The leaning is the opposite of the character verdict's, deliberately: when the characters
+// yield no verdict, false is returned (conservative, no exploitability claimed out of thin
+// air); whereas sequences are not asked about at all by default, so returning false across the
+// board would take a whole class of real vulnerabilities down with it.
 func TestPlainCharSetKeepsOldBehaviour(t *testing.T) {
 	cs := allowAll().without('"', 0x27, 0x5c)
 	if !Feasible(model.CtxScriptString, '"', cs) {
-		t.Error("不带序列能力的字符集应当维持原来的判定")
+		t.Error("a character set without the sequence capability should keep the original verdict")
 	}
 }
 
-// 载荷里出现的结构片段, 必须都声明成序列需求。
+// Every structural fragment that appears in a payload must be declared as a sequence
+// requirement.
 //
-// 漏标一条就白改: 依赖它的那条模板会绕过确认继续成立, 而它和已标的那条
-// 往往走的是同一扇门。实测过 —— 只标了 js-close-script, 结果 js-close-import-b64
-// 顶了上来, 两条都靠 </script 闭合脚本块, 门关着谁也过不去。
+// Leave one undeclared and the fix was for nothing: the template depending on it keeps holding
+// without confirmation, and it often goes through the same door as the one that was declared.
+// We measured it -- with only js-close-script declared, js-close-import-b64 took its place,
+// both of them rely on </script to close the script block, and with the door shut neither gets
+// through.
 func TestPayloadBodiesDeclareTheirSequences(t *testing.T) {
 	all := []string{
 		ScriptClose, SeqSvg, SeqImg, SeqDetails,
@@ -88,13 +98,14 @@ func TestPayloadBodiesDeclareTheirSequences(t *testing.T) {
 				continue
 			}
 			if !declared[q] {
-				t.Errorf("模板 %s 的载荷含 %q, 却没声明成序列需求", t2.Name, q)
+				t.Errorf("the payload of template %s contains %q, but it is not declared as a sequence requirement", t2.Name, q)
 			}
 		}
 	}
 }
 
-// 每个上下文都要能列出它可能用到的序列, 供确认探针一次问清。
+// Every context must be able to list the sequences it may use, so one confirmation probe can
+// ask about them all.
 func TestSeqsForCoversEachContext(t *testing.T) {
 	cases := map[model.Context][]string{
 		model.CtxHTMLText:     {SeqSvg, SeqOnload, ScriptClose},
@@ -110,22 +121,24 @@ func TestSeqsForCoversEachContext(t *testing.T) {
 		}
 		for _, q := range want {
 			if !got[q] {
-				t.Errorf("上下文 %s 应当包含序列 %q, 实际 %v", ctx, q, SeqsFor(ctx))
+				t.Errorf("context %s should contain the sequence %q, got %v", ctx, q, SeqsFor(ctx))
 			}
 		}
 	}
-	// 没有模板的上下文不该凭空冒出序列
+	// a context with no template should not produce sequences out of thin air
 	if n := len(SeqsFor(model.Context("nonexistent"))); n != 0 {
-		t.Errorf("未知上下文不该有序列需求, 实际 %d 条", n)
+		t.Errorf("an unknown context should have no sequence requirement, got %d", n)
 	}
 }
 
-// 判定和选型必须永远一致。
+// The verdict and the selection must always agree.
 //
-// 这条是补上一处自找的麻烦: 序列检查最初只加进了 SelectTier, 忘了 FeasibleTier ——
-// 它有自己的一套循环。结果是判定说"能打通", 选型却一条载荷都给不出,
-// 报告里就会出现一条没有任何可用载荷的高危。
-// 两个函数各走各的循环, 就必须有测试把它们钉在一起。
+// This one patches up a self-inflicted problem: the sequence check was at first added only to
+// SelectTier and forgotten in FeasibleTier -- which has a loop of its own. The result was that
+// the verdict says "it goes through" while the selection cannot give a single payload, and the
+// report then carries a High finding with no usable payload at all.
+// With the two functions each running their own loop, there has to be a test that pins them
+// together.
 func TestFeasibleAndSelectNeverDisagree(t *testing.T) {
 	ctxs := []model.Context{
 		model.CtxHTMLText, model.CtxHTMLComment, model.CtxRCDATA,
@@ -151,7 +164,7 @@ func TestFeasibleAndSelectNeverDisagree(t *testing.T) {
 				picked := len(Select(c, q, "", cs, 0)) > 0 ||
 					len(SelectTier(c, q, "", cs, 0, TierEvasive)) > 0
 				if feasible != picked {
-					t.Errorf("上下文 %s 引号 %q 字符集 #%d: 判定=%v 但选型给出载荷=%v",
+					t.Errorf("context %s quote %q character set #%d: verdict=%v but selection gives payload=%v",
 						c, q, i, feasible, picked)
 				}
 			}

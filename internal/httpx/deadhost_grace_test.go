@@ -9,23 +9,34 @@ import (
 	"time"
 )
 
-// 宽限期 (deadHostGrace) 的测试。背景是评审证明的一个"比改动之前更糟"的用法:
-// 工作协程在闭环里排空队列 (爬虫就是这样用的) 时, 一次假的干净 NXDOMAIN 中断 (网络抖动、VPN 掉线) 只要撑过
-// 一次完整重试 (约 0.6 秒), 主机就被记成不存在, 队列里余下的请求在微秒内全部失败 —— 改动之前每个失败的请求要
-// 阻塞约 0.6 秒, 只损失中断期间恰好到达的那几个 (评审的数字, 闭环 300 个 URL 的 ok 数, BEFORE | V4 | BASE:
-// 1 秒中断一个工作协程 299 | 0 | 0, 八个 292 | 0 | 0; 2 秒中断 297 | 0 | 0 和 276 | 0 | 0; 5 秒 292 | 0 | 0 和 236 | 0 | 0)。
-// 宽限期之内主机只是"嫌疑": 请求照改动之前的口径付满三次尝试, 所以不超过宽限期的中断与改动之前一样。
-// 超过宽限期的中断仍然会在闭环排空时丢掉排队的请求 (残余风险, 见 deadHostGrace 的注释), 这里只守住它的边界。
+// Tests for the grace period (deadHostGrace). The background is a usage pattern the review proved to
+// be "worse than before the change": when a worker goroutine drains a queue in a closed loop (which
+// is exactly how the crawler uses it), one fake clean NXDOMAIN outage (network jitter, a VPN dropping)
+// only has to last through one full retry (about 0.6 seconds) for the host to be marked as
+// non-existent, and the remaining requests in the queue then all fail within microseconds -- before
+// the change every failing request blocked for about 0.6 seconds and only the handful that happened to
+// arrive during the outage was lost (the review's numbers, the ok count over a closed loop of 300
+// URLs, BEFORE | V4 | BASE: a 1 second outage with one worker goroutine 299 | 0 | 0, with eight
+// 292 | 0 | 0; a 2 second outage 297 | 0 | 0 and 276 | 0 | 0; 5 seconds 292 | 0 | 0 and 236 | 0 | 0).
+// Within the grace period the host is only a "suspect": a request pays the full three attempts on the
+// same terms as before the change, so an outage no longer than the grace period behaves as it did
+// before the change.
+// An outage longer than the grace period will still lose the queued requests while a closed loop
+// drains (a residual risk, see the comment on deadHostGrace); here we only guard its boundary.
 //
-// 夹具用注入的钟和退避替身 (simulate): 一个付满三次尝试的失败请求在钟上走 0.6 秒, 快速失败走 0 秒,
-// 所以一个工作协程排空几百个请求、几秒的中断是确定的、不靠真等, 也不受机器负载影响。
+// The fixture uses an injected clock and a backoff stand-in (simulate): a failing request that pays
+// the full three attempts moves the clock 0.6 seconds and a fast failure moves it 0 seconds, so one
+// worker goroutine draining several hundred requests and an outage of a few seconds are
+// deterministic, do not really wait, and are unaffected by machine load.
 
-// 三次尝试之间的两次退避在钟上共走这么久 (0.2 + 0.4 秒)。
+// The two backoffs between the three attempts move the clock this far in total (0.2 + 0.4 seconds).
 const fullRequestSpan = 600 * time.Millisecond
 
-// beforeClosedLoop 是"改动之前"在闭环夹具上的数字: 一个工作协程连续排空 n 个请求, 没有任何记忆,
-// 每个请求最多三次尝试 (在 0、0.2、0.6 秒), 第一次落在中断结束之后的尝试成功。返回成功数和真实尝试数。
-// 中断从第一次接触 (钟的 0 点) 起算。
+// beforeClosedLoop is the "before the change" number on the closed-loop fixture: one worker goroutine
+// drains n requests in a row with no memory at all, each request gets at most three attempts (at 0,
+// 0.2 and 0.6 seconds), and the first attempt that falls after the end of the outage succeeds. Returns
+// the success count and the real attempt count.
+// The outage is counted from the first contact (0 on the clock).
 func beforeClosedLoop(outage time.Duration, n int) (ok, calls int) {
 	offsets := []time.Duration{0, 200 * time.Millisecond, fullRequestSpan}
 	now := time.Duration(0)
@@ -49,8 +60,9 @@ func beforeClosedLoop(outage time.Duration, n int) (ok, calls int) {
 	return ok, calls
 }
 
-// drainQueue 像爬虫那样排空队列: 一个工作协程, 上一个请求失败了立刻取下一个。返回成功数,
-// 以及第一次看到主机被记成不存在的时刻 (钟上从 start 起算; 没记上就是 -1)。
+// drainQueue drains the queue the way the crawler does: one worker goroutine that takes the next
+// request as soon as the previous one failed. Returns the success count and the moment the host was
+// first seen marked as non-existent (on the clock, counted from start; -1 if it was never marked).
 func drainQueue(t *testing.T, c *Client, clk *fakeClock, start time.Time, host string, n int) (ok int, markedAt time.Duration) {
 	t.Helper()
 	markedAt = -1
@@ -66,7 +78,8 @@ func drainQueue(t *testing.T, c *Client, clk *fakeClock, start time.Time, host s
 	return ok, markedAt
 }
 
-// outageClient 造一个主机 host 在钟上 [0, outage) 内答干净 NXDOMAIN、之后恢复的客户端 (主机从没应答过, 不是目标)。
+// outageClient builds a client where the host host answers with a clean NXDOMAIN within [0, outage) on
+// the clock and recovers afterwards (the host has never answered and is not a target).
 func outageClient(t *testing.T, host string, outage time.Duration, mut func(*Client)) (*Client, *scriptedRT, *fakeClock, time.Time) {
 	t.Helper()
 	var clk *fakeClock
@@ -85,11 +98,15 @@ func outageClient(t *testing.T, host string, outage time.Duration, mut func(*Cli
 	return c, rt, clk, start
 }
 
-// 闭环排空、中断不超过宽限期盖得住的范围: 主机不被记成不存在, 每个请求都与改动之前一样走完整的重试,
-// 成功数与 BEFORE 逐项相等 (评审的 1 秒、2 秒夹具在其中)。BASE 在这三个夹具上一个都成功不了 (ok=0)。
+// Closed-loop draining with an outage inside the range the grace period covers: the host is not marked
+// as non-existent, every request runs the full retry just as before the change, and the success count
+// equals BEFORE item for item (the review's 1 second and 2 second fixtures are among them). BASE
+// cannot get a single success on these three fixtures (ok=0).
 //
-// 上界是这样来的: 第一次确认在 0.6 秒完成, 之后每个失败的请求在钟上走 0.6 秒, 确认跨度要满 2 秒, 所以
-// 第 5 个请求 (3.0 秒完成) 才可能把主机记上, 而它要三次尝试都落在中断里 —— 中断超过 3.0 秒才会。
+// This is where the upper bound comes from: the first confirmation completes at 0.6 seconds, after that
+// every failing request moves the clock 0.6 seconds, and the confirmation span has to reach 2 seconds,
+// so only the 5th request (completing at 3.0 seconds) can mark the host, and all three of its attempts
+// have to fall inside the outage -- which happens only when the outage is longer than 3.0 seconds.
 func TestClosedLoopOutageWithinGraceLosesOnlyWhatBeforeLoses(t *testing.T) {
 	const n = 300
 	for _, outage := range []time.Duration{time.Second, 2 * time.Second, 3 * time.Second} {
@@ -100,26 +117,32 @@ func TestClosedLoopOutageWithinGraceLosesOnlyWhatBeforeLoses(t *testing.T) {
 
 			wantOK, wantCalls := beforeClosedLoop(outage, n)
 			if ok != wantOK {
-				t.Errorf("成功数应与 BEFORE 逐项相等 (%d/%d), 实际 %d/%d", wantOK, n, ok, n)
+				t.Errorf("the success count should equal BEFORE item for item (%d/%d), got %d/%d", wantOK, n, ok, n)
 			}
 			if markedAt >= 0 || c.dead.size() != 0 {
-				t.Errorf("没撑过宽限期的中断不该把主机记成不存在 (第 %v 时记上了)", markedAt)
+				t.Errorf("an outage that did not last past the grace period should not mark the host as non-existent (it was marked at %v)", markedAt)
 			}
-			// 与 BEFORE 花一样多的真实尝试
+			// spends the same number of real attempts as BEFORE
 			if rt.totalCalls() != wantCalls {
-				t.Errorf("尝试数应与 BEFORE 一致 (%d), 实际 %d", wantCalls, rt.totalCalls())
+				t.Errorf("the attempt count should be identical to BEFORE (%d), got %d", wantCalls, rt.totalCalls())
 			}
 		})
 	}
 }
 
-// 超过宽限期的闭环中断是残余风险: 这里只守住它的边界, 不把"丢整条队列"当作需求。
-//   - 不会早于宽限期被记上 (记上的那一刻离第一次确认至少 deadHostGrace);
-//   - 被记上之前的请求与 BEFORE 一样付满三次尝试 (不是在第一个请求之后就快速失败);
-//   - 中断一结束, 已记住的主机靠探针在一个探测间隔内恢复, 而且恢复之后记为应答过。
+// A closed-loop outage longer than the grace period is a residual risk: here we only guard its
+// boundary, we do not treat "losing the whole queue" as a requirement.
+//   - it is never marked earlier than the grace period (the moment it is marked is at least
+//     deadHostGrace away from the first confirmation);
+//   - the requests before it is marked pay the full three attempts just like BEFORE (they do not
+//     fast-fail right after the first request);
+//   - as soon as the outage ends, a remembered host recovers by probe within one probe gap, and after
+//     recovering it is recorded as answered.
 //
-// 数字 (闭环 300 个 URL 的 ok 数, 这个夹具的 5 秒和 10 秒中断): BEFORE 292、284; 现在队列在被记上之后
-// 微秒内排空, 此时中断还没结束, 所以几乎全丢 —— 改动之前 (V4/BASE) 是同样的 0, 只是少了宽限期里的那几个成功。
+// The numbers (the ok count over a closed loop of 300 URLs, the 5 second and 10 second outages of this
+// fixture): BEFORE 292, 284; now the queue drains within microseconds of being marked and the outage
+// has not ended at that point, so almost everything is lost -- before the change (V4/BASE) it was the
+// same 0, only without the handful of successes inside the grace period.
 func TestClosedLoopOutagePastTheGraceIsMarkedOnlyAfterItAndRecoversByProbe(t *testing.T) {
 	const n = 300
 	for _, outage := range []time.Duration{5 * time.Second, 10 * time.Second} {
@@ -130,33 +153,37 @@ func TestClosedLoopOutagePastTheGraceIsMarkedOnlyAfterItAndRecoversByProbe(t *te
 			ok, markedAt := drainQueue(t, c, clk, start, host, n)
 
 			if markedAt < 0 {
-				t.Fatal("测试前提不成立: 超过宽限期的中断应把主机记成不存在")
+				t.Fatal("test precondition not met: an outage longer than the grace period should mark the host as non-existent")
 			}
-			// 第一次确认在 fullRequestSpan 完成; 记上的那次确认离它至少 deadHostGrace
+			// the first confirmation completes at fullRequestSpan; the confirmation that marks it is at least deadHostGrace away from that
 			if markedAt < fullRequestSpan+deadHostGrace {
-				t.Errorf("宽限期之内不该被记上: 第一次确认在 %v, 记上在 %v, 跨度不足 %v", fullRequestSpan, markedAt, deadHostGrace)
+				t.Errorf("it should not be marked inside the grace period: the first confirmation at %v, marked at %v, the span is less than %v", fullRequestSpan, markedAt, deadHostGrace)
 			}
 			wantOK, wantCalls := beforeClosedLoop(outage, n)
-			t.Logf("中断 %v: 被记上在 %v, 闭环 %d 个 URL 成功 %d 个 (BEFORE %d 个), 真实尝试 %d 次 (BEFORE %d 次)",
+			t.Logf("outage %v: marked at %v, a closed loop of %d URLs succeeded %d times (BEFORE %d), %d real attempts (BEFORE %d)",
 				outage, markedAt, n, ok, wantOK, rt.totalCalls(), wantCalls)
 
-			// 中断结束, 探测间隔过了: 下一个请求是探针, 成功, 主机恢复
+			// the outage is over and the probe gap has passed: the next request is a probe, it succeeds, the host recovers
 			clk.Advance(outage + deadHostProbeGap)
 			resp, err := c.Do(t.Context(), getReq("http://"+host+"/after"))
 			if err != nil || resp.Status != 200 {
-				t.Fatalf("中断结束之后的探针应成功: %v", err)
+				t.Fatalf("the probe after the outage ends should succeed: %v", err)
 			}
 			if c.dead.size() != 0 || !c.answered.has(host) {
-				t.Errorf("恢复之后应忘掉记忆且记为应答过: dead=%d answered=%v", c.dead.size(), c.answered.has(host))
+				t.Errorf("after recovering it should forget the memory and be recorded as answered: dead=%d answered=%v", c.dead.size(), c.answered.has(host))
 			}
 		})
 	}
 }
 
-// 八个工作协程真实地并发排空 (真时钟): 1.5 秒的干净 NXDOMAIN 中断, 300 个 URL。
-// BEFORE 的数字 (评审, 同一种夹具): 1 秒中断 292, 2 秒中断 276 —— 只损失中断期间恰好到达的那几十个,
-// 每个失败的请求阻塞约 0.6 秒。BASE 在这里 ok=0 (第一个请求三次尝试失败之后记上, 队列在微秒内排空)。
-// 阈值留足余量, 只为分开"追平 BEFORE 的 ~285"和"被整条丢掉的 0", 不受机器忙闲影响。
+// Eight worker goroutines draining genuinely concurrently (a real clock): a 1.5 second clean NXDOMAIN
+// outage, 300 URLs.
+// BEFORE's numbers (the review, the same kind of fixture): 292 for a 1 second outage, 276 for a
+// 2 second outage -- only the few dozen that happened to arrive during the outage are lost, and every
+// failing request blocks for about 0.6 seconds. BASE gets ok=0 here (it is marked after the three
+// attempts of the first request fail, and the queue drains within microseconds).
+// The threshold leaves plenty of margin, only to separate "matching BEFORE's ~285" from "the whole
+// queue lost, 0", so it is unaffected by how busy the machine is.
 func TestClosedLoopEightWorkersWithinGraceLikeBefore(t *testing.T) {
 	t.Parallel()
 	const (
@@ -192,21 +219,23 @@ func TestClosedLoopEightWorkersWithinGraceLikeBefore(t *testing.T) {
 	}
 	wg.Wait()
 	if got := ok.Load(); got < 240 {
-		t.Errorf("1.5 秒中断的闭环排空应追平 BEFORE (约 285/300), 实际只成功 %d/%d", got, n)
+		t.Errorf("closed-loop draining with a 1.5 second outage should match BEFORE (about 285/300), got only %d/%d successes", got, n)
 	}
 	if c.dead.size() != 0 {
-		t.Error("没撑过宽限期的中断不该把主机记成不存在")
+		t.Error("an outage that did not last past the grace period should not mark the host as non-existent")
 	}
 }
 
-// 记上的时机: 对一个永久不存在的主机连续发请求 (每个在钟上走 0.6 秒), 只有确认的跨度满了 deadHostGrace
-// 才记上; 之前的每个请求都付满三次尝试、不快速失败; 记上之后的请求才 1 个单位。
+// When the mark happens: sending requests in a row to a host that is permanently non-existent (each
+// one moving the clock 0.6 seconds), it is marked only once the confirmation span has reached
+// deadHostGrace; every request before that pays the full three attempts and does not fast-fail; only
+// the requests after the mark cost 1 unit.
 func TestMarkComesOnlyWhenConfirmationsSpanTheGrace(t *testing.T) {
 	const host = "gone.example.test"
 	c, rt := newScriptedClient(t, func(h string, n int) error { return nxdomain(h) }, nil)
 	simulate(c)
 
-	// 第 k 个请求在钟上第 k × 0.6 秒完成, 第一次确认在 0.6 秒: 第 k 次的跨度是 (k-1) × 0.6 秒
+	// the k-th request completes at k × 0.6 seconds on the clock and the first confirmation is at 0.6 seconds: the span of the k-th is (k-1) × 0.6 seconds
 	wantMarkedAt := 1
 	for time.Duration(wantMarkedAt-1)*fullRequestSpan < deadHostGrace {
 		wantMarkedAt++
@@ -215,115 +244,122 @@ func TestMarkComesOnlyWhenConfirmationsSpanTheGrace(t *testing.T) {
 		sent0 := c.Sent()
 		_, err := c.Do(t.Context(), getReq(fmt.Sprintf("http://%s/p%d", host, k)))
 		if err == nil {
-			t.Fatal("死域名应失败")
+			t.Fatal("a dead domain should fail")
 		}
 		switch {
 		case k <= wantMarkedAt:
 			if errors.Is(err, ErrHostUnresolvable) || c.Sent()-sent0 != 3 || rt.count(host) != 3*k {
-				t.Fatalf("第 %d 个请求: 宽限期内 (含记上的那一个) 应付满三次尝试: err=%v 单位=%d 累计尝试=%d", k, err, c.Sent()-sent0, rt.count(host))
+				t.Fatalf("request %d: inside the grace period (including the one that marks it) it should pay the full three attempts: err=%v units=%d total attempts=%d", k, err, c.Sent()-sent0, rt.count(host))
 			}
 			if marked := c.dead.has(host); marked != (k == wantMarkedAt) {
-				t.Fatalf("第 %d 个请求之后: 记上 = %v, 期望 %v (第 %d 个跨过宽限期)", k, marked, k == wantMarkedAt, wantMarkedAt)
+				t.Fatalf("after request %d: marked = %v, want %v (request %d crosses the grace period)", k, marked, k == wantMarkedAt, wantMarkedAt)
 			}
 		case k == wantMarkedAt+1:
-			// 记忆刚建立: 第一个后来的请求是探针, 一次尝试
+			// the memory has just been built: the first request after it is a probe, one attempt
 			if errors.Is(err, ErrHostUnresolvable) || c.Sent()-sent0 != 1 || rt.count(host) != 3*wantMarkedAt+1 {
-				t.Fatalf("记上之后的第一个请求应是单次尝试的探针: err=%v 单位=%d", err, c.Sent()-sent0)
+				t.Fatalf("the first request after the mark should be a single-attempt probe: err=%v units=%d", err, c.Sent()-sent0)
 			}
 		default:
 			if !errors.Is(err, ErrHostUnresolvable) || c.Sent()-sent0 != 1 {
-				t.Fatalf("探针之后的请求应快速失败、记 1 个单位: err=%v 单位=%d", err, c.Sent()-sent0)
+				t.Fatalf("the requests after the probe should fast-fail and count 1 unit: err=%v units=%d", err, c.Sent()-sent0)
 			}
 		}
 	}
 	if wantMarkedAt < 3 || wantMarkedAt > 6 {
-		t.Errorf("宽限期应让 1 个到 6 个请求付满三次 (2 秒 / 0.6 秒), 实际 %d 个", wantMarkedAt)
+		t.Errorf("the grace period should let 1 to 6 requests pay the full three attempts (2 seconds / 0.6 seconds), got %d", wantMarkedAt)
 	}
 }
 
-// deadHosts.confirmed 的边界: 差一点不到宽限期不记, 刚好到了才记; 记上之后嫌疑记录被清掉。
+// The boundary of deadHosts.confirmed: a hair short of the grace period does not mark, exactly reaching
+// it does; after the mark the suspect record is cleared.
 func TestConfirmedNeedsTheFullGrace(t *testing.T) {
 	clk := newFakeClock()
 	d := deadHosts{now: clk.Now}
 	const h = "a.example.test"
 
 	if d.confirmed(h) {
-		t.Fatal("第一次确认只是嫌疑")
+		t.Fatal("the first confirmation is only a suspect")
 	}
 	if !isSuspect(&d, h) || d.has(h) {
-		t.Fatal("第一次确认之后应是嫌疑、不在名单里")
+		t.Fatal("after the first confirmation it should be a suspect and not in the list")
 	}
 	clk.Advance(deadHostGrace - time.Nanosecond)
 	if d.confirmed(h) || d.has(h) {
-		t.Fatal("差一纳秒不到宽限期, 不该记上")
+		t.Fatal("one nanosecond short of the grace period, it should not be marked")
 	}
 	clk.Advance(time.Nanosecond)
 	if !d.confirmed(h) || !d.has(h) {
-		t.Fatal("跨度刚好满宽限期, 应记上")
+		t.Fatal("the span exactly reaches the grace period, it should be marked")
 	}
 	if isSuspect(&d, h) || d.suspectSize() != 0 || d.sn.Load() != 0 {
-		t.Errorf("记上之后嫌疑记录应被清掉, 镜像计数归零: suspect=%d sn=%d", d.suspectSize(), d.sn.Load())
+		t.Errorf("after the mark the suspect record should be cleared and the mirror counter reset to zero: suspect=%d sn=%d", d.suspectSize(), d.sn.Load())
 	}
-	// 已在名单里的主机再被确认 (别的协程抢先记上了): 不再建嫌疑记录
+	// a host already in the list being confirmed again (another goroutine marked it first): no new suspect record
 	if d.confirmed(h) || d.suspectSize() != 0 {
-		t.Errorf("已记上的主机不该再建嫌疑记录: suspect=%d", d.suspectSize())
+		t.Errorf("a host that is already marked should not get a new suspect record: suspect=%d", d.suspectSize())
 	}
-	// 空主机名不处置
+	// an empty hostname is not handled
 	if d.confirmed("") || d.suspectSize() != 0 {
-		t.Error("空主机名不该产生记录")
+		t.Error("an empty hostname should not produce a record")
 	}
 }
 
-// 相邻两次确认相隔超过 suspectTTL 就不算一串连续的证据: 嫌疑记录作废, 重新计宽限期。
-// 两次相隔很久的独立中断不能被拼成"跨过宽限期"。
+// Two adjacent confirmations more than suspectTTL apart no longer count as one run of consecutive
+// evidence: the suspect record is voided and the grace period is counted again from scratch.
+// Two independent outages a long way apart must not be stitched into "crossed the grace period".
 func TestSuspectGapLongerThanTheTTLRestartsTheGrace(t *testing.T) {
 	const h = "a.example.test"
-	t.Run("相隔恰好 suspectTTL 仍算连续", func(t *testing.T) {
+	t.Run("exactly suspectTTL apart still counts as consecutive", func(t *testing.T) {
 		clk := newFakeClock()
 		d := deadHosts{now: clk.Now}
 		d.confirmed(h)
 		clk.Advance(suspectTTL)
 		if !d.confirmed(h) {
-			t.Error("相隔恰好 suspectTTL (且已跨过宽限期) 应算连续, 记上")
+			t.Error("exactly suspectTTL apart (and already past the grace period) should count as consecutive and be marked")
 		}
 	})
-	t.Run("每次确认都续期 (按最近一次起算, 不是第一次)", func(t *testing.T) {
+	t.Run("every confirmation renews it (counted from the most recent, not the first)", func(t *testing.T) {
 		clk := newFakeClock()
 		d := deadHosts{now: clk.Now}
 		d.confirmed(h)
-		clk.Advance(deadHostGrace / 2) // 宽限期之内的第二次确认: 只续期, 不记
+		clk.Advance(deadHostGrace / 2) // a second confirmation inside the grace period: it only renews, it does not mark
 		if d.confirmed(h) || d.has(h) {
-			t.Fatal("宽限期之内的第二次确认不该记上")
+			t.Fatal("a second confirmation inside the grace period should not mark")
 		}
-		// 距第一次确认已超过 suspectTTL, 距最近一次(第二次)还没有: 仍算连续, 而且跨度早已满了宽限期
+		// more than suspectTTL since the first confirmation, but not yet since the most recent one (the second): it still counts as consecutive, and the span reached the grace period long ago
 		clk.Advance(suspectTTL - time.Second/2)
 		if !d.confirmed(h) {
-			t.Error("相邻两次确认相隔不到 suspectTTL 就是连续的: 按最近一次确认起算, 应记上")
+			t.Error("two adjacent confirmations less than suspectTTL apart are consecutive: counted from the most recent confirmation, it should be marked")
 		}
 	})
-	t.Run("超过 suspectTTL 重新计", func(t *testing.T) {
+	t.Run("beyond suspectTTL it is counted again", func(t *testing.T) {
 		clk := newFakeClock()
 		d := deadHosts{now: clk.Now}
 		d.confirmed(h)
 		clk.Advance(suspectTTL + time.Nanosecond)
 		if d.confirmed(h) || d.has(h) {
-			t.Fatal("断档之后的第一次确认只是新的嫌疑, 不该记上")
+			t.Fatal("the first confirmation after the break is only a new suspect and should not be marked")
 		}
 		clk.Advance(deadHostGrace - time.Nanosecond)
 		if d.confirmed(h) {
-			t.Error("重新计的宽限期没满, 不该记上")
+			t.Error("the grace period being counted again is not full, it should not be marked")
 		}
 		clk.Advance(time.Nanosecond)
 		if !d.confirmed(h) {
-			t.Error("重新计的宽限期满了, 应记上")
+			t.Error("the grace period being counted again is full, it should be marked")
 		}
 	})
 }
 
-// 成批喂进来的死主机 (归档种子、通配符发现的主机): 每个主机一次来三个请求 (各付一次完整确认, 跨度不到宽限期),
-// 然后要等其余所有主机各轮一遍才轮到它。第二轮的第一个请求就该把它记上 —— 嫌疑记录要撑过这一整轮的间隔。
-// 嫌疑记录的有效期若只有十几秒, 每一轮都被当成"重新开始", 主机永远撑不过宽限期, 死主机的提速整个丢掉
-// (实测 40 个死主机的归档种子: TTL 10 秒时 1071 个请求 / 196 秒, TTL 10 分钟时 751 / 99 秒, 改动之前 1226 / 246 秒)。
+// Dead hosts fed in batches (archive seeds, hosts discovered by wildcard): three requests arrive for
+// each host at once (each paying one full confirmation, with a span short of the grace period), and
+// then it has to wait for every other host to take a turn before its own turn comes round. The first
+// request of the second round should mark it -- the suspect record has to last through the gap of that
+// whole round.
+// If the suspect record were valid for only a dozen-odd seconds, every round would be treated as a
+// "start over", the host would never last past the grace period, and the whole speed-up for dead hosts
+// would be lost (measured on archive seeds with 40 dead hosts: 1071 requests / 196 seconds with a TTL
+// of 10 seconds, 751 / 99 seconds with a TTL of 10 minutes, 1226 / 246 seconds before the change).
 func TestRoundRobinBatchesOfDeadHostsAreStillMarkedOnTheSecondRound(t *testing.T) {
 	const hosts = 40
 	c, _ := newScriptedClient(t, func(h string, n int) error { return nxdomain(h) }, nil)
@@ -331,30 +367,32 @@ func TestRoundRobinBatchesOfDeadHostsAreStillMarkedOnTheSecondRound(t *testing.T
 	name := func(i int) string { return fmt.Sprintf("dead%d.example.test", i) }
 
 	for i := 0; i < hosts; i++ {
-		for k := 0; k < 3; k++ { // 一批三个: 钟上走 1.8 秒, 跨度 1.2 秒 < 宽限期
+		for k := 0; k < 3; k++ { // three per batch: 1.8 seconds on the clock, a span of 1.2 seconds < the grace period
 			if _, err := c.Do(t.Context(), getReq(fmt.Sprintf("http://%s/r1-%d", name(i), k))); err == nil {
-				t.Fatal("死域名应失败")
+				t.Fatal("a dead domain should fail")
 			}
 		}
 		if c.dead.has(name(i)) {
-			t.Fatalf("第一轮一批三个的跨度不到宽限期, %s 不该已被记上", name(i))
+			t.Fatalf("the span of a batch of three in the first round is short of the grace period, %s should not be marked yet", name(i))
 		}
 	}
 	if gap := time.Duration(hosts) * 3 * fullRequestSpan; gap < 60*time.Second {
-		t.Fatalf("测试前提不成立: 一轮的间隔应有一分钟以上, 实际 %v", gap)
+		t.Fatalf("test precondition not met: the gap of one round should be more than a minute, got %v", gap)
 	}
 	for i := 0; i < hosts; i++ {
 		if _, err := c.Do(t.Context(), getReq(fmt.Sprintf("http://%s/r2", name(i)))); err == nil {
-			t.Fatal("死域名应失败")
+			t.Fatal("a dead domain should fail")
 		}
 		if !c.dead.has(name(i)) {
-			t.Fatalf("第二轮的第一个请求应把 %s 记上 (两批确认相隔一轮, 跨度早已满了宽限期)", name(i))
+			t.Fatalf("the first request of the second round should mark %s (the two batches of confirmations are one round apart, the span reached the grace period long ago)", name(i))
 		}
 	}
 }
 
-// 嫌疑记录有界: 满了之后先清过期的; 仍是满的, 新主机就不被追踪 (退回改动之前的行为: 不记),
-// 内存无论如何有界。记上的主机把自己的嫌疑记录换成名单里的条目, 腾出名额。
+// The suspect records are bounded: once full, the expired ones are swept first; if it is still full, a
+// new host is simply not tracked (falling back to the behaviour before the change: no mark), so memory
+// is bounded whatever happens. A host that gets marked trades its own suspect record for an entry in
+// the list, freeing a slot.
 func TestSuspectRecordsAreBounded(t *testing.T) {
 	clk := newFakeClock()
 	d := deadHosts{now: clk.Now}
@@ -362,46 +400,50 @@ func TestSuspectRecordsAreBounded(t *testing.T) {
 		d.confirmed(fmt.Sprintf("h%d.example.test", i))
 	}
 	if n := d.suspectSize(); n != maxSuspectHosts {
-		t.Fatalf("嫌疑记录应封顶在 %d, 实际 %d", maxSuspectHosts, n)
+		t.Fatalf("the suspect records should be capped at %d, got %d", maxSuspectHosts, n)
 	}
 	if int(d.sn.Load()) != maxSuspectHosts {
-		t.Errorf("镜像计数应与记录数一致: %d", d.sn.Load())
+		t.Errorf("the mirror counter should be identical to the record count: %d", d.sn.Load())
 	}
-	// 没被追踪的主机: 再多的确认也记不上 (认不出它连不连续), 不增长
+	// an untracked host: no amount of confirmations can mark it (there is no telling whether they are consecutive), and it does not grow
 	clk.Advance(deadHostGrace)
 	late := fmt.Sprintf("h%d.example.test", maxSuspectHosts+100)
 	for i := 0; i < 3; i++ {
 		if d.confirmed(late) || d.has(late) {
-			t.Fatal("没被追踪的主机不该被记上")
+			t.Fatal("an untracked host should not be marked")
 		}
 	}
 	if d.suspectSize() != maxSuspectHosts {
-		t.Errorf("满了之后不该再增长, 实际 %d", d.suspectSize())
+		t.Errorf("it should not grow any further once full, got %d", d.suspectSize())
 	}
-	// 被追踪的主机跨过宽限期: 记上, 嫌疑记录腾出名额
+	// a tracked host crossing the grace period: it is marked and its suspect record frees a slot
 	if !d.confirmed("h0.example.test") || !d.has("h0.example.test") {
-		t.Fatal("被追踪的主机跨过宽限期应记上")
+		t.Fatal("a tracked host that crosses the grace period should be marked")
 	}
 	if d.suspectSize() != maxSuspectHosts-1 {
-		t.Errorf("记上之后应腾出一个名额, 实际 %d", d.suspectSize())
+		t.Errorf("after the mark one slot should be freed, got %d", d.suspectSize())
 	}
-	// 一个 suspectTTL 之后没有续上的记录全部过期: 到满时批量清掉, 新主机又能被追踪
+	// after one suspectTTL every record that was not renewed has expired: they are swept in bulk when it fills up, and new hosts can be tracked again
 	clk.Advance(suspectTTL + time.Second)
 	late2 := late + ".again"
-	d.confirmed(late)  // 腾出的名额还够 (上面记上的那个): 直接追踪
-	d.confirmed(late2) // 这时又满了: 触发批量清理
+	d.confirmed(late)  // the freed slot is still enough (the one marked above): tracked straight away
+	d.confirmed(late2) // now it is full again: this triggers the bulk sweep
 	if !isSuspect(&d, late) || !isSuspect(&d, late2) {
-		t.Error("过期记录清掉之后, 新主机应能被追踪")
+		t.Error("once the expired records are swept, new hosts should be trackable")
 	}
 	if n := d.suspectSize(); n != 2 {
-		t.Errorf("过期的记录应在满时被批量清掉, 只剩新的 2 个, 实际 %d", n)
+		t.Errorf("the expired records should be swept in bulk when it fills up, leaving only the 2 new ones, got %d", n)
 	}
 }
 
-// 已确认不存在的名单满了 (清掉过期的之后仍是满的) 时, 跨过宽限期的嫌疑主机登记不进去: confirmed 必须返回 false
-// (没登记就不能说登记了), 嫌疑记录原样留着 (连 first 也不动), 名单不超限; 腾出名额之后下一次确认立刻登记。
-// (评审用变异证明这条原本没有测试守着: 让 confirmed 忽略 addLocked 的失败, 整个套件仍然全绿——
-// 嫌疑记录被删、却报告"已登记"。)
+// When the list of domains confirmed non-existent is full (and still full after the expired ones are
+// swept), a suspect host that has crossed the grace period cannot be registered: confirmed must return
+// false (if it did not register, it must not say it did), the suspect record is left exactly as it was
+// (not even first is touched), and the list does not exceed its limit; once a slot is freed, the next
+// confirmation registers it immediately.
+// (The review used a mutation to prove that nothing was testing this: make confirmed ignore a failure
+// from addLocked and the whole suite still stays green -- the suspect record is deleted and yet it
+// reports "registered".)
 func TestFullDeadSetKeepsAPastGraceHostAsSuspect(t *testing.T) {
 	clk := newFakeClock()
 	d := deadHosts{now: clk.Now}
@@ -409,48 +451,49 @@ func TestFullDeadSetKeepsAPastGraceHostAsSuspect(t *testing.T) {
 		d.add(fmt.Sprintf("full%d.example.test", i))
 	}
 	if d.size() != maxDeadHosts {
-		t.Fatalf("测试前提不成立: 名单应已满, 实际 %d", d.size())
+		t.Fatalf("test precondition not met: the list should already be full, got %d", d.size())
 	}
 	const h = "late.example.test"
 	if d.confirmed(h) || !isSuspect(&d, h) {
-		t.Fatal("第一次确认应只是嫌疑")
+		t.Fatal("the first confirmation should only be a suspect")
 	}
 	d.mu.Lock()
 	first := d.sm[h].first
 	d.mu.Unlock()
 
-	// 名单里的记忆都还没过期 (deadHostTTL 一分钟), 但宽限期早已跨过: 登记不进去
+	// none of the memories in the list has expired yet (deadHostTTL is one minute), but the grace period was crossed long ago: it cannot be registered
 	for i := 0; i < 3; i++ {
 		clk.Advance(deadHostGrace)
 		if d.confirmed(h) {
-			t.Fatalf("第 %d 次: 名单满了, confirmed 不该报告已登记", i+2)
+			t.Fatalf("attempt %d: the list is full, confirmed should not report that it registered", i+2)
 		}
 		if d.has(h) || !isSuspect(&d, h) || d.sn.Load() != 1 {
-			t.Fatalf("第 %d 次: 名单满了, 跨过宽限期的主机应仍是嫌疑且没进名单: has=%v suspect=%v sn=%d", i+2, d.has(h), isSuspect(&d, h), d.sn.Load())
+			t.Fatalf("attempt %d: the list is full, a host past the grace period should still be a suspect and not in the list: has=%v suspect=%v sn=%d", i+2, d.has(h), isSuspect(&d, h), d.sn.Load())
 		}
 	}
 	if d.size() != maxDeadHosts {
-		t.Errorf("名单不该超限, 实际 %d", d.size())
+		t.Errorf("the list should not exceed its limit, got %d", d.size())
 	}
 	d.mu.Lock()
 	got := d.sm[h].first
 	d.mu.Unlock()
 	if !got.Equal(first) {
-		t.Errorf("登记失败不该动嫌疑记录的起点: %v -> %v", first, got)
+		t.Errorf("a failed registration should not touch the start point of the suspect record: %v -> %v", first, got)
 	}
 
-	// 名单里的记忆到期腾出名额 (仍在 suspectTTL 内): 下一次确认立刻登记, 嫌疑记录腾出
+	// a memory in the list expires and frees a slot (still within suspectTTL): the next confirmation registers immediately and the suspect record is released
 	clk.Advance(deadHostTTL)
 	if !d.confirmed(h) || !d.has(h) || isSuspect(&d, h) {
-		t.Errorf("腾出名额之后应立刻登记: has=%v suspect=%v", d.has(h), isSuspect(&d, h))
+		t.Errorf("once a slot is freed it should register immediately: has=%v suspect=%v", d.has(h), isSuspect(&d, h))
 	}
 }
 
-// 没有嫌疑记录时 (绝大多数扫描) forgetSuspect 是一次原子读: 不抢锁、不分配; 有记录时顺带按 TTL 批量清过期的。
+// With no suspect records (the vast majority of scans) forgetSuspect is a single atomic read: it grabs
+// no lock and allocates nothing; when there are records it also sweeps the expired ones in bulk by TTL.
 func TestForgetSuspectIsCheapAndSweepsExpired(t *testing.T) {
 	var none deadHosts
 	if allocs := testing.AllocsPerRun(1000, func() { none.forgetSuspect("a.example.test") }); allocs != 0 {
-		t.Errorf("没有嫌疑记录时不该有分配, 实际 %v", allocs)
+		t.Errorf("there should be no allocation when there are no suspect records, got %v", allocs)
 	}
 
 	clk := newFakeClock()
@@ -459,30 +502,31 @@ func TestForgetSuspectIsCheapAndSweepsExpired(t *testing.T) {
 		d.confirmed(fmt.Sprintf("h%d.example.test", i))
 	}
 	clk.Advance(suspectTTL + time.Second)
-	d.forgetSuspect("whoever.example.test") // 没有这条记录, 但会顺带清过期的
+	d.forgetSuspect("whoever.example.test") // this record does not exist, but it sweeps the expired ones along the way
 	if d.suspectSize() != 0 || d.sn.Load() != 0 {
-		t.Errorf("过期的记录应被批量清掉, 镜像计数归零: size=%d sn=%d", d.suspectSize(), d.sn.Load())
+		t.Errorf("the expired records should be swept in bulk and the mirror counter reset to zero: size=%d sn=%d", d.suspectSize(), d.sn.Load())
 	}
 
-	// 精确作废一条
+	// void exactly one record
 	d.confirmed("keep.example.test")
 	d.confirmed("drop.example.test")
 	d.forgetSuspect("drop.example.test")
 	if isSuspect(&d, "drop.example.test") || !isSuspect(&d, "keep.example.test") || d.suspectSize() != 1 {
-		t.Error("forgetSuspect 只该作废指定的那一条")
+		t.Error("forgetSuspect should void only the one record it is given")
 	}
-	// 镜像计数跟着更新: 否则"没有嫌疑记录时成功的请求不抢锁"这条快路径会悄悄退化成每个响应一把锁
-	// (评审用变异证明这条原本没有测试守着: 删掉 forgetSuspect 里的 d.sn.Store, 整个套件仍然全绿)。
+	// the mirror counter is updated along with it: otherwise the fast path "a successful request grabs no lock when there are no suspect records" silently degenerates into one lock per response
+	// (the review used a mutation to prove that nothing was testing this: delete the d.sn.Store inside forgetSuspect and the whole suite still stays green).
 	if d.sn.Load() != 1 {
-		t.Errorf("作废一条之后镜像计数应为 1, 实际 %d", d.sn.Load())
+		t.Errorf("after voiding one record the mirror counter should be 1, got %d", d.sn.Load())
 	}
 	d.forgetSuspect("keep.example.test")
 	if d.sn.Load() != 0 || d.suspectSize() != 0 {
-		t.Errorf("作废最后一条之后镜像计数应归零: sn=%d size=%d", d.sn.Load(), d.suspectSize())
+		t.Errorf("after voiding the last record the mirror counter should be reset to zero: sn=%d size=%d", d.sn.Load(), d.suspectSize())
 	}
 }
 
-// 多个协程同时确认、作废: 不能崩 (并发写 map 会直接 fatal), 也不能超出上限。
+// Several goroutines confirming and voiding at the same time: it must not crash (a concurrent map write
+// is an outright fatal) and must not exceed the cap.
 func TestSuspectConcurrentUse(t *testing.T) {
 	var d deadHosts
 	var wg sync.WaitGroup
@@ -503,24 +547,28 @@ func TestSuspectConcurrentUse(t *testing.T) {
 	}
 	wg.Wait()
 	if n := d.suspectSize(); n > maxSuspectHosts {
-		t.Errorf("并发确认后嫌疑记录不该超过 %d, 实际 %d", maxSuspectHosts, n)
+		t.Errorf("after concurrent confirmations the suspect records should not exceed %d, got %d", maxSuspectHosts, n)
 	}
 	if int(d.sn.Load()) != d.suspectSize() {
-		t.Errorf("镜像计数应与记录数一致: sn=%d size=%d", d.sn.Load(), d.suspectSize())
+		t.Errorf("the mirror counter should be identical to the record count: sn=%d size=%d", d.sn.Load(), d.suspectSize())
 	}
 }
 
-// 嫌疑记录在"证据断了"时作废, 宽限期从头计:
-//   - 应答了 (任何 HTTP 响应): 应答过的主机永远不会被记成不存在, 嫌疑也清掉;
-//   - 这个请求的结果不是"每次尝试都是干净的 NXDOMAIN" (连接被拒绝、DNS 超时、混合序列): 嫌疑作废。
-//     DNS 超时也在其中, 这是有意的 (R5G, 见 deadhost_lossy_test.go: 把它当中性会让解析器丢包的假中断丢掉整条队列)。
+// The suspect record is voided when "the evidence broke off", and the grace period is counted from the
+// start again:
+//   - it answered (any HTTP response): a host that has answered is never marked as non-existent, and
+//     the suspicion is cleared too;
+//   - the result of this request is not "every attempt is a clean NXDOMAIN" (connection refused, a DNS
+//     timeout, a mixed sequence): the suspicion is voided.
+//     A DNS timeout is one of them, and that is deliberate (R5G, see deadhost_lossy_test.go: treating
+//     it as neutral makes a fake outage on a resolver that drops packets lose the whole queue).
 func TestSuspectIsClearedWhenTheEvidenceBreaks(t *testing.T) {
 	const host = "sus.example.test"
 	const (
 		modeNX = iota
 		modeRefused
 		modeTimeout
-		modeMixed // NX, NX, 拒绝连接
+		modeMixed // NX, NX, connection refused
 		modeOK
 	)
 	var mode atomic.Int32
@@ -553,53 +601,57 @@ func TestSuspectIsClearedWhenTheEvidenceBreaks(t *testing.T) {
 	for _, broken := range []int{modeRefused, modeTimeout, modeMixed} {
 		mode.Store(modeNX)
 		if err := do(); err == nil || !isSuspect(&c.dead, host) {
-			t.Fatalf("模式 %d: 第一次确认之后应是嫌疑: err=%v", broken, err)
+			t.Fatalf("mode %d: after the first confirmation it should be a suspect: err=%v", broken, err)
 		}
-		clk.Advance(deadHostGrace) // 换作之前的嫌疑记录, 下一次确认就该记上了
+		clk.Advance(deadHostGrace) // had the earlier suspect record still stood, the next confirmation would have marked it
 		mode.Store(int32(broken))
 		mixedCalls.Store(0)
 		if err := do(); err == nil {
-			t.Fatalf("模式 %d: 应失败", broken)
+			t.Fatalf("mode %d: should fail", broken)
 		}
 		if isSuspect(&c.dead, host) || c.dead.size() != 0 {
-			t.Fatalf("模式 %d: 证据断了, 嫌疑记录应作废: suspect=%v dead=%d", broken, isSuspect(&c.dead, host), c.dead.size())
+			t.Fatalf("mode %d: the evidence broke off, the suspect record should be voided: suspect=%v dead=%d", broken, isSuspect(&c.dead, host), c.dead.size())
 		}
-		// 之后的确认重新计宽限期: 这一次确认只是新的嫌疑, 不会因为"跟更早的确认相隔够久"就记上
+		// confirmations after that count the grace period again from scratch: this confirmation is only a new suspect, it is not marked just because "it is far enough from an earlier confirmation"
 		mode.Store(modeNX)
 		if err := do(); err == nil || c.dead.size() != 0 || !isSuspect(&c.dead, host) {
-			t.Fatalf("模式 %d: 证据断了之后的第一次确认应只是新的嫌疑: err=%v dead=%d", broken, err, c.dead.size())
+			t.Fatalf("mode %d: the first confirmation after the evidence broke off should only be a new suspect: err=%v dead=%d", broken, err, c.dead.size())
 		}
 		c.dead.forgetSuspect(host)
 	}
 
-	// 应答了: 嫌疑清掉、记为应答过; 之后哪怕跨过宽限期的确认也不会被记上
+	// it answered: the suspicion is cleared and it is recorded as answered; after that even a confirmation past the grace period will not mark it
 	mode.Store(modeNX)
 	if err := do(); err == nil || !isSuspect(&c.dead, host) {
-		t.Fatalf("应答前的确认应成为嫌疑: %v", err)
+		t.Fatalf("the confirmation before it answered should make it a suspect: %v", err)
 	}
 	mode.Store(modeOK)
 	if err := do(); err != nil {
-		t.Fatalf("应答应成功: %v", err)
+		t.Fatalf("the answer should succeed: %v", err)
 	}
 	if isSuspect(&c.dead, host) || !c.answered.has(host) {
-		t.Fatalf("应答之后嫌疑应清掉、记为应答过: suspect=%v answered=%v", isSuspect(&c.dead, host), c.answered.has(host))
+		t.Fatalf("after it answered the suspicion should be cleared and it should be recorded as answered: suspect=%v answered=%v", isSuspect(&c.dead, host), c.answered.has(host))
 	}
 	mode.Store(modeNX)
 	for i := 0; i < 3; i++ {
 		clk.Advance(deadHostGrace)
 		if err := do(); err == nil || errors.Is(err, ErrHostUnresolvable) {
-			t.Fatalf("应答过的主机遇到假 NXDOMAIN 应照常重试并失败: %v", err)
+			t.Fatalf("a host that has answered should retry as usual on a fake NXDOMAIN and fail: %v", err)
 		}
 	}
 	if c.dead.size() != 0 || isSuspect(&c.dead, host) {
-		t.Errorf("应答过的主机既不会被记上也不留嫌疑: dead=%d suspect=%v", c.dead.size(), isSuspect(&c.dead, host))
+		t.Errorf("a host that has answered is neither marked nor left as a suspect: dead=%d suspect=%v", c.dead.size(), isSuspect(&c.dead, host))
 	}
 }
 
-// 证据断了作废的是"DNS 报错里的那个名字"的嫌疑, 不只是被请求的主机: 请求落在 hop (活的, 应答了跳转),
-// 跳转的落点 far 的 NXDOMAIN 撞了两次、第三次却是别的错 (拒绝连接) —— 这一串对 far 来说不是"每次尝试都是干净的
-// NXDOMAIN", far 先前攒下的嫌疑不能再算数。作废错的话, 后来跨过宽限期的下一次确认会误把 far 记成不存在。
-// (评审用变异证明这条原本没有测试守着: 删掉 Do 里的 forgetSuspect(deadName), 整个套件仍然全绿。)
+// What broken evidence voids is the suspicion of "the name in the DNS error", not only of the host that
+// was requested: the request lands on hop (alive, it answered with a redirect), the NXDOMAIN of far,
+// the landing point of the redirect, comes up twice and the third time is a different error (connection
+// refused) -- for far that run is not "every attempt is a clean NXDOMAIN", so the suspicion far had
+// built up earlier can no longer count. Void the wrong one and the next confirmation past the grace
+// period would wrongly mark far as non-existent.
+// (The review used a mutation to prove that nothing was testing this: delete the
+// forgetSuspect(deadName) inside Do and the whole suite still stays green.)
 func TestSuspectOfTheNameInTheDNSErrorIsClearedWhenAHopBreaksTheEvidence(t *testing.T) {
 	const hop, far = "hop.example.test", "far.example.test"
 	var hopCalls atomic.Int32
@@ -609,7 +661,7 @@ func TestSuspectOfTheNameInTheDNSErrorIsClearedWhenAHopBreaksTheEvidence(t *test
 			return nxdomain(far)
 		case hop:
 			if hopCalls.Add(1) <= 2 {
-				return nxdomain(far) // 跳转的落点: 域名不存在
+				return nxdomain(far) // the landing point of the redirect: the domain does not exist
 			}
 			return refusedErr()
 		}
@@ -618,24 +670,25 @@ func TestSuspectOfTheNameInTheDNSErrorIsClearedWhenAHopBreaksTheEvidence(t *test
 	clk := simulate(c)
 
 	if _, err := c.Do(t.Context(), getReq("http://"+far+"/a")); err == nil || !isSuspect(&c.dead, far) {
-		t.Fatalf("前提: 直接请求 far 的第一次确认应让它成为嫌疑: err=%v", err)
+		t.Fatalf("precondition: the first confirmation of a direct request to far should make it a suspect: err=%v", err)
 	}
-	clk.Advance(deadHostGrace) // 换作这条嫌疑记录还在, 下一次对 far 的确认就该记上了
+	clk.Advance(deadHostGrace) // had this suspect record still been there, the next confirmation for far would have marked it
 	if _, err := c.Do(t.Context(), getReq("http://"+hop+"/b")); err == nil || errors.Is(err, ErrHostUnresolvable) {
-		t.Fatalf("前提: 经 hop 的请求应以最后一次的拒绝连接失败: %v", err)
+		t.Fatalf("precondition: a request through hop should fail with the connection refused of the last attempt: %v", err)
 	}
 	if isSuspect(&c.dead, far) {
-		t.Fatal("错误里是 far 的 NXDOMAIN 但这个请求并非每次都是: far 的嫌疑记录应作废")
+		t.Fatal("the error carries far's NXDOMAIN but not every attempt of this request was one: far's suspect record should be voided")
 	}
 	if _, err := c.Do(t.Context(), getReq("http://"+far+"/c")); err == nil || errors.Is(err, ErrHostUnresolvable) {
-		t.Fatalf("far 只是重新成为嫌疑, 这次请求不该快速失败: %v", err)
+		t.Fatalf("far has only become a suspect again, this request should not fast-fail: %v", err)
 	}
 	if c.dead.size() != 0 || !isSuspect(&c.dead, far) {
-		t.Errorf("作废之后的第一次确认只是新的嫌疑, 不该记上: dead=%d suspect=%v", c.dead.size(), isSuspect(&c.dead, far))
+		t.Errorf("the first confirmation after the void is only a new suspect and should not be marked: dead=%d suspect=%v", c.dead.size(), isSuspect(&c.dead, far))
 	}
 }
 
-// 嫌疑主机的请求与改动之前一样重试: 三次里有一次成功就成功 (瞬时抖动被吸收), 也不会把主机记上。
+// A request to a suspect host retries just as before the change: if one of the three attempts succeeds
+// the request succeeds (transient jitter is absorbed), and the host is not marked either.
 func TestSuspectHostStillAbsorbsTransientNXDOMAIN(t *testing.T) {
 	const host = "sus.example.test"
 	var failing atomic.Bool
@@ -643,7 +696,7 @@ func TestSuspectHostStillAbsorbsTransientNXDOMAIN(t *testing.T) {
 	var calls atomic.Int32
 	c, _ := newScriptedClient(t, func(h string, n int) error {
 		if h == host && failing.Load() {
-			// 第一个请求三次都 NXDOMAIN; 之后的请求第一次 NXDOMAIN、第二次就好了
+			// all three attempts of the first request are NXDOMAIN; for later requests the first attempt is NXDOMAIN and the second one is fine
 			if calls.Add(1) <= 3 || n%3 == 1 {
 				return nxdomain(h)
 			}
@@ -653,19 +706,20 @@ func TestSuspectHostStillAbsorbsTransientNXDOMAIN(t *testing.T) {
 	clk := simulate(c)
 
 	if _, err := c.Do(t.Context(), getReq("http://"+host+"/a")); err == nil {
-		t.Fatal("第一个请求三次都是 NXDOMAIN, 应失败")
+		t.Fatal("all three attempts of the first request are NXDOMAIN, it should fail")
 	}
 	clk.Advance(deadHostGrace)
 	resp, err := c.Do(t.Context(), getReq("http://"+host+"/b"))
 	if err != nil || resp.Status != 200 {
-		t.Fatalf("嫌疑主机的请求应照样靠重试吸收瞬时抖动: %v", err)
+		t.Fatalf("a request to a suspect host should still absorb transient jitter by retrying: %v", err)
 	}
 	if c.dead.size() != 0 || isSuspect(&c.dead, host) {
-		t.Errorf("救回来的主机既不被记上也不留嫌疑: dead=%d suspect=%v", c.dead.size(), isSuspect(&c.dead, host))
+		t.Errorf("the host that was rescued is neither marked nor left as a suspect: dead=%d suspect=%v", c.dead.size(), isSuspect(&c.dead, host))
 	}
 }
 
-// 没有死域名嫌疑的常规扫描不为此多花任何东西: 成功的请求只多一次原子读。
+// A normal scan with no dead-domain suspicion pays nothing extra for this: a successful request only
+// costs one more atomic read.
 func TestHealthyRequestsDoNotTouchSuspectState(t *testing.T) {
 	c, _ := newScriptedClient(t, nil, nil)
 	for i := 0; i < 20; i++ {
@@ -674,6 +728,6 @@ func TestHealthyRequestsDoNotTouchSuspectState(t *testing.T) {
 		}
 	}
 	if c.dead.sn.Load() != 0 || c.dead.suspectSize() != 0 || c.dead.size() != 0 {
-		t.Error("只有成功请求的扫描不该有任何嫌疑记录或死域名")
+		t.Error("a scan with only successful requests should have no suspect record and no dead domain")
 	}
 }

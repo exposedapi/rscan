@@ -18,18 +18,21 @@ import (
 	"github.com/r1s1226/rscan/internal/model"
 )
 
-// 集成测试: 真实的爬虫 + 真实的扫描器 + 进程内的假浏览器, 在一个生成出来的站点上
-// 对比"默认流程"和"并行 DOM 流程"。引擎里的编排 (engine.Run) 直接起真浏览器, 这里照它的顺序
-// 复刻: 启动 -> 抓取 -> 抓取结束 -> (侦察收尾) -> 叫停 -> BuildDOMTargets -> 收尾 DOM 阶段。
+// Integration test: a real crawler + a real scanner + an in-process fake browser, comparing
+// the "default flow" with the "parallel DOM flow" on a generated site. The orchestration in
+// the engine (engine.Run) starts a real browser directly; this test reproduces its order:
+// start -> crawl -> crawl ended -> (reconnaissance wrap-up) -> told to stop ->
+// BuildDOMTargets -> wrap-up DOM stage.
 
 type genSite struct {
 	srv   *httptest.Server
 	pages int
-	vulns map[string][]fakeVuln // 按页面路径
+	vulns map[string][]fakeVuln // by page path
 }
 
-// newGenSite 生成 n 个页面的站点: 树形链接, 约三分之一的页面带 GET 表单 (自带名字), 页面引用
-// 5 个共享脚本之一 (脚本里读了 8 个参数名), 还有带查询串的链接 (URL 自带名字)。
+// newGenSite generates a site of n pages: links in a tree, about a third of the pages carrying
+// a GET form (names of their own), each page referencing one of 5 shared scripts (the scripts
+// read 8 parameter names), plus links with a query string (names carried by the URL).
 func newGenSite(t *testing.T, n int, delay time.Duration) *genSite {
 	t.Helper()
 	mux := http.NewServeMux()
@@ -43,7 +46,7 @@ func newGenSite(t *testing.T, n int, delay time.Duration) *genSite {
 		for j := 0; j < 8; j++ {
 			fmt.Fprintf(&sb, "var v%d = getParameterByName('m%d_%c'); document.title = v%d;\n", j, k, 'a'+j, j)
 		}
-		if k == 0 { // 一个全站都用的高频名字
+		if k == 0 { // one high-frequency name used all over the site
 			sb.WriteString("var u = getParameterByName('redirect'); var q = getParameterByName('lang');\n")
 		}
 		fmt.Fprint(w, sb.String())
@@ -84,18 +87,20 @@ func newGenSite(t *testing.T, n int, delay time.Duration) *genSite {
 	site.srv = httptest.NewServer(mux)
 	t.Cleanup(site.srv.Close)
 
-	// 漏洞表: 每个页面独立的 sink 名, 免得同一种 "来源 -> sink" 模式被折叠 (折叠按先后顺序保留, 对比不稳定)。
+	// Vulnerability table: a sink name of its own for every page, so that one "source -> sink"
+	// pattern is not folded (folding keeps them in arrival order, which makes the comparison
+	// unstable).
 	for i := 0; i < n; i++ {
 		u := site.srv.URL + page(i)
 		var vs []fakeVuln
 		if i%7 == 0 {
-			vs = append(vs, fakeVuln{"location.hash:?q", fmt.Sprintf("sq%d", i)}) // q 在兜底名单里, 任何流程都测
+			vs = append(vs, fakeVuln{"location.hash:?q", fmt.Sprintf("sq%d", i)}) // q is in the fallback list, so every flow tests it
 		}
 		if i%11 == 0 {
-			vs = append(vs, fakeVuln{fmt.Sprintf("location.hash:?m%d_c", i%5), fmt.Sprintf("sm%d", i)}) // 脚本挖出的名字
+			vs = append(vs, fakeVuln{fmt.Sprintf("location.hash:?m%d_c", i%5), fmt.Sprintf("sm%d", i)}) // a name mined from the scripts
 		}
 		if i%13 == 0 {
-			vs = append(vs, fakeVuln{fmt.Sprintf("location.search:f%d_a", i), fmt.Sprintf("sf%d", i)}) // 表单自带名字
+			vs = append(vs, fakeVuln{fmt.Sprintf("location.search:f%d_a", i), fmt.Sprintf("sf%d", i)}) // a name the form carries itself
 		}
 		if i%5 == 0 {
 			vs = append(vs, fakeVuln{"location.hash", fmt.Sprintf("sw%d", i)})
@@ -104,7 +109,7 @@ func newGenSite(t *testing.T, n int, delay time.Duration) *genSite {
 			vs = append(vs, fakeVuln{"window.name", fmt.Sprintf("sn%d", i)})
 		}
 		if i%19 == 0 {
-			vs = append(vs, fakeVuln{"location.hash:?redirect", fmt.Sprintf("sr%d", i)}) // 全站高频名字
+			vs = append(vs, fakeVuln{"location.hash:?redirect", fmt.Sprintf("sr%d", i)}) // a high-frequency site-wide name
 		}
 		site.vulns[u] = vs
 	}
@@ -144,7 +149,7 @@ type pipelineResult struct {
 	total    time.Duration
 }
 
-// runDefaultPipeline 是默认流程: 抓取 -> BuildDOMTargets -> ScanDOM。
+// runDefaultPipeline is the default flow: crawl -> BuildDOMTargets -> ScanDOM.
 func runDefaultPipeline(ctx context.Context, site *genSite) pipelineResult {
 	cfg := site.config()
 	cli := httpx.New(cfg)
@@ -161,7 +166,7 @@ func runDefaultPipeline(ctx context.Context, site *genSite) pipelineResult {
 	return pipelineResult{findings: s.Findings(), calls: len(f.callLog()), probed: f.probed(), crawlEnd: ce, total: time.Since(start)}
 }
 
-// runStreamPipeline 复刻 engine.Run 里并行 DOM 的编排。
+// runStreamPipeline reproduces the orchestration of parallel DOM inside engine.Run.
 func runStreamPipeline(ctx context.Context, site *genSite, tune func(*DOMStreamOptions), tail time.Duration) (pipelineResult, *fakeDOM, *Scanner) {
 	cfg := site.config()
 	cli := httpx.New(cfg)
@@ -189,7 +194,7 @@ func runStreamPipeline(ctx context.Context, site *genSite, tune func(*DOMStreamO
 	_ = cw.Run(ctx)
 	ce := time.Since(start)
 	d.CrawlEnded()
-	time.Sleep(tail) // 反射型侦察收尾的那段时间
+	time.Sleep(tail) // the stretch of time the reflected-XSS reconnaissance wrap-up takes
 	d.Stop()
 	var st DOMStreamStats
 	if ctx.Err() == nil {
@@ -201,10 +206,11 @@ func runStreamPipeline(ctx context.Context, site *genSite, tune func(*DOMStreamO
 	return pipelineResult{findings: s.Findings(), calls: len(f.callLog()), probed: f.probed(), stats: st, stream: d != nil, crawlEnd: ce, total: time.Since(start)}, f, s
 }
 
-// 并行 DOM 的发现、探测过的 (页面, 位置, 名字) 都是默认流程的超集; 额外的浏览器访问有界且被报告。
+// The findings of parallel DOM, and the (page, location, name) triples it probes, are both a
+// superset of the default flow's; the extra browser visits are bounded and are reported.
 func TestStreamPipelineIsSupersetOfDefault(t *testing.T) {
 	if testing.Short() {
-		t.Log("短模式也跑: 全程不起浏览器进程, 几秒钟")
+		t.Log("runs in short mode too: no browser process at any point, a few seconds")
 	}
 	site := newGenSite(t, 120, 4*time.Millisecond)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -214,7 +220,7 @@ func TestStreamPipelineIsSupersetOfDefault(t *testing.T) {
 	on, f, _ := runStreamPipeline(ctx, site, nil, 20*time.Millisecond)
 
 	if len(off.findings) < 20 {
-		t.Fatalf("夹具太弱, 默认流程只发现 %d 条", len(off.findings))
+		t.Fatalf("the fixture is too weak, the default flow found only %d items", len(off.findings))
 	}
 	offT, onT := findingTuples(off.findings), findingTuples(on.findings)
 	onSet := map[string]bool{}
@@ -223,41 +229,44 @@ func TestStreamPipelineIsSupersetOfDefault(t *testing.T) {
 	}
 	for _, x := range offT {
 		if !onSet[x] {
-			t.Errorf("并行流程丢了默认流程的发现: %s", x)
+			t.Errorf("the parallel flow lost a finding of the default flow: %s", x)
 		}
 	}
 	if miss := diffKeys(off.probed, on.probed); len(miss) > 0 {
-		t.Errorf("探测过的 (页面, 位置, 名字) 缺 %d 个: %v", len(miss), miss[:min(5, len(miss))])
+		t.Errorf("%d of the (page, location, name) triples probed are missing: %v", len(miss), miss[:min(5, len(miss))])
 	}
 	extra := float64(on.calls-off.calls) / float64(off.calls) * 100
 	st := on.stats
-	t.Logf("默认: 发现 %d 访问 %d 抓取 %v 总 %v | 并行: 发现 %d 访问 %d 抓取 %v 总 %v (多 %.1f%%)\n  %s",
+	t.Logf("default: findings %d visits %d crawl %v total %v | parallel: findings %d visits %d crawl %v total %v (+%.1f%%)\n  %s",
 		len(off.findings), off.calls, off.crawlEnd.Round(time.Millisecond), off.total.Round(time.Millisecond),
 		len(on.findings), on.calls, on.crawlEnd.Round(time.Millisecond), on.total.Round(time.Millisecond), extra, st)
 	if st.EarlyPages == 0 {
-		t.Errorf("并行流程应当在抓取期间提前测过一些页面: %+v", st)
+		t.Errorf("the parallel flow should have tested some pages early during the crawl: %+v", st)
 	}
 	if st.FinalSkipped+st.FinalDelta+st.FinalFresh == 0 {
-		t.Errorf("收尾阶段应当覆盖全部目标: %+v", st)
+		t.Errorf("the wrap-up stage should cover every target: %+v", st)
 	}
 	if extra > 25 {
-		t.Errorf("额外的浏览器访问 %.1f%% 太多 (合成站点, 上界 25%%)", extra)
+		t.Errorf("the extra browser visits, %.1f%%, are too many (synthetic site, upper bound 25%%)", extra)
 	}
-	// 后台并发不超过车道数 (重叠期) / 池大小 (之后)
+	// Background concurrency does not exceed the lane count (during the overlap) / the pool size
+	// (afterwards)
 	if p := f.peak.Load(); p > 4 {
-		t.Errorf("总并发 %d 超过浏览器池", p)
+		t.Errorf("total concurrency %d exceeds the browser pool", p)
 	}
 	for _, c := range f.callLog() {
 		if c.Kind == "confirm" {
 			continue
 		}
-		// 收尾阶段的访问不带标记; 带标记的必须发生在 Stop 之前 —— 这里只验证标记存在且不是全部
+		// Visits from the wrap-up stage carry no mark; the ones that do carry it must happen before
+		// Stop -- here we only verify that the mark exists and is not on all of them
 		_ = c
 	}
 }
 
-// 在抓取前期 / 后期 / 收尾期的随机时刻取消: 管道及时返回, goroutine 回到基线,
-// 发现数 == 登记数, 取消之后不再有新发现。
+// Cancelled at a random moment early in the crawl / late in the crawl / during the wrap-up: the
+// pipeline returns promptly, the goroutines return to the baseline, the number of findings ==
+// the number registered, and there are no new findings after the cancellation.
 func TestStreamPipelineCancelAtRandomPoints(t *testing.T) {
 	site := newGenSite(t, 150, 6*time.Millisecond)
 	delays := []time.Duration{20 * time.Millisecond, 80 * time.Millisecond, 200 * time.Millisecond, 400 * time.Millisecond, 700 * time.Millisecond, 1100 * time.Millisecond}
@@ -307,19 +316,20 @@ func TestStreamPipelineCancelAtRandomPoints(t *testing.T) {
 			cancel()
 			returned.Store(true)
 			if el := time.Since(t0); el > 25*time.Second {
-				t.Fatalf("取消之后 %v 才返回", el)
+				t.Fatalf("returned only %v after the cancellation", el)
 			}
 			time.Sleep(30 * time.Millisecond)
 			if late.Load() != 0 {
-				t.Errorf("返回之后还有 %d 条发现被回调", late.Load())
+				t.Errorf("%d findings were still delivered to the callback after the return", late.Load())
 			}
 			if int(delivered.Load()) != len(s.Findings()) {
-				t.Errorf("回调 %d 条, 报告里 %d 条", delivered.Load(), len(s.Findings()))
+				t.Errorf("%d items in the callback, %d in the report", delivered.Load(), len(s.Findings()))
 			}
 			if lanes, _, rel := gov.snapshot(); rel != 1 || len(lanes) < 2 || lanes[len(lanes)-1] != 0 {
-				t.Errorf("取消之后治理应当复原: lanes=%v released=%d", lanes, rel)
+				t.Errorf("governance should be restored after the cancellation: lanes=%v released=%d", lanes, rel)
 			}
-			// 空闲的 HTTP 连接各有一对读写协程, 属于抓取器 / 测试服务器, 先关掉再数
+			// An idle HTTP connection has a read and a write goroutine each, belonging to the
+			// fetcher / the test server; close them before counting
 			http.DefaultTransport.(*http.Transport).CloseIdleConnections()
 			site.srv.CloseClientConnections()
 			deadline := time.Now().Add(5 * time.Second)
@@ -327,28 +337,29 @@ func TestStreamPipelineCancelAtRandomPoints(t *testing.T) {
 				runtime.GC()
 				time.Sleep(20 * time.Millisecond)
 			}
-			// 并行 DOM 自己的协程一个都不许剩
+			// Not one of parallel DOM's own goroutines may be left
 			dump := goroutineDump()
 			for _, marker := range []string{"(*DOMStream)", "scanDOMIncremental", "ScanDOMResume"} {
 				if strings.Contains(dump, marker) {
-					t.Errorf("取消之后并行 DOM 的协程还在: %s\n%s", marker, dump)
+					t.Errorf("a parallel DOM goroutine is still alive after the cancellation: %s\n%s", marker, dump)
 				}
 			}
 			if n := runtime.NumGoroutine(); n > base+2 {
-				t.Errorf("goroutine 没有回到基线: base=%d now=%d\n%s", base, n, dump)
+				t.Errorf("the goroutines did not return to the baseline: base=%d now=%d\n%s", base, n, dump)
 			}
 		})
 	}
 }
 
-// goroutineDump 返回所有 goroutine 的栈 (排查泄漏用)。
+// goroutineDump returns the stacks of every goroutine (for tracking down leaks).
 func goroutineDump() string {
 	buf := make([]byte, 1<<20)
 	n := runtime.Stack(buf, true)
 	return string(buf[:n])
 }
 
-// 任何时候都不会有两个执行者同时动同一个页面的账、同一页面的访问串行 (账锁)。
+// At no time are two executors touching one page's ledger at once, and the visits to one page
+// are serialised (the ledger lock).
 func TestStreamNoConcurrentExecutorsOnOnePage(t *testing.T) {
 	e := newStreamEnv(t)
 	var mu sync.Mutex
@@ -375,13 +386,14 @@ func TestStreamNoConcurrentExecutorsOnOnePage(t *testing.T) {
 	for i := 0; i < 20; i++ {
 		e.feed.page(domURL(i), names(fmt.Sprintf("x%d_", i), 12), nil)
 	}
-	waitUntil(t, "提前做完一批", func() bool { return d.Stats().EarlyDone >= 8 })
-	// 在提前阶段还在跑的时候就叫停并开始收尾阶段: 收尾阶段必须等账锁
+	waitUntil(t, "a batch done early", func() bool { return d.Stats().EarlyDone >= 8 })
+	// Tell it to stop and start the wrap-up stage while the early stage is still running: the
+	// wrap-up stage must wait for the ledger lock
 	d.CrawlEnded()
 	d.Stop()
 	e.s.ScanDOMResume(context.Background(), e.feed.finalTargets(), d)
 	d.Stop()
 	if bad.Load() {
-		t.Fatal("同一页面同时有两个访问在途: 账锁失效")
+		t.Fatal("two visits to the same page in flight at once: the ledger lock is not working")
 	}
 }

@@ -15,7 +15,7 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// newServeCmd 返回启动本地 Web 界面的子命令。
+// newServeCmd returns the subcommand that starts the local web interface.
 func newServeCmd() *cobra.Command {
 	var port int
 	var noOpen bool
@@ -23,12 +23,12 @@ func newServeCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "serve",
-		Short: "启动本地 Web 界面",
-		Long: "在本机启动 rscan 的图形界面。\n\n" +
-			"扫描始终在这台机器上运行, 请求从你自己的 IP 发出 ——\n" +
-			"赏金项目常要求登记扫描来源 IP, 这一点托管式扫描做不到。\n\n" +
-			"服务只监听回环地址。要在别的机器上用, 请自己套一层 SSH 隧道,\n" +
-			"不要把端口直接敞开: 扫描器能对任意目标发请求, 暴露出去等于开了个代理。",
+		Short: "start the local web interface",
+		Long: "Start rscan's graphical interface on this machine.\n\n" +
+			"The scan always runs on this machine and the requests go out from your own IP --\n" +
+			"bounty programs often require the scan source IP to be registered, which a hosted scanner cannot do.\n\n" +
+			"The service listens on the loopback address only. To use it from another machine, wrap it in an SSH tunnel yourself,\n" +
+			"do not expose the port directly: the scanner can send requests to any target, so exposing it is the same as opening a proxy.",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -37,28 +37,28 @@ func newServeCmd() *cobra.Command {
 			}
 			srv := web.NewServer(dataDir)
 
-			// 以前被强行结束的扫描会在系统临时目录里留下浏览器用户目录 (每个几百 MB),
-			// 攒多了能把 C 盘占满。启动时后台清掉没有浏览器占用的, 不拖慢启动。
+			// Scans that were killed in the past leave browser user directories behind in the system temp directory (a few hundred MB each),
+			// and enough of them can fill up the C: drive. On startup, clear in the background the ones no browser is using, without slowing the startup down.
 			go func() {
 				if n := verify.SweepStaleProfiles(); n > 0 {
-					fmt.Fprintf(os.Stderr, "已清理 %d 个残留的浏览器临时目录\n", n)
+					fmt.Fprintf(os.Stderr, "cleaned up %d leftover browser temp directories\n", n)
 				}
 			}()
 
 			ln, err := web.Listen(port)
 			if err != nil {
-				return fmt.Errorf("监听 %d 端口失败: %w", port, err)
+				return fmt.Errorf("listening on port %d failed: %w", port, err)
 			}
 			addr := fmt.Sprintf("http://127.0.0.1:%d/?token=%s",
 				ln.Addr().(*net.TCPAddr).Port, srv.Token())
 
-			fmt.Fprintf(os.Stderr, "rscan 界面已启动\n\n  %s\n\n", addr)
-			fmt.Fprintf(os.Stderr, "数据目录: %s\n", dataDir)
-			fmt.Fprintf(os.Stderr, "内存上限: %s (--mem-limit 可调)\n", formatSize(memLimitInEffect))
-			fmt.Fprintf(os.Stderr, "按 Ctrl+C 结束。\n\n")
+			fmt.Fprintf(os.Stderr, "the rscan interface has started\n\n  %s\n\n", addr)
+			fmt.Fprintf(os.Stderr, "data directory: %s\n", dataDir)
+			fmt.Fprintf(os.Stderr, "memory cap: %s (adjustable with --mem-limit)\n", formatSize(memLimitInEffect))
+			fmt.Fprintf(os.Stderr, "Press Ctrl+C to finish.\n\n")
 
 			if !noOpen {
-				// 打不开浏览器不是致命问题, 地址已经印在上面了。
+				// Failing to open the browser is not fatal, the URL is printed above already.
 				go func() {
 					time.Sleep(200 * time.Millisecond)
 					_ = openBrowser(addr)
@@ -72,13 +72,13 @@ func newServeCmd() *cobra.Command {
 			return hs.Serve(ln)
 		},
 	}
-	cmd.Flags().IntVar(&port, "port", 7317, "监听端口, 0 表示自动挑一个")
-	cmd.Flags().BoolVar(&noOpen, "no-open", false, "不自动打开浏览器")
-	cmd.Flags().StringVar(&dataDir, "data-dir", "", "历史与授权的存放目录")
+	cmd.Flags().IntVar(&port, "port", 7317, "listen port, 0 means pick one automatically")
+	cmd.Flags().BoolVar(&noOpen, "no-open", false, "do not open the browser automatically")
+	cmd.Flags().StringVar(&dataDir, "data-dir", "", "the directory where the history and the authorisations are stored")
 	return cmd
 }
 
-// defaultDataDir 返回放历史扫描和授权信息的目录。
+// defaultDataDir returns the directory that holds the scan history and the authorisation information.
 func defaultDataDir() string {
 	if d, err := os.UserConfigDir(); err == nil {
 		return filepath.Join(d, "rscan")
@@ -90,7 +90,7 @@ func defaultDataDir() string {
 	return filepath.Join(home, ".rscan")
 }
 
-// openBrowser 尽力打开系统默认浏览器。
+// openBrowser does its best to open the system's default browser.
 func openBrowser(url string) error {
 	switch runtime.GOOS {
 	case "windows":

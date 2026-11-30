@@ -7,21 +7,29 @@ import (
 	"time"
 )
 
-// 把"假 NXDOMAIN 之后多久恢复"这个已接受的残余风险写成一条明文的测试。
+// This writes the accepted residual risk of "how long it takes to recover after a false NXDOMAIN"
+// down as an explicit test.
 //
-// 在 Windows 上网络抖动、VPN 掉线、DNS 不可达常被 Go 报成 no such host (IsNotFound),
-// 一次持续超过宽限期 (见 deadHostGrace) 的误判会让这个主机名被记成"不存在"。改动之前 (BASE) 这条记忆要撑满
-// 60 秒的有效期才作废, 期间对它的请求全部直接失败; 现在改成半开探测: 每隔 deadHostProbeGap 放一个
-// 请求出去当探针, 网络恢复之后最多再晚一个探测间隔就能用了。所以:
-//   - 探测间隔钉死在 100 毫秒: 谁想改它就得同时改这条测试, 也就是重新评估恢复延迟和 DNS 查询量的取舍;
-//   - 间隔内的请求仍快速失败 (省下的正是真死域名的成本), 间隔一过第一个请求就是探针, 探针成功即恢复;
-//   - 有效期 60 秒现在只是记忆没人续期时的内存界, 同样钉住。
+// On Windows, network jitter, a VPN dropping out and unreachable DNS are often reported by Go as
+// no such host (IsNotFound), and one misjudgement lasting longer than the grace period (see
+// deadHostGrace) gets this hostname recorded as "does not exist". Before the change (BASE) that memory
+// had to sit out the full 60-second lifetime before it expired, and every request to the host failed
+// outright in the meantime; it is now half-open probing: every deadHostProbeGap one request is let out
+// as a probe, so once the network recovers the host is usable at most one probe gap later. Therefore:
+//   - the probe gap is nailed down at 100 milliseconds: whoever wants to change it has to change this
+//     test as well, that is, to re-evaluate the trade-off between recovery delay and the volume of DNS
+//     queries;
+//   - requests inside the gap still fail fast (what that saves is exactly the cost of a genuinely dead
+//     domain), and the first request once the gap is over is the probe, a successful probe meaning
+//     recovery;
+//   - the 60-second lifetime is now only the memory bound for a memory nobody refreshes, and is nailed
+//     down just the same.
 func TestDeadHostRecoveryWindowIsOneProbeGap(t *testing.T) {
 	if deadHostProbeGap != 100*time.Millisecond {
-		t.Fatalf("deadHostProbeGap = %v: 探测间隔是评审接受的 100 毫秒, 改动它要重新评估恢复延迟与 DNS 查询量的取舍", deadHostProbeGap)
+		t.Fatalf("deadHostProbeGap = %v: the probe gap is the 100 milliseconds the review accepted, changing it means re-evaluating the trade-off between recovery delay and the volume of DNS queries", deadHostProbeGap)
 	}
 	if deadHostTTL != 60*time.Second {
-		t.Fatalf("deadHostTTL = %v: 没人续期时记忆的有效期是 60 秒 (内存与陈旧性的界)", deadHostTTL)
+		t.Fatalf("deadHostTTL = %v: with nobody refreshing it the memory's lifetime is 60 seconds (the bound on memory and staleness)", deadHostTTL)
 	}
 
 	live := liveServer(t)
@@ -36,29 +44,34 @@ func TestDeadHostRecoveryWindowIsOneProbeGap(t *testing.T) {
 	}), nil)
 	clk := simulate(c)
 
-	// 网络故障期间: 跨过宽限期的两次完整确认 (共 6 次尝试) + 刚建立记忆时允许的那一个探针 (仍是 NXDOMAIN, 续期)
+	// while the network is down: two full confirmations crossing the grace period (6 attempts in all)
+	// + the one probe a freshly built memory is allowed (still NXDOMAIN, so it is refreshed)
 	confirmDead(t, c, clk, "blip.example.test")
 	if _, err := c.Do(t.Context(), getReq("http://blip.example.test/")); err == nil {
-		t.Fatal("探针在故障期间应失败")
+		t.Fatal("the probe should fail while the network is down")
 	}
-	// 网络恢复。探针刚发过, 间隔内的请求仍快速失败 —— 这就是恢复窗口
+	// the network recovers. A probe has just gone out, so requests inside the gap still fail fast --
+	// that is the recovery window
 	down.Store(false)
 	clk.Advance(deadHostProbeGap - time.Millisecond)
 	if _, err := c.Do(t.Context(), getReq("http://blip.example.test/")); !errors.Is(err, ErrHostUnresolvable) {
-		t.Fatalf("探测间隔内应快速失败, 实际 %v", err)
+		t.Fatalf("inside the probe gap it should fail fast, got %v", err)
 	}
-	// 间隔一过, 第一个请求就是探针, 探针拿到应答: 主机捡回来了, 窗口关上
+	// the moment the gap is over the first request is the probe, and the probe gets an answer: the host
+	// is picked back up and the window closes
 	clk.Advance(2 * time.Millisecond)
 	resp, err := c.Do(t.Context(), getReq("http://blip.example.test/"))
 	if err != nil || resp.Text() != "<html>live</html>" {
-		t.Fatalf("间隔过后的第一个请求应成功 (探针): %v", err)
+		t.Fatalf("the first request after the gap should succeed (the probe): %v", err)
 	}
-	// 两次确认 6 次 + 故障期间的探针 1 次 + 恢复后的探针 1 次; 间隔内的快速失败不拨号
+	// 6 for the two confirmations + 1 probe while the network was down + 1 probe after recovery; a fast
+	// failure inside the gap does not dial
 	if got := dials.get("blip.example.test"); got != 8 {
-		t.Errorf("整个过程应拨号 8 次, 实际 %d", got)
+		t.Errorf("the whole run should dial 8 times, got %d", got)
 	}
-	// 恢复之后是应答过的主机: 再来假 NXDOMAIN 也不会被记成不存在
+	// after recovery it is a host that answered: another false NXDOMAIN will not get it recorded as
+	// non-existent
 	if c.dead.size() != 0 || !c.answered.has("blip.example.test") {
-		t.Errorf("恢复之后记忆应被忘掉且记为应答过: dead=%d answered=%v", c.dead.size(), c.answered.has("blip.example.test"))
+		t.Errorf("after recovery the memory should be forgotten and it should be recorded as answered: dead=%d answered=%v", c.dead.size(), c.answered.has("blip.example.test"))
 	}
 }

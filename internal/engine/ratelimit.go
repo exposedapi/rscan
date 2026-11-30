@@ -9,30 +9,37 @@ import (
 	"github.com/r1s1226/rscan/internal/scanner"
 )
 
-// 目标限速 (HTTP 429, 或带 Retry-After 的 503) 的"看见"和"说出来" (RL1L)。
+// "Seeing" and "saying" that the target is rate limiting (HTTP 429, or a 503 carrying Retry-After)
+// (RL1L).
 //
-// 这一层只读各处本来就在记的计数, 不发请求, 不参与任何抓或不抓、发或不发的决定:
-// 发出的请求序列与没有这一层时完全一样。它回答的是「这次的『未发现』到底有多可信」。
+// This layer only reads the counters the various places were keeping anyway; it sends no request
+// and takes no part in any decision about what to crawl or not crawl, what to send or not send:
+// the sequence of requests sent is exactly the same as it is without this layer. What it answers is
+// "how trustworthy this run's 'no vulnerabilities found' really is".
 
-// maxRateHostsKept 是留档里最多记几个被限速的主机 (与"少抓得最多的主机"同一量级)。
+// maxRateHostsKept is how many rate limited hosts the ledger records at most (the same order of
+// magnitude as "the hosts that were under-crawled the most").
 const maxRateHostsKept = 8
 
-// rateLimitInputs 是汇总限速情况所需的各处计数。
+// rateLimitInputs holds the counters from the various places needed to sum up the rate limiting.
 type rateLimitInputs struct {
-	HTTP           httpx.RateSnapshot         // 客户端逐主机的应答 / 限速计数
-	Probes, Aux    int64                      // 扫描器里因限速无法判断的注入点 / 辅助探测
-	ScanHosts      []scanner.HostInconclusive // 其逐主机明细
-	PagesLimited   int                        // 爬虫里被限速的页面抓取次数
-	PageHosts      []report.HostCount         // 其逐主机明细
-	PassiveLimited int64                      // 归档 / 被动情报源的查询被限速的应答数
-	Pages          int                        // 抓到的页面数
+	HTTP           httpx.RateSnapshot         // the client's per-host response / rate limit counters
+	Probes, Aux    int64                      // injection points / auxiliary probes that are inconclusive in the scanner because of rate limiting
+	ScanHosts      []scanner.HostInconclusive // its per-host breakdown
+	PagesLimited   int                        // the number of page fetches in the crawler that were rate limited
+	PageHosts      []report.HostCount         // its per-host breakdown
+	PassiveLimited int64                      // the number of rate limited responses to archive / passive-intelligence-source queries
+	Pages          int                        // the number of pages fetched
 }
 
-// withRateLimit 把限速情况并进覆盖留档。
+// withRateLimit merges the rate limiting into the coverage ledger.
 //
-// 偶发的几个 429 (什么都没丢) 不值得说: 此时原样返回 cov, 命令行的 JSON 与没有这项功能时一字不差。
-// 只有限速持续 (见 report.RateLimitHost.Sustained)、或有探测因此没有结论、或几乎没抓到页面 (不超过 1 页) 而入口页本身被限速时才带上,
-// 并且这几项本身就让 Coverage.Any() 为真 (cov 为 nil 时新建)。
+// A few sporadic 429s (with nothing lost) are not worth saying: cov is then returned unchanged, and
+// the CLI JSON is word for word what it would be without this feature.
+// It is only carried when the rate limiting is sustained (see report.RateLimitHost.Sustained), or a
+// probe is inconclusive because of it, or almost no page was fetched (at most 1 page) while the
+// entry page itself was rate limited, and each of those items by itself already makes
+// Coverage.Any() true (a new one is created when cov is nil).
 func withRateLimit(cov *report.Coverage, in rateLimitInputs) *report.Coverage {
 	hosts := mergeRateHosts(in)
 	sustained := in.PagesLimited > 0 && in.Pages <= 1
@@ -57,7 +64,8 @@ func withRateLimit(cov *report.Coverage, in rateLimitInputs) *report.Coverage {
 	return cov
 }
 
-// sustainedCandidates 把客户端的逐主机计数换成报告里的主机条目, 供判断"持续限速"用 (不截断)。
+// sustainedCandidates turns the client's per-host counters into the report's host entries, for
+// judging "sustained rate limiting" (no truncation).
 func sustainedCandidates(s httpx.RateSnapshot) []report.RateLimitHost {
 	out := make([]report.RateLimitHost, 0, len(s.Hosts))
 	for _, h := range s.Hosts {
@@ -66,7 +74,9 @@ func sustainedCandidates(s httpx.RateSnapshot) []report.RateLimitHost {
 	return out
 }
 
-// mergeRateHosts 合并三处的逐主机明细 (应答计数、扫描器的无法判断、爬虫的被限速页面), 被拒最多的在前, 最多 maxRateHostsKept 个。
+// mergeRateHosts merges the per-host breakdowns from three places (the response counters, the
+// scanner's inconclusive results, the crawler's rate limited pages), the most refused first, at
+// most maxRateHostsKept of them.
 func mergeRateHosts(in rateLimitInputs) []report.RateLimitHost {
 	by := map[string]*report.RateLimitHost{}
 	get := func(host string) *report.RateLimitHost {
@@ -80,7 +90,8 @@ func mergeRateHosts(in rateLimitInputs) []report.RateLimitHost {
 	for _, h := range in.HTTP.Hosts {
 		e := get(h.Host)
 		e.Count, e.Requests = int(h.RateLimited), int(h.Requests)
-		// 向上取整到秒: 目标要 0.5 秒也算 1 秒, 不写成 0 (0 会被省略, 读起来像"没要求")。
+		// Round up to whole seconds: if the target asks for 0.5 seconds that still counts as 1
+		// second, not written as 0 (a 0 is omitted, which reads like "it asked for nothing").
 		e.RetryAfterSecs = int((h.RetryAfterMax + 999_999_999) / 1_000_000_000)
 	}
 	for _, h := range in.ScanHosts {
@@ -113,17 +124,19 @@ func mergeRateHosts(in rateLimitInputs) []report.RateLimitHost {
 	return out
 }
 
-// reportRateLimit 在扫描结束时说一声目标限速的情况。没有限速痕迹就什么都不说。
+// reportRateLimit says a word at the end of the scan about the target's rate limiting. With no
+// trace of rate limiting it says nothing at all.
 //
-// 值得说 (见 withRateLimit) 时用覆盖留档里同一段话 (Chinese, 与文本报告、网页覆盖面板一致);
-// 只是偶发的几个 429 时只提一行, 不喊。
+// When it is worth saying (see withRateLimit) it uses the same passage as the coverage ledger
+// (Chinese, identical to the text report and the web coverage panel);
+// with only a few sporadic 429s it mentions one line and does not shout.
 func reportRateLimit(cov *report.Coverage, in rateLimitInputs, sink Sink) {
 	if cov.RateLimitNotable() {
 		lines := strings.Split(cov.RateLimitText(), "\n")
 		sink.Log("")
 		for i, ln := range lines {
 			if i > 0 {
-				ln = "      " + strings.TrimSpace(ln) // 续行缩进 (界面据此把它们归在同一条提醒下)
+				ln = "      " + strings.TrimSpace(ln) // continuation-line indent (the UI uses it to group them under one notice)
 			}
 			sink.Log("%s", ln)
 		}
@@ -131,11 +144,11 @@ func reportRateLimit(cov *report.Coverage, in rateLimitInputs, sink Sink) {
 	}
 	if in.HTTP.RateLimited > 0 {
 		sink.Log("")
-		sink.Log("提示: 目标对 %d 个请求 (共 %d 个应答) 返回了限速响应 (HTTP 429), 次数不多, 没有探测因此无法判断。",
+		sink.Log("Hint: the target returned a rate limited response (HTTP 429) to %d requests (%d responses in all), not many times, and no probe is inconclusive because of it.",
 			in.HTTP.RateLimited, in.HTTP.Requests)
 	}
 	if in.PassiveLimited > 0 {
 		sink.Log("")
-		sink.Log("提示: 历史归档 / 被动情报源的查询被限速 %d 次, 归档地址可能没取全 (行为未变, 只是记下)。", in.PassiveLimited)
+		sink.Log("Hint: queries to the historical archives / passive intelligence sources were rate limited %d times, so the archive URLs may not all have been fetched (behaviour is unchanged, this is only recorded).", in.PassiveLimited)
 	}
 }

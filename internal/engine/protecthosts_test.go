@@ -15,12 +15,15 @@ import (
 	"github.com/r1s1226/rscan/internal/model"
 )
 
-// 通配符扫描探活出来的主机是 httpx.New 之后 discoverHosts 才追加进 cfg.SeedURLs 的,
-// 客户端在 New 时只登记了当时的种子, 所以探活出来的主机得靠 protectDiscoveredHosts 补登记,
-// 才享受到"扫描目标自己的主机永不进域名不存在记忆"的保护 (评审夹具 B3d: 不补登记时
-// 一次超过重试窗口的假 NXDOMAIN 会让它被记成不存在)。
+// The hosts a wildcard scan probes for liveness are only appended to cfg.SeedURLs by discoverHosts,
+// which runs after httpx.New, and the client registered only the seeds that existed at New time, so
+// the probed hosts have to be registered afterwards by protectDiscoveredHosts before they enjoy the
+// "the scan target's own host never enters the memory for 'the domain does not exist'" protection
+// (review fixture B3d: without that extra registration, one fake NXDOMAIN beyond the retry window
+// gets the host recorded as non-existent).
 
-// startNXDNS 在本机起一个对什么都回 NXDOMAIN 的 UDP DNS 服务, 返回它的地址; queries 数收到的查询包。
+// startNXDNS starts a UDP DNS service on this machine that answers NXDOMAIN to everything and
+// returns its address; queries counts the query packets received.
 func startNXDNS(t *testing.T, queries *atomic.Int64) string {
 	t.Helper()
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
@@ -36,7 +39,8 @@ func startNXDNS(t *testing.T, queries *atomic.Int64) string {
 				return
 			}
 			queries.Add(1)
-			// 问题段: 12 字节头之后是一串长度前缀的标签, 以 0 结尾, 再跟 4 字节 (类型+类)
+			// question section: after the 12-byte header comes a run of length-prefixed labels
+			// ending in 0, followed by 4 more bytes (type + class)
 			i := 12
 			for i < n && buf[i] != 0 {
 				i += int(buf[i]) + 1
@@ -48,21 +52,24 @@ func startNXDNS(t *testing.T, queries *atomic.Int64) string {
 			resp := append([]byte(nil), buf[:end]...)
 			resp[2] = 0x81                             // QR=1, RD=1
 			resp[3] = 0x80 | 3                         // RA=1 + RCODE=3 (NXDOMAIN)
-			copy(resp[6:12], []byte{0, 0, 0, 0, 0, 0}) // 答案/权威/附加记录数清零
+			copy(resp[6:12], []byte{0, 0, 0, 0, 0, 0}) // zero the answer / authority / additional record counts
 			_, _ = pc.WriteTo(resp, from)
 		}
 	}()
 	return pc.LocalAddr().String()
 }
 
-// 补登记之后, 探活发现的主机每个请求都付满三次尝试、什么都不记 (跟 BEFORE 一致);
-// 没补登记的普通主机 (对照) 先有一段宽限期 (httpx 的 deadHostGrace, 2 秒: 期间每个请求也付满三次尝试),
-// 跨过宽限期的那次确认之后才被记成不存在, 下一个请求是探针, 只解析一次。
-// 用 DNS 查询数区分两者: 一次尝试 × 每次解析 per 个查询。
+// After the extra registration, every request to a host found by liveness probing pays the full
+// three attempts and nothing is recorded (identical to BEFORE);
+// an ordinary host with no extra registration (the control) first gets a grace period (httpx's
+// deadHostGrace, 2 seconds: during it every request also pays the full three attempts), and is only
+// recorded as non-existent after the confirmation that crosses the grace period, so the next
+// request is a probe and resolves only once.
+// The two are told apart by the DNS query count: one attempt × per queries for each resolution.
 func TestProtectDiscoveredHostsKeepsThemOutOfTheDeadHostMemory(t *testing.T) {
 	for _, k := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"} {
 		if os.Getenv(k) != "" {
-			t.Skip("环境里设了代理, 域名解析不在本机做, 这条测试不成立")
+			t.Skip("a proxy is set in the environment, name resolution does not happen on this machine, so this test does not hold")
 		}
 	}
 	var queries atomic.Int64
@@ -85,15 +92,17 @@ func TestProtectDiscoveredHostsKeepsThemOutOfTheDeadHostMemory(t *testing.T) {
 	}
 	cli := httpx.New(cfg)
 
-	// 一次完整解析要发几个查询随本机 DNS 配置而异, 先量出来再按倍数断言
+	// How many queries one full resolution sends varies with the local DNS configuration, so
+	// measure it first and then assert in multiples of it
 	queries.Store(0)
 	_, _ = resolver.LookupHost(t.Context(), "measure.test")
 	per := queries.Load()
 	if per == 0 {
-		t.Fatal("假 DNS 没收到查询, 测试前提不成立")
+		t.Fatal("the fake DNS received no query, test precondition not met")
 	}
 
-	// 与 engine.Run 一样: 记下追加前的种子数, discoverHosts 追加探活出来的主机, 再补登记
+	// Same as engine.Run: note the seed count before anything is appended, let discoverHosts append
+	// the hosts found by liveness probing, then register them afterwards
 	seedsBefore := len(cfg.SeedURLs)
 	cfg.SeedURLs = append(cfg.SeedURLs, "http://disc.test/")
 	protectDiscoveredHosts(cli, cfg, seedsBefore)
@@ -101,15 +110,18 @@ func TestProtectDiscoveredHostsKeepsThemOutOfTheDeadHostMemory(t *testing.T) {
 	do := func(host string) {
 		_, _ = cli.Do(t.Context(), &model.Request{Method: "GET", URL: "http://" + host + "/x"})
 	}
-	// 三个请求, 其中第二个之前隔过宽限期 (取 httpx.DeadHostGrace 再加 0.2 秒余量, 不抄它的数字)
+	// Three requests, with the grace period elapsing before the second one (take
+	// httpx.DeadHostGrace plus 0.2 s of margin, rather than copying its number)
 	three := func(host string) {
 		do(host)
 		time.Sleep(httpx.DeadHostGrace + 200*time.Millisecond)
 		do(host)
 		do(host)
 	}
-	// 两个主机同时走 (省一半的等待), 查询数合在一起数: 受保护的 3 个请求各付满三次解析 = 9 × per,
-	// 普通主机 2 次完整确认 + 1 个探针 = 7 × per。哪一边的保护错了, 合计都对不上 (保护失效 14, 误保护 18)。
+	// The two hosts run at the same time (which saves half the waiting) and their query counts are
+	// counted together: the protected host's 3 requests each pay three full resolutions = 9 × per,
+	// and the ordinary host's 2 full confirmations + 1 probe = 7 × per. Whichever side gets its
+	// protection wrong, the total does not add up (protection lost 14, over-protection 18).
 	queries.Store(0)
 	var wg sync.WaitGroup
 	for _, h := range []string{"disc.test", "plain.test"} {
@@ -121,12 +133,13 @@ func TestProtectDiscoveredHostsKeepsThemOutOfTheDeadHostMemory(t *testing.T) {
 	}
 	wg.Wait()
 	if got := queries.Load(); got != 16*per {
-		t.Errorf("受保护的探活主机 3 个请求共 %d 个查询 + 普通主机 2 次确认加 1 个探针共 %d 个查询 = %d, 实际 %d (受保护的若被记成不存在则少 %d 个)",
+		t.Errorf("the protected probed host's 3 requests total %d queries + the ordinary host's 2 confirmations plus 1 probe total %d queries = %d, got %d (if the protected one were recorded as non-existent there would be %d fewer)",
 			9*per, 7*per, 16*per, got, 2*per)
 	}
 }
 
-// 边界: 没有新追加的种子 (discoverHosts 没发现任何主机) 时不调用、不越界。
+// Edge case: with no newly appended seed (discoverHosts discovered no host at all) it is not called
+// and does not go out of bounds.
 func TestProtectDiscoveredHostsHandlesNothingAppended(t *testing.T) {
 	cfg := config.Default()
 	cfg.Targets = []string{"http://target.test/"}
@@ -134,13 +147,16 @@ func TestProtectDiscoveredHostsHandlesNothingAppended(t *testing.T) {
 		t.Fatal(err)
 	}
 	cli := httpx.New(cfg)
-	protectDiscoveredHosts(cli, cfg, len(cfg.SeedURLs)) // 一个都没追加
-	protectDiscoveredHosts(cli, cfg, 5)                 // 下标越过末尾: 不崩
-	protectDiscoveredHosts(cli, cfg, -1)                // 非法下标: 不崩
+	protectDiscoveredHosts(cli, cfg, len(cfg.SeedURLs)) // nothing appended at all
+	protectDiscoveredHosts(cli, cfg, 5)                 // index past the end: no crash
+	protectDiscoveredHosts(cli, cfg, -1)                // invalid index: no crash
 }
 
-// Run 里必须在 discoverHosts 之后立刻补登记: 光有函数没接上等于没保护 (探活发现的主机会被当成普通主机)。
-// discoverHosts 要联网查子域, 这里没法整条跑, 所以直接校验 Run 的源码顺序。
+// Run must do the extra registration immediately after discoverHosts: having the function without
+// wiring it up is the same as having no protection (the hosts found by liveness probing would be
+// treated as ordinary hosts).
+// discoverHosts needs the network to query subdomains, so the whole thing cannot be run here; the
+// order in Run's source is checked directly instead.
 func TestRunProtectsDiscoveredHostsRightAfterDiscovery(t *testing.T) {
 	src, err := os.ReadFile("engine.go")
 	if err != nil {
@@ -151,6 +167,6 @@ func TestRunProtectsDiscoveredHostsRightAfterDiscovery(t *testing.T) {
 	disc := strings.Index(s, "discoverHosts(ctx, cfg, opts, sink.Log)")
 	prot := strings.Index(s, "protectDiscoveredHosts(cli, cfg, seedsBefore)")
 	if seeds < 0 || disc < 0 || prot < 0 || !(seeds < disc && disc < prot) {
-		t.Fatalf("engine.Run 应先记下种子数、调用 discoverHosts、再 protectDiscoveredHosts: 位置 %d / %d / %d", seeds, disc, prot)
+		t.Fatalf("engine.Run should first note the seed count, then call discoverHosts, then protectDiscoveredHosts: positions %d / %d / %d", seeds, disc, prot)
 	}
 }

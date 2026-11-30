@@ -1,8 +1,10 @@
-// Package engine 把一次完整扫描的流程编排在一处。
+// Package engine orchestrates the flow of one complete scan in a single place.
 //
-// 抽出来是为了让命令行和 Web 界面跑的是同一段代码。两边各自实现一遍的话,
-// 一定会漂移 —— 命令行上修好的误报, 界面上还在。所以这里只负责"按什么顺序
-// 做哪些事", 至于结果怎么呈现、往哪里落盘, 全部交给调用方通过 Sink 决定。
+// It was pulled out so that the command line and the web UI run the same piece of code. If
+// each side implemented it separately they would certainly drift -- a false positive fixed on
+// the command line would still be there in the UI. So this package is responsible only for
+// "which things to do in what order"; how the results are presented and where they are
+// written to disk is left entirely to the caller through Sink.
 package engine
 
 import (
@@ -23,153 +25,167 @@ import (
 	"github.com/r1s1226/rscan/internal/verify"
 )
 
-// Options 是 config.Config 之外的流程开关。
+// Options are the flow switches that sit outside config.Config.
 //
-// 放在这里而不是塞进 config.Config, 是因为它们决定的是"这一趟怎么跑",
-// 而不是"扫描的作用域和限额"。后者需要跟着报告一起留档, 前者不需要。
+// They live here rather than being stuffed into config.Config because what they decide is
+// "how this run goes", not "the scope and the limits of the scan". The latter has to be kept
+// on record together with the report, the former does not.
 type Options struct {
-	// Confirm 为真时发送真实攻击载荷验证执行, 否则只发无害探针。
+	// Confirm, when true, sends real attack payloads to verify execution; otherwise only harmless probes are sent.
 	Confirm bool
-	// Sequential 为真时抓取全部结束后才开始检测, 不并行。
+	// Sequential, when true, starts detection only after the whole crawl has finished, not in parallel.
 	Sequential bool
-	// ParamFuzz 为真时把脚本里挖到的参数名拿到已知端点上试一遍。
+	// ParamFuzz, when true, takes the parameter names mined from the scripts and tries them on the known endpoints.
 	ParamFuzz bool
-	// BlindURL 非空时投放盲打载荷并以它作为回调地址。
+	// BlindURL, when non-empty, plants blind payloads and uses it as the callback URL.
 	BlindURL string
-	// NoRender 为真时不用浏览器渲染页面 (只影响抓取, 不影响 DOM 检测)。
+	// NoRender, when true, does not render pages with the browser (this affects only the crawl, not DOM detection).
 	NoRender bool
-	// NoFingerprint 为真时跳过技术识别与已知入口探测。
+	// NoFingerprint, when true, skips technology identification and known-entry probing.
 	NoFingerprint bool
-	// NoPassive 为真时不查历史归档等被动情报源。
+	// NoPassive, when true, does not query the web archives or other passive intelligence sources.
 	NoPassive bool
-	// PassiveSubs 为真时额外查子域。
+	// PassiveSubs, when true, additionally queries subdomains.
 	PassiveSubs bool
-	// PassiveMax 限制从被动情报源采纳多少个端点。
+	// PassiveMax limits how many endpoints are adopted from the passive intelligence sources.
 	PassiveMax int
-	// Wildcards 是通配符目标的主域列表, 非空时先做主机发现。
+	// Wildcards is the list of apex domains of the wildcard targets; when non-empty, host discovery runs first.
 	Wildcards []string
-	// PagesPerHost 限制单个主机最多抓多少页, 仅通配符模式下有意义。
+	// PagesPerHost limits how many pages one host is fetched at most; it only means something in wildcard mode.
 	PagesPerHost int
-	// MaxHosts 限制通配符模式下最多扫几个主机。
+	// MaxHosts limits how many hosts are scanned at most in wildcard mode.
 	MaxHosts int
-	// AllowPrivate 为真时不过滤解析到内网地址的主机。
+	// AllowPrivate, when true, does not filter out hosts that resolve to an internal address.
 	AllowPrivate bool
-	// ParallelDOM 为真时抓取期间就对已抓完的页面提前做 DOM 检测 (默认要等抓完才开始)。
-	// 与 Sequential / Confirm / 没有浏览器同用时不生效, 引擎会说明原因并按默认流程跑。
+	// ParallelDOM, when true, runs DOM detection early on the pages already crawled while the crawl is still going (by default it starts only once the crawl is done).
+	// It is ignored when used together with Sequential / Confirm / no browser; the engine states the reason and runs the default flow.
 	ParallelDOM bool
-	// DOMPageCap 限制 DOM 检测这一轮最多测多少个页面, 0 表示不限 (与以前一样)。
+	// DOMPageCap limits how many pages this DOM detection round tests at most; 0 means unlimited (the same as before).
 	//
-	// 这一轮的规模按"页面 + 带参端点"算, 大站点上能到几千个目标, 每个都要
-	// 用浏览器打开并跑完污点追踪, 是整轮扫描里最耗时的一步。要快速出结论时
-	// (尤其是图形界面里) 应当把它压到一个能接受的范围, 而不是只能干等。
+	// The size of this round is counted as "pages + endpoints with parameters", which on a
+	// large site can reach thousands of targets, and every one of them has to be opened in the
+	// browser and taken through the full taint trace, making it the most time-consuming step
+	// of the whole scan. When a quick verdict is wanted (especially in the graphical
+	// interface) it should be pressed down to an acceptable range instead of leaving nothing
+	// to do but wait.
 	DOMPageCap int
-	// VerboseJSON 为真时报告 (Summary) 里总是带 Diagnostics; 否则只在退化的扫描里带,
-	// 见 diagnosticsWanted。网页版不用它: 历史记录一律从 Result.Diagnostics 取。
+	// VerboseJSON, when true, always carries Diagnostics in the report (Summary); otherwise they are carried only in a degenerate scan,
+	// see diagnosticsWanted. The web version does not use it: the history always takes them from Result.Diagnostics.
 	VerboseJSON bool
-	// Caps 是五个可调的固定上限 (深挖配额、robots/sitemap 入口数), 全 0 = 全部默认,
-	// 与加这组选项之前一字不差。取值范围由调用方先用 Caps.Validate 校验, 见 crawler/capopts.go。
+	// Caps are the five adjustable fixed caps (deep-mining quota, robots/sitemap entry counts); all 0 = all defaults,
+	// word for word the same as before this group of options was added. The value ranges are validated by the caller first with Caps.Validate, see crawler/capopts.go.
 	Caps crawler.CapOptions
 
-	// passiveRL 数历史归档 / 被动情报源的查询被限速的应答 (只数, 行为不变); Run 开头设置, 调用方不用管。
+	// passiveRL counts the rate-limited responses to the web archive / passive intelligence source queries (counting only, behaviour unchanged); it is set at the start of Run, callers need not care.
 	passiveRL *passive.RateTally
 }
 
-// Sink 接收引擎跑出来的一切。
+// Sink receives everything the engine produces.
 //
-// 命令行把它们打到终端, Web 界面推给浏览器, 测试里可以收进内存。
-// 引擎本身不碰任何输出设备, 也不写文件。
+// The command line prints it to the terminal, the web UI pushes it to the browser, and a test
+// can collect it in memory. The engine itself touches no output device and writes no file.
 type Sink interface {
-	// Log 是面向使用者的过程信息。
+	// Log is progress information aimed at the user.
 	Log(format string, args ...any)
-	// Verbose 是只在排查问题时才需要看的细节。
+	// Verbose is the detail that is only needed when troubleshooting.
 	Verbose(format string, args ...any)
-	// CrawlProgress 每抓完一个页面回调一次。
+	// CrawlProgress is called back once for every page that finishes being fetched.
 	CrawlProgress(done, queued int, url, note string)
-	// ScanProgress 每测完一个注入点回调一次。
+	// ScanProgress is called back once for every injection point that finishes being tested.
 	ScanProgress(ev scanner.Event)
-	// Finding 在发现一个问题时立刻回调, seq 是从 1 开始的统一编号。
+	// Finding is called back the moment a problem is found; seq is a unified number starting at 1.
 	//
-	// 立刻回调而不是等扫完再一起给, 是因为一次扫描动辄几十分钟:
-	// 中途被打断、被封禁或者断电, 已经查到的东西不能跟着没了。
+	// It calls back immediately rather than handing everything over once the scan is done
+	// because one scan easily runs for tens of minutes: if it is interrupted, banned or loses
+	// power half way, what has already been found must not disappear with it.
 	Finding(f *model.Finding, seq int)
 }
 
-// Result 是一次扫描的产出。
+// Result is the output of one scan.
 type Result struct {
 	Report *report.Report
-	// Pages 是抓到的页面地址。
+	// Pages are the URLs of the pages that were fetched.
 	Pages []string
-	// Points 是登记的全部注入点。
+	// Points are all the injection points that were registered.
 	Points []*model.InjectionPoint
-	// BlindTable 是盲打投放的对照表, 没投放时为空。
+	// BlindTable is the reference table of the blind plantings; it is empty when nothing was planted.
 	BlindTable string
-	// Interrupted 为真表示扫描被中断, 结果只覆盖已完成的部分。
+	// Interrupted being true means the scan was interrupted and the result covers only the part that completed.
 	Interrupted bool
-	// Diagnostics 是抓取账目 (入口落点、抓取健康度、发现的地址为什么没抓、渲染账), 每次扫描都有。
+	// Diagnostics is the crawl ledger (entry landing, crawl health, why discovered URLs were not fetched, render ledger); every scan has one.
 	//
-	// 它不在命令行 JSON 的 coverage 里: coverage 的含义是"发生过截断", 而折叠、站外链接的计数
-	// 几乎每次扫描都非零。报告 (Report.Summary.Diagnostics) 里只在退化的扫描或 VerboseJSON 时才带;
-	// 网页版的历史记录一律用这里的完整版。
+	// It is not inside the command line JSON's coverage: coverage means "a truncation
+	// happened", while the counts for folds and off-site links are non-zero on almost every
+	// scan. In the report (Report.Summary.Diagnostics) it is carried only in a degenerate scan
+	// or with VerboseJSON; the web version's history always uses the full version here.
 	Diagnostics *report.Diagnostics
-	// PartialPoints 是有回显但探针未完整回显、判不准的注入点数。
+	// PartialPoints is the number of injection points that reflected but whose probe did not reflect in full, so the verdict is not certain.
 	PartialPoints int64
-	// GadgetReads 是脚本里挖到的"读了从没被赋值的属性、而它流向危险接收点"的位置。
+	// GadgetReads are the positions mined from the scripts where "a property that was never assigned is read, and it flows into a dangerous sink".
 	//
-	// 只在这个主机确实能被原型链污染时才给出 —— 污染不了的话,
-	// 这些位置就只是普通的默认值处理, 报出来是噪声。
-	// 有污染的话它们就是从原语走到任意代码执行的那一环。
+	// They are only given when this host really can be prototype-chain polluted -- if it
+	// cannot be polluted, these positions are just ordinary default-value handling and
+	// reporting them is noise.
+	// When it is tainted they are the link in the chain from a primitive to arbitrary code execution.
 	GadgetReads map[string][]crawler.GadgetRead
-	// BlockedHosts 是因持续拦截被放弃的主机。
+	// BlockedHosts are the hosts that were given up on because of continuous blocking.
 	BlockedHosts []string
-	// Outliers 是转义方式异常、值得人工过一眼的回显。
+	// Outliers are the reflections whose encoding is unusual and worth a human glance.
 	Outliers []scanner.EscapeOutlier
-	// Session 是登录凭据的实际状况。
+	// Session is the actual state of the login credentials.
 	//
-	// 凭据坏掉时"未发现漏洞"毫无意义 —— 扫的根本不是要扫的那片区域。
+	// When the credentials are broken, "no vulnerabilities found" means nothing -- what was
+	// scanned is not the area that was meant to be scanned at all.
 	Session scanner.SessionState
-	// Gadgets 是页面所用前端库命中的已知可利用构造。
+	// Gadgets are the known exploitable constructs matched in the front-end libraries the pages use.
 	//
-	// 它回答的是字符探针答不上来的问题: 这个库这个版本有没有公开的打法。
-	// 最值钱的是那些在站点做了净化之后依然成立的 —— 常规检查到那里就停了。
+	// It answers the question a character probe cannot: does this version of this library have
+	// a publicly known way in. The most valuable ones are those that still hold after the site
+	// has sanitised -- that is where the routine checks stop.
 	Gadgets []scanner.MatchedGadget
-	// MessageLeads 是不检查来源、又能落到危险接收点的 message 处理器。
+	// MessageLeads are the message handlers that do not check the origin and can still reach a dangerous sink.
 	//
-	// 它们不是发现, 是线索: 入口确实敞着, 但要打通往往得构造出处理器认得的
-	// 消息结构, 通用探针发个字符串进不了那条分支。把入口列出来, 人接手才有的做。
+	// They are not findings, they are leads: the entry point really is open, but making it go
+	// through usually means building the message structure the handler recognises, and a
+	// generic probe sending a plain string never gets into that branch. Listing the entry
+	// points is what gives a human something to work with.
 	MessageLeads map[string][]crawler.MessageHandler
 }
 
-// Run 执行一次完整扫描。
+// Run performs one complete scan.
 //
-// ctx 被取消时会尽快停下, 但仍然返回已经跑出来的结果而不是丢掉 ——
-// 半小时的扫描成果不该因为按了一次 Ctrl+C 就全没。
+// When ctx is cancelled it stops as soon as it can, but still returns the results already
+// produced rather than throwing them away -- half an hour of scanning should not all be lost
+// because Ctrl+C was pressed once.
 func Run(ctx context.Context, cfg *config.Config, opts Options, sink Sink) (*Result, error) {
 	started := time.Now()
 	cli := httpx.New(cfg)
 	opts.passiveRL = &passive.RateTally{}
 
-	// ---- 登录凭据先验一次 ----
+	// ---- verify the login credentials once first ----
 	//
-	// 放在最前面, 是因为凭据坏掉的代价太大: 使用者以为自己在扫登录后的区域,
-	// 实际扫的还是公开页面, 而公开页面早被几千个人扫过了。
-	// 扫完几十分钟才发现凭据是过期的, 那一整轮都白费。
+	// It goes first because broken credentials cost too much: the user thinks they are
+	// scanning the area behind the login, while what is actually being scanned is still the
+	// public pages, and the public pages were scanned by thousands of people long ago.
+	// Finding out after tens of minutes of scanning that the credentials had expired wastes
+	// that whole round.
 	sessionState := checkSession(ctx, cfg, cli, sink.Log)
 
-	// ---- 浏览器 ----
-	// 要在抓取之前就绪: 前端渲染的站点得靠它才爬得动。
+	// ---- browser ----
+	// It has to be ready before the crawl: a front-end rendered site can only be crawled with it.
 	var ver scanner.Verifier
 	var renderer crawler.Renderer
 	var browser *verify.Browser
 	if (cfg.VerifyExec || cfg.EnableDOM) && ctx.Err() == nil {
-		sink.Log("正在启动无头浏览器...")
+		sink.Log("starting the headless browser...")
 		br, err := verify.NewBrowser(ctx, cfg)
 		if err != nil {
-			sink.Log("警告: %v", err)
-			sink.Log("      将跳过浏览器验证, 结果置信度最高只到 probable, DOM 型检测不可用。")
-			sink.Log("      前端渲染的站点也会爬不动。可用 --browser-path 指定浏览器路径。")
+			sink.Log("Warning: %v", err)
+			sink.Log("      browser verification will be skipped, the result confidence tops out at probable, DOM detection is unavailable.")
+			sink.Log("      front-end rendered sites will also be impossible to crawl. --browser-path can point at the browser.")
 		} else {
 			browser = br
-			br.Log = sink.Verbose // 浏览器回收之类的过程信息
+			br.Log = sink.Verbose // progress information such as browser recycling
 			defer br.Close()
 			ver = br
 			if !opts.NoRender {
@@ -179,18 +195,18 @@ func Run(ctx context.Context, cfg *config.Config, opts Options, sink Sink) (*Res
 	}
 	_ = browser
 
-	// ---- 爬虫 ----
+	// ---- crawler ----
 	cw := crawler.New(cfg, cli)
 	cw.Log = sink.Verbose
 	cw.Progress = sink.CrawlProgress
 	cw.Renderer = renderer
 	cw.NoFingerprint = opts.NoFingerprint
 	cw.MaxPassiveEndpoints = opts.PassiveMax
-	// 可调上限必须在 Run 之前设好。全缺省时 SetCaps 什么都不改、不说话。
+	// The adjustable caps must be set before Run. With everything at its default, SetCaps changes nothing and says nothing.
 	if !opts.Caps.IsZero() {
-		sink.Log("高级上限: %s", describeCaps(opts.Caps.Normalized()))
+		sink.Log("advanced cap: %s", describeCaps(opts.Caps.Normalized()))
 		for _, n := range cw.SetCaps(opts.Caps) {
-			sink.Log("      注意: %s", n)
+			sink.Log("      Caution: %s", n)
 		}
 	}
 
@@ -203,10 +219,11 @@ func Run(ctx context.Context, cfg *config.Config, opts Options, sink Sink) (*Res
 		hostsDropped = len(droppedNames)
 		protectDiscoveredHosts(cli, cfg, seedsBefore)
 	}
-	// 各道上限第一次撞顶时立刻提示, 不必等几个小时后的结尾汇总。
+	// Hint the moment each cap is first reached, instead of waiting for the closing summary hours later.
 	//
-	// 返回前要等监视协程真的退出: 只发信号不等的话, 它可能在 Run 返回、
-	// 扫描已经收尾之后才说出最后一句, 那句话就落在"已完成"之后了。
+	// The watcher goroutine really has to have exited before we return: if we only signal and
+	// do not wait, it may say its last sentence after Run has returned and the scan has
+	// already wrapped up, and that sentence would then land after "finished".
 	watchDone := make(chan struct{})
 	crawlDone := make(chan struct{})
 	watchExited := make(chan struct{})
@@ -218,15 +235,17 @@ func Run(ctx context.Context, cfg *config.Config, opts Options, sink Sink) (*Res
 		close(watchDone)
 		<-watchExited
 	}()
-	// ---- 被动情报与抓取并行 ----
+	// ---- passive intelligence in parallel with the crawl ----
 	//
-	// 查历史归档要花两三分钟 (大站点上光 Wayback 就要分页取二十几次)。
-	// 以前它阻塞在抓取之前, 使用者开局盯着一行"正在查询被动情报源"干等,
-	// 一条进度都没有, 分不清是在干活还是卡死了。
+	// Querying the web archives takes two or three minutes (on a large site Wayback alone
+	// needs twenty-odd paged fetches). It used to block ahead of the crawl, so at the start
+	// the user stared at a single line saying "querying the passive intelligence sources" and
+	// waited, with not one piece of progress, unable to tell whether it was working or stuck.
 	//
-	// 现在两件事同时跑: 抓取立刻从起始目标开始, 归档回来的地址随后
-	// 插进抓取队列。抓取队列空了但归档还没回来时, 抓取会等它一下,
-	// 否则那些地址等于白查。
+	// Now the two things run at the same time: the crawl starts from the entry target
+	// immediately, and the URLs the archives come back with are inserted into the crawl queue
+	// afterwards. When the crawl queue is empty but the archives have not come back yet, the
+	// crawl waits for them a moment, otherwise those URLs were queried for nothing.
 	var passiveDone chan struct{}
 	if !opts.NoPassive && ctx.Err() == nil {
 		passiveDone = make(chan struct{})
@@ -242,39 +261,46 @@ func Run(ctx context.Context, cfg *config.Config, opts Options, sink Sink) (*Res
 	sc.Verbose = sink.Verbose
 	sc.Progress = sink.ScanProgress
 
-	// 发现回调串行执行并统一编号。
+	// The finding callbacks run serially and are numbered uniformly.
 	//
-	// 检测是并发的, 结果登记顺序不固定。不串行的话编号会跳着走,
-	// 落档文件里的顺序也和编号对不上, 事后很难核对。
+	// Detection is concurrent, so the order in which results are registered is not fixed.
+	// Without serialising, the numbers would jump around and the order in the live-write file
+	// would not line up with the numbers either, which makes checking afterwards very hard.
 	seq := newCounter()
 	sc.OnFinding = func(fd *model.Finding, _ int) {
 		sink.Finding(fd, seq.next())
 	}
 
-	// ---- 抓取与侦察并行 ----
+	// ---- crawl in parallel with reconnaissance ----
 	//
-	// 抓一个大站点要几分钟到几十分钟。等全部抓完再开测, 这段时间里使用者
-	// 一条结果都看不到, 中途按停更是什么都没留下。所以注入点一被发现就推给
-	// 侦察协程, 两件事同时跑。
+	// Crawling a large site takes anywhere from a few minutes to tens of minutes. If testing
+	// only starts once everything has been fetched, the user sees not one result during that
+	// stretch, and stopping half way leaves nothing behind at all. So an injection point is
+	// pushed to the reconnaissance goroutine the moment it is found, and the two things run at
+	// the same time.
 	//
-	// 这不会加重目标的负担: 速率、请求预算和在途并发都由同一个 HTTP 客户端
-	// 统一管着, 并行只是改变了配额在两个阶段之间的分配, 不改变总量。
+	// This does not add to the target's load: the rate, the request budget and the in-flight
+	// concurrency are all managed by the same HTTP client, so running in parallel only changes
+	// how the quota is split between the two stages, it does not change the total.
 	//
-	// Confirm 模式不走这条路。那个模式会真的发攻击载荷, 让它和抓取交织在一起,
-	// 出了问题很难判断是哪一步惹的, 收益也不值这个不确定性。
+	// Confirm mode does not take this path. That mode really does send attack payloads, and
+	// interleaving it with the crawl makes it very hard to judge which step caused a problem,
+	// while the gain is not worth that uncertainty.
 	streaming := !opts.Sequential && !opts.Confirm
 	stream := startReconStream(ctx, cw, sc, streaming)
 	if streaming {
-		sink.Log("正在抓取站点, 同时侦察已发现的注入点 (只发无害探针)...")
+		sink.Log("crawling the site while reconnoitring the injection points already found (harmless probes only)...")
 	} else {
-		sink.Log("正在抓取站点...")
+		sink.Log("crawling the site...")
 	}
 
-	// ---- 并行 DOM ----
+	// ---- parallel DOM ----
 	//
-	// 默认关闭。开启且条件满足时, 抓取的同时就对已抓完的页面做 DOM 检测; 没来得及测的
-	// 抓取之后补测 (见 scanner/domstream.go)。下面的 defer 保证无论从哪条路径返回,
-	// 提前检测的协程都已停下, 才会去关浏览器 / 出报告。
+	// Off by default. When it is on and the conditions are met, DOM detection runs on the
+	// pages already crawled while the crawl is still going; pages not tested in time are
+	// completed after the crawl (see scanner/domstream.go). The defer below guarantees that
+	// whichever path we return by, the early-detection goroutines have already stopped before
+	// the browser is closed / the report is produced.
 	dom := startParallelDOM(ctx, opts, cfg, ver, browser, sc, cw, scanner.DOMStreamOptions{
 		Pool:             cfg.BrowserPool,
 		Concurrency:      cfg.Concurrency,
@@ -292,11 +318,13 @@ func Run(ctx context.Context, cfg *config.Config, opts Options, sink Sink) (*Res
 	crawlErr := cw.Run(ctx)
 	close(crawlDone)
 	if dom != nil {
-		dom.CrawlEnded() // 不等它: 提前检测在抓取结束后继续, 和反射型侦察的收尾同时进行
+		dom.CrawlEnded() // do not wait for it: early detection carries on after the crawl ends, at the same time as the reflected reconnaissance wraps up
 	}
-	// 抓取器自己会在主循环结束后等归档门 (crawlLateSeeds), 层数用完了也一样;
-	// 这里只是兜底: Run 因取消等原因提前返回时, 归档协程可能还在写统计数字,
-	// 等它收尾, 免得后面用到的数字只是半截。
+	// The crawler itself waits on the archive gate (crawlLateSeeds) once its main loop ends,
+	// and does the same when the levels run out; this is only a fallback: when Run returns
+	// early because of a cancellation or the like, the archive goroutine may still be writing
+	// statistics, so wait for it to wrap up, to keep the numbers used later from being only
+	// half written.
 	if passiveDone != nil {
 		<-passiveDone
 	}
@@ -313,117 +341,124 @@ func Run(ctx context.Context, cfg *config.Config, opts Options, sink Sink) (*Res
 			names = append(names, t)
 		}
 		sort.Strings(names)
-		sink.Log("识别到的技术: %s", strings.Join(names, ", "))
+		sink.Log("identified technologies: %s", strings.Join(names, ", "))
 	}
-	sink.Log("发现 %d 个页面, %d 个端点, %d 个注入点", len(pages), cw.Endpoints(), len(points))
+	sink.Log("found %d pages, %d endpoints, %d injection points", len(pages), cw.Endpoints(), len(points))
 	reportCaps(cfg, cw, hostsDropped, sink)
 	reportFolds(cw, sink)
 	diag := collectDiagnostics(cfg, cw)
 	reportLedger(diag, len(pages), sink)
 
-	// ---- 参数试探 ----
+	// ---- param discovery ----
 	//
-	// 爬虫只能发现页面上写出来的参数。很多参数既不在链接里也不在表单里,
-	// 只在前端脚本拼 URL 时出现过一次。把这些名字拿到已知端点上批量试一遍,
-	// 有回显的才算数, 这样既补上覆盖面, 又不会凭空造出大量不存在的注入点。
+	// The crawler can only find the parameters that are written out on the page. Many
+	// parameters are neither in a link nor in a form, and appear just once where a front-end
+	// script assembles a URL. Those names are tried in bulk against the known endpoints, and
+	// only the ones that reflect count, which fills in the coverage without conjuring up large
+	// numbers of injection points that do not exist.
 	var fuzzExtra []*model.InjectionPoint
 	if opts.ParamFuzz && ctx.Err() == nil {
 		pool := scanner.ParamPool(cw.ScriptParams(), points, 120)
 		eps := scanner.EndpointsForFuzz(pages, points)
 		if len(pool) > 0 && len(eps) > 0 {
-			sink.Log("正在试探候选参数: %d 个名字 x %d 个端点...", len(pool), len(eps))
+			sink.Log("probing candidate parameters: %d names x %d endpoints...", len(pool), len(eps))
 			if extra := sc.DiscoverParams(ctx, eps, pool); len(extra) > 0 {
-				sink.Log("参数试探发现 %d 个有回显的新参数", len(extra))
+				sink.Log("param discovery found %d new reflecting parameters", len(extra))
 				fuzzExtra = extra
 				points = append(points, extra...)
 			}
 		}
 	}
 
-	// ---- 反射型 ----
+	// ---- reflected ----
 	if ctx.Err() == nil {
 		switch {
 		case opts.Confirm:
 			sink.Log("")
-			sink.Log("正在验证反射型 XSS (会发送攻击载荷)...")
+			sink.Log("verifying reflected XSS (attack payloads will be sent)...")
 			sc.Mode = scanner.ModeConfirm
 			sc.ScanReflected(ctx, points)
 		case streaming:
-			// 抓取阶段发现的注入点已经边爬边测完了, 这里只补参数试探
-			// 新造出来的那些 —— 它们是抓取结束之后才出现的。
+			// The injection points found during the crawl stage were already tested while
+			// crawling, so here we only top up the ones param discovery newly created --
+			// they only appeared after the crawl had ended.
 			if len(fuzzExtra) > 0 {
 				sink.Log("")
-				sink.Log("正在侦察参数试探新发现的 %d 个注入点...", len(fuzzExtra))
+				sink.Log("reconnoitring the %d injection points newly found by param discovery...", len(fuzzExtra))
 				sc.ScanRecon(ctx, fuzzExtra)
 			}
 		default:
 			sink.Log("")
-			sink.Log("正在侦察注入点, 共 %d 个参数 (只发无害探针)...", len(points))
+			sink.Log("reconnoitring the injection points, %d parameters in all (harmless probes only)...", len(points))
 			sc.ScanRecon(ctx, points)
 		}
 	}
 
-	// ---- 盲打投放 ----
+	// ---- blind planting ----
 	//
-	// 盲打针对的是当场看不到结果的位置: 工单、后台日志、管理面板、邮件通知。
-	// 数据在那些地方渲染时触发的是别人的浏览器, 扫描器永远看不到响应,
-	// 只能靠外带回调确认。所以这一步不产出结论, 只把投放位置记清楚。
+	// Blind XSS targets the positions whose result cannot be seen on the spot: support
+	// tickets, back-office logs, admin panels, email notifications. When the data is rendered
+	// in those places it is somebody else's browser that fires, the scanner never sees the
+	// response, and it can only be confirmed by an out-of-band callback. So this step produces
+	// no verdict, it only records the planting positions properly.
 	var blindTable string
 	if opts.BlindURL != "" && ctx.Err() == nil {
 		sink.Log("")
-		sink.Log("正在投放盲打载荷 (回调 %s)...", opts.BlindURL)
+		sink.Log("planting blind payloads (callback %s)...", opts.BlindURL)
 		if plants := sc.ScanBlind(ctx, points, opts.BlindURL); len(plants) > 0 {
 			blindTable = scanner.BlindTable(plants, opts.BlindURL)
-			sink.Log("已投放 %d 条, 对照表已落档。回调可能几分钟到几天后才到。", len(plants))
+			sink.Log("planted %d, the reference table has been live-written. The callback may take anywhere from minutes to days to arrive.", len(plants))
 		} else {
-			sink.Log("没有可投放的位置")
+			sink.Log("no position to plant in")
 		}
 	}
 
-	// ---- 存储型 ----
+	// ---- stored ----
 	if cfg.EnableStored && ctx.Err() == nil {
-		sink.Log("正在检测存储型 XSS...")
+		sink.Log("detecting stored XSS...")
 		sc.ScanStored(ctx, points, pages)
 	}
 
-	// ---- 多参数组合 ----
+	// ---- multi-parameter combination ----
 	//
-	// 放在逐参数侦察之后: 那一轮已经判定了每个参数单独能不能利用,
-	// 这一轮只报"非组合不可"的, 避免和前面重复。
+	// It comes after the per-parameter reconnaissance: that round already judged whether each
+	// parameter can be exploited on its own, so this round only reports the ones that "only
+	// work in combination", which avoids repeating the earlier round.
 	if cfg.TestCombo && ctx.Err() == nil {
 		sc.ScanMultiParam(ctx, points)
 	}
 
-	// ---- DOM 型 ----
+	// ---- DOM ----
 	//
-	// 并行 DOM 在这里叫停 (不论 ctx 是否已取消), 但不干等还在手头那一步上的协程;
-	// 出报告之前一定会等它们全部退出 (见下面的 dom.Stop)。
+	// Parallel DOM is called off here (whether or not ctx has already been cancelled), but we
+	// do not sit waiting on the goroutines that are still on the step in their hands; they are
+	// all waited out before the report is produced (see dom.Stop below).
 	dom.Quiesce()
 
-	domRan := false // DOM 阶段是否真的进入过; 覆盖留档里的"查询串探测被停掉"以此为前提
+	domRan := false // whether the DOM stage was really entered; the "the query string probe was switched off" in the coverage record is predicated on it
 	if cfg.EnableDOM && ver != nil && ctx.Err() == nil {
 		domRan = true
 		targets := scanner.BuildDOMTargets(pages, points, cw.ScriptParams(), cw.MessageHandlers())
 		targets = capDOMTargets(targets, opts.DOMPageCap, sink)
 		if dom == nil {
-			sink.Log("正在检测 DOM 型 XSS, 共 %d 个页面...", len(targets))
+			sink.Log("detecting DOM XSS, %d pages in all...", len(targets))
 			sc.ScanDOM(ctx, targets)
 		} else {
 			scanDOMFinal(ctx, sc, dom, targets, sink)
 		}
 	}
 
-	// 出报告之前, 提前检测的协程必须已经全部退出: 它们不能还在登记发现。
+	// Before the report is produced, the early-detection goroutines must all have exited: they must not still be registering findings.
 	dom.Stop()
 
 	interrupted := ctx.Err() != nil
 	if interrupted {
 		sink.Log("")
-		sink.Log("扫描被中断, 下面是已完成部分的结果。")
+		sink.Log("the scan was interrupted, below are the results for the part that completed.")
 	}
 
-	// ---- 报告 ----
-	// 预算是否用尽要在所有阶段跑完之后再看, 所以覆盖情况在这里才汇总。
+	// ---- report ----
+	// Whether the budget is exhausted can only be looked at once every stage has run, so the coverage is only summed up here.
 	sum := report.Summary{
 		Requests:        cli.Sent(),
 		Pages:           len(pages),
@@ -439,10 +474,12 @@ func Run(ctx context.Context, cfg *config.Config, opts Options, sink Sink) (*Res
 	if diagnosticsWanted(diag, len(pages), opts.VerboseJSON) {
 		sum.Diagnostics = diag
 	}
-	// 累计被拦而停掉 DOM 查询串探测、且这一轮确实因此被省掉的主机并进覆盖留档
-	// (按主机, 不再是全局一刀切; DOM 阶段没跑就不并, 见 queryProbeCoverage)。
+	// Merge into the coverage record the hosts where accumulated blocking switched the DOM
+	// query string probe off and where the round really was skipped because of it this time
+	// (per host, no longer one global rule for all; nothing is merged when the DOM stage did
+	// not run, see queryProbeCoverage).
 	sum.Coverage = queryProbeCoverage(sum.Coverage, domRan, sc)
-	// 目标限速 (HTTP 429, 或带 Retry-After 的 503) 只读地并进来: 不改变任何请求, 偶发的几个 429 不写进留档。
+	// Target rate limiting (HTTP 429, or a 503 with Retry-After) is merged in read-only: it changes no request, and a few occasional 429s are not written into the record.
 	rlProbes, rlAux, rlScanHosts := sc.RateLimitStats()
 	rlPages, rlPageHosts := cw.RateLimitedPages()
 	rlIn := rateLimitInputs{
@@ -453,12 +490,12 @@ func Run(ctx context.Context, cfg *config.Config, opts Options, sink Sink) (*Res
 	rep := report.Build(cfg.Targets, started, sc.Findings(), sum)
 	rep.Techs = cw.Techs()
 
-	// 被折叠掉的数据流模式单独交代一下, 免得使用者以为漏扫了。
+	// Account separately for the data-flow patterns that were folded away, so the user does not think something was missed.
 	if folded := sc.DOMPatternSummary(); len(folded) > 0 {
 		sink.Log("")
-		sink.Log("以下数据流在多个页面上重复出现, 每种只保留了前 %d 条:", 4)
+		sink.Log("the following data flows recur on several pages, only the first %d of each kind were kept:", 4)
 		for _, k := range report.SortedKeys(folded) {
-			sink.Log("  %-48s 共 %d 处", k, folded[k])
+			sink.Log("  %-48s %d sites in all", k, folded[k])
 		}
 	}
 
@@ -482,38 +519,45 @@ func Run(ctx context.Context, cfg *config.Config, opts Options, sink Sink) (*Res
 	}, nil
 }
 
-// reportBudget 在请求预算见底时说清楚。
+// reportBudget spells it out when the request budget bottoms out.
 //
-// 预算耗尽是最隐蔽的一种"没扫到"。页数上限、深度上限都会明确报出来,
-// 唯独预算用完之后是这样: 客户端对之后每一个请求都返回"预算已用尽",
-// 抓取当成抓取失败记一笔, 侦察和 DOM 检测则什么都发现不了 ——
-// 全程没有一句话提到预算, 最后报告照样写"未发现漏洞"。
+// An exhausted budget is the most hidden kind of "was not scanned". The page cap and the depth
+// cap are both reported explicitly; only running out of budget behaves like this: the client
+// returns "the request budget is exhausted" for every request after that, the crawl records it
+// as a fetch failure, and the reconnaissance and DOM detection find nothing at all --
+// not one sentence mentions the budget the whole way through, and the final report still
+// writes "no vulnerabilities found".
 //
-// 这跟"被防护设备拦截"是同一类问题, 而那个早就单独报了。
-// 原来 ErrBudgetExhausted 只在客户端里返回, Remaining 一个调用者都没有,
-// 等于这道闸门是个哑巴闸门。
+// This is the same class of problem as "blocked by the WAF", and that one has had its own
+// report for a long time.
+// ErrBudgetExhausted used to be returned only inside the client, and Remaining had not a
+// single caller, which made this gate a mute gate.
 //
-// 把页数上限调大之后这件事更要紧: 大多数站点会在撞到页数上限之前
-// 先把预算耗光, 不说的话使用者只会看到"调了没用", 却不知道该调哪个。
+// It matters more once the page cap has been raised: most sites burn through the budget before
+// they hit the page cap, and without being told the user only sees "raising it did nothing"
+// without knowing which one to raise.
 func reportBudget(cfg *config.Config, cli *httpx.Client, sink Sink) {
 	if cfg.MaxRequests <= 0 {
-		return // 没设预算, 无从耗尽
+		return // no budget was set, so there is nothing to exhaust
 	}
 	left := cli.Remaining()
 	if left > 0 {
 		return
 	}
 	sink.Log("")
-	sink.Log("注意: 请求预算 (--max-requests %d) 已经用尽, 扫描是在半途停下的。",
+	sink.Log("Caution: the request budget (--max-requests %d) is exhausted, the scan stopped half way.",
 		cfg.MaxRequests)
-	sink.Log("      预算见底之后, 后面的注入点侦察和 DOM 检测都发不出请求,")
-	sink.Log("      等于那部分完全没有扫过 —— 不能据此认为它们没有问题。")
-	sink.Log("      这道闸门通常比 --max-pages 先卡住, 想扫更全先加大它。")
+	sink.Log("      once the budget has bottomed out, the later injection point reconnaissance and DOM detection cannot send out any request,")
+	sink.Log("      which means that part was not scanned at all -- you cannot conclude from this that they have no problem.")
+	sink.Log("      this gate usually binds before --max-pages does; for fuller coverage raise it first.")
 }
 
-// reportFolds 如实交代有意的折叠 (不是截断): 为了不把页数花在同一个模板的参数排列组合上,
-// 分面导航和取值路由跳过了一些只有参数组合不同的地址。它们的参数照常检测, 所以说得很轻,
-// 也不放进"被上限截断"那一段 —— 混在一起会让使用者去加大一个根本没卡住的上限。
+// reportFolds accounts honestly for the deliberate folds (not truncation): so that pages are not
+// spent on parameter permutations of one and the same template, the faceted navigation and the
+// value-routed URLs skipped some URLs that differ only in their parameter combination. The
+// parameters on them are still tested, so this is said very lightly, and it is not put into the
+// "truncated by a cap" section either -- mixing the two would send the user off to raise a cap
+// that is not binding at all.
 func reportFolds(cw *crawler.Crawler, sink Sink) {
 	facet, route := cw.FacetSkipped(), cw.RouteCollapsed()
 	if facet == 0 && route == 0 {
@@ -521,23 +565,24 @@ func reportFolds(cw *crawler.Crawler, sink Sink) {
 	}
 	sink.Log("")
 	if facet > 0 {
-		sink.Log("说明: 分面导航里有 %d 个地址只是已抓过页面的参数排列组合, 为了不把页数花在同一模板上没有重复抓取 (它们的参数照常检测)。", facet)
+		sink.Log("Note: in the faceted navigation %d URLs are only parameter permutations of pages already fetched, they were not fetched again so that pages are not spent on the same template (parameters on them are still tested).", facet)
 	}
 	if route > 0 {
-		sink.Log("说明: 取值路由 (?page=/?mod=/?r= 这类) 里有 %d 个地址超出每路径的取值名额, 按原规则折叠没有抓取 (它们的参数照常检测)。", route)
+		sink.Log("Note: in value-routed URLs (?page=/?mod=/?r= and the like) %d URLs exceeded the per-path value quota and were folded by the old rule, not fetched (their parameters are still tested).", route)
 	}
 }
 
-// ledgerHostsShown / ledgerFoldsShown 是说明行里最多点名几个主机 / 几类折叠。
+// ledgerHostsShown / ledgerFoldsShown are how many hosts / fold shapes a Note line names at most.
 const (
 	ledgerHostsShown = 5
 	ledgerFoldsShown = 3
 )
 
-// reportLedger 把抓取账目说成几行"说明:" (不是截断, 不进 Any()): 发现的地址为什么没抓,
-// 以及 (只在退化的扫描里) 抓取健康度。没有可说的就一行都不打。
+// reportLedger turns the crawl ledger into a few "Note:" lines (not truncation, not part of
+// Any()): why discovered URLs were not fetched, plus (only in a degenerate scan) the crawl
+// health. When there is nothing to say it prints not one line.
 //
-// 和 reportFolds 一样, 这里只"说", 不改变任何抓或不抓的决定。
+// As with reportFolds, this only "says"; it changes no decision about what is fetched and what is not.
 func reportLedger(d *report.Diagnostics, pages int, sink Sink) {
 	if d == nil {
 		return
@@ -546,43 +591,43 @@ func reportLedger(d *report.Diagnostics, pages int, sink Sink) {
 	add := func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
 
 	if d.Fetch != nil && degenerateScan(d, pages) && (d.Fetch.Failures > 0 || pages <= 1 || d.NoUsablePage()) {
-		s := fmt.Sprintf("说明: 页面抓取 %d 次, 其中 %d 次没有拿到响应", d.Fetch.Attempts, d.Fetch.Failures)
+		s := fmt.Sprintf("Note: %d page fetches, %d of them got no response", d.Fetch.Attempts, d.Fetch.Failures)
 		if len(d.Fetch.Errors) > 0 {
 			var parts []string
 			for _, e := range d.Fetch.Errors {
-				parts = append(parts, fmt.Sprintf("%s %d 次", failClassName(e.Class), e.Count))
+				parts = append(parts, fmt.Sprintf("%s %d times", failClassName(e.Class), e.Count))
 			}
 			s += ": " + strings.Join(parts, ", ")
 		}
-		s += "。"
+		s += "."
 		lines = append(lines, s)
 		if len(d.Fetch.Status) > 0 {
 			var parts []string
 			for _, st := range d.Fetch.Status {
 				parts = append(parts, fmt.Sprintf("%s %d", st.Bucket, st.Count))
 			}
-			add("说明: 拿到响应的抓取按状态分: %s。", strings.Join(parts, ", "))
+			add("Note: the fetches that got a response, by status: %s.", strings.Join(parts, ", "))
 		}
 	}
 	if c := d.Crawl; c != nil {
 		if c.SigFolded > 0 {
-			s := fmt.Sprintf("说明: 同模板折叠: 有 %d 个地址属于已经抓满 %d 个实例的端点形状 (共 %d 类), 没有重复抓取 (它们 URL 上的参数照常检测)",
+			s := fmt.Sprintf("Note: folded by template: %d URLs belong to endpoint shapes that already had %d instances fetched (%d shapes), they were not fetched again (parameters on them are still tested)",
 				c.SigFolded, crawler.MaxPagesPerEndpoint, c.SigFamilies)
 			if c.FoldOverflow > 0 {
-				// 形状表满了: "共几类"和榜单只覆盖表里的那部分, 总数 (上面的地址数) 不丢。
-				s += fmt.Sprintf("; 形状表已满, 另有 %d 个折叠没能归类, 类数和榜单是下限", c.FoldOverflow)
+				// The shape table is full: the shape count and the ranking cover only the part inside the table, the total (the URL count above) is not lost.
+				s += fmt.Sprintf("; the shape table is full, %d more folds could not be classified, the shape count and the ranking are lower bounds", c.FoldOverflow)
 			}
 			var tops []string
 			for i, f := range c.TopFolds {
 				if i >= ledgerFoldsShown {
 					break
 				}
-				tops = append(tops, fmt.Sprintf("%s 共 %d 个, 例: %s", f.Shape, f.Count, f.Example))
+				tops = append(tops, fmt.Sprintf("%s %d in all, e.g. %s", f.Shape, f.Count, f.Example))
 			}
 			if len(tops) > 0 {
-				s += "。最多的: " + strings.Join(tops, "; ")
+				s += ". The most common: " + strings.Join(tops, "; ")
 			}
-			lines = append(lines, s+"。")
+			lines = append(lines, s+".")
 		}
 		if c.OutOfScope > 0 {
 			var hs []string
@@ -592,7 +637,7 @@ func reportLedger(d *report.Diagnostics, pages int, sink Sink) {
 				}
 				hs = append(hs, fmt.Sprintf("%s (%d)", h.Host, h.Count))
 			}
-			add("说明: 站点链接到 %d 个授权范围外的地址, 没有访问。最多的主机: %s。", c.OutOfScope, strings.Join(hs, ", "))
+			add("Note: the site links to %d URLs outside the authorised scope, they were not visited. The most common hosts: %s.", c.OutOfScope, strings.Join(hs, ", "))
 			if len(c.SiblingHosts) > 0 {
 				var sh []string
 				for i, h := range c.SiblingHosts {
@@ -601,12 +646,12 @@ func reportLedger(d *report.Diagnostics, pages int, sink Sink) {
 					}
 					sh = append(sh, fmt.Sprintf("%s (%d)", h.Host, h.Count))
 				}
-				add("      其中与目标同属一个域名的兄弟主机: %s。", strings.Join(sh, ", "))
-				add("      如果它们也在授权范围内, 想一并扫描可加 --scope \"*.主域\" 或列出具体主机 (这只是提示, 作用域不会自动放宽)。")
+				add("      among them, the sibling hosts that belong to the same domain as the target: %s.", strings.Join(sh, ", "))
+				add("      if they are within your authorisation too and you want to scan them as well, add --scope \"*.domain\" or list the specific hosts (a hint only, the scope is never widened automatically).")
 			}
 		}
 		if c.Excluded > 0 {
-			add("说明: 有 %d 个地址的主机在范围内, 但被 --exclude / --include 规则挡下, 没有访问。", c.Excluded)
+			add("Note: %d URLs are on a host in scope, but were blocked by --exclude / --include rules and not visited.", c.Excluded)
 		}
 		if c.Dangerous > 0 {
 			var ex []string
@@ -616,19 +661,19 @@ func reportLedger(d *report.Diagnostics, pages int, sink Sink) {
 				}
 				ex = append(ex, fmt.Sprintf("%s [%s]", s.URL, s.Keyword))
 			}
-			add("说明: 有 %d 个地址命中破坏性关键字 (登出、删除一类), 按只读约定没有访问, 例如: %s。", c.Dangerous, strings.Join(ex, "; "))
+			add("Note: %d URLs matched a destructive keyword (logout, delete and the like) and were not visited under the read-only rule, e.g. %s.", c.Dangerous, strings.Join(ex, "; "))
 		}
 		if c.LeftoverAtStop > 0 || c.LeftoverSeeds > 0 {
-			add("说明: 扫描被中断时, 还有 %d 个已发现的地址排在队列里没来得及抓取 (另有 %d 个后到的种子没来得及处理)。", c.LeftoverAtStop, c.LeftoverSeeds)
+			add("Note: when the scan was interrupted, %d discovered URLs were still queued and never fetched (plus %d late seeds never processed).", c.LeftoverAtStop, c.LeftoverSeeds)
 		}
 	}
 	if r := d.Render; r != nil {
 		if r.Rendered > 0 {
-			add("说明: 浏览器渲染了 %d 个页面 (失败 %d, 超时 %d); 渲染期间浏览器自己发出了 %d 个请求, 这些请求不经过限速, 也不计入 --max-requests。",
+			add("Note: the browser rendered %d pages (%d failed, %d timed out); during rendering the browser sent %d requests of its own, which bypass the rate limit and are not counted against --max-requests.",
 				r.Rendered, r.Failed, r.Timeouts, r.BrowserRequests)
 		}
 		if r.StubRenders > 0 {
-			add("说明: 有 %d 个跳转到站外的 3xx 页面被送进了浏览器渲染, 浏览器会一路跟到站外。", r.StubRenders)
+			add("Note: %d 3xx pages redirecting off-site were sent to the browser for rendering, and the browser follows them all the way off-site.", r.StubRenders)
 		}
 	}
 	if len(lines) == 0 {
@@ -640,29 +685,30 @@ func reportLedger(d *report.Diagnostics, pages int, sink Sink) {
 	}
 }
 
-// failClassName 是失败原因类别在说明行里的叫法。
+// failClassName is what a failure class is called on a Note line.
 func failClassName(class string) string {
 	switch class {
 	case report.ErrClassDNS:
-		return "域名解析失败"
+		return "domain resolution failed"
 	case report.ErrClassRefused:
-		return "连接被拒绝"
+		return "connection refused"
 	case report.ErrClassReset:
-		return "连接被重置"
+		return "connection reset by peer"
 	case report.ErrClassTimeout:
-		return "超时"
+		return "timeout"
 	case report.ErrClassTLS:
-		return "TLS 握手失败"
+		return "TLS handshake failed"
 	case report.ErrClassBudget:
-		return "预算已用尽"
+		return "the budget is exhausted"
 	}
-	return "其他错误"
+	return "other error"
 }
 
-// reportCaps 在上限真的把抓取截断时说明情况。
+// reportCaps explains the situation when a cap really did truncate the crawl.
 //
-// 不说的话, 结尾那句"未发现漏洞"会被理解成"这个站点是干净的",
-// 而实际情况是扫描器只看了其中一部分。使用者得知道该不该加大上限重跑。
+// Without being told, that closing "no vulnerabilities found" is read as "this site is clean",
+// while what actually happened is that the scanner only looked at part of it. The user needs to
+// know whether to raise a cap and rescan.
 func reportCaps(cfg *config.Config, cw *crawler.Crawler, hostsDropped int, sink Sink) {
 	byPages, byDepth := cw.Capped()
 	hostDropped, hostCaps := cw.HostCapped()
@@ -672,86 +718,94 @@ func reportCaps(cfg *config.Config, cw *crawler.Crawler, hostsDropped int, sink 
 	lateCapped := cw.LateSeedsCapped()
 	wk := cw.WellKnownStats()
 	wkDropped := wellKnownDropped(wk)
-	adv := cw.CapAdvice() // 可调上限撞顶的分账; 没撞顶时为 nil
+	adv := cw.CapAdvice() // the breakdown of which adjustable caps were reached; nil when none was
 	if byPages == 0 && byDepth == 0 && hostDropped == 0 && hostsDropped == 0 &&
 		ppDropped == 0 && jsQuota == 0 && jsUnread == 0 && deepOver == 0 &&
 		lateCapped == 0 && wkDropped == 0 && wk.UnreadSitemaps == 0 {
 		return
 	}
 	sink.Log("")
-	// 抬头要跟实际发生的事对上。只有脚本抓失败的时候, 并没有任何上限起作用,
-	// 说"被上限截断"会把人引去加大上限 —— 那个旋钮根本没卡住。
+	// The heading has to match what actually happened. When only the script fetches failed, no
+	// cap took effect at all, and saying "truncated by a cap" would send people off to raise a
+	// cap -- that knob is not binding at all.
 	capped := byPages > 0 || byDepth > 0 || hostDropped > 0 || hostsDropped > 0 ||
 		ppDropped > 0 || jsQuota > 0 || deepOver > 0 || lateCapped > 0 ||
 		wkDropped > 0 || wk.UnreadSitemaps > 0
 	if capped {
-		sink.Log("注意: 本次抓取被上限截断, 结论只覆盖已抓到的部分。")
+		sink.Log("Caution: this crawl was truncated by a cap, the conclusion covers only what was fetched.")
 	} else {
-		sink.Log("注意: 有内容没能取到, 结论只覆盖已抓到的部分。")
+		sink.Log("Caution: some content could not be fetched, the conclusion covers only what was fetched.")
 	}
 	if byPages > 0 {
-		sink.Log("      有 %d 个已发现的地址因页数上限 (最多页数 / --max-pages %d) 没有抓取。", byPages, cfg.MaxPages)
+		sink.Log("      %d discovered URLs were not fetched because of the page cap (Max pages / --max-pages %d).", byPages, cfg.MaxPages)
 	}
 	if byDepth > 0 {
-		sink.Log("      有 %d 个地址因深度上限 (抓取深度 / --depth %d) 没有展开。", byDepth, cfg.MaxDepth)
+		sink.Log("      %d URLs were not expanded because of the depth cap (Crawl depth / --depth %d).", byDepth, cfg.MaxDepth)
 	}
 	if hostDropped > 0 {
-		// 单主机页数上限跟全局页数上限是两道闸门: 调大后者对它没有作用,
-		// 不分开说, 使用者会照着上一条去加大"最多页数", 然后发现毫无变化。
-		sink.Log("      有 %d 个地址因单主机页数上限 (每主机页数 / --pages-per-host %d) 没有抓取, 主要在: %s。",
+		// The per-host page cap and the global page cap are two separate gates: raising the
+		// latter has no effect on it, and without saying so separately the user would follow
+		// the previous line and raise "Max pages", then find nothing changes at all.
+		sink.Log("      %d URLs were not fetched because of the per-host page cap (Pages per host / --pages-per-host %d), mostly on: %s.",
 			hostDropped, cw.MaxPagesPerHost, hostCapNames(hostCaps))
-		sink.Log("      这一道跟「最多页数」是两回事, 调大「最多页数」对它没有作用。")
+		sink.Log("      this gate and \"Max pages\" are two different things, raising \"Max pages\" has no effect on it.")
 	}
 	if hostsDropped > 0 {
-		sink.Log("      通配符展开后有 %d 个可扫主机因主机数上限 (--max-hosts) 整个没扫。", hostsDropped)
-		sink.Log("      具体是哪些主机, 主机发现阶段的日志里点了名, 报告 coverage.hosts_dropped_names 里也有。")
+		sink.Log("      after the wildcard expansion %d scannable hosts were not scanned at all because of the host count cap (--max-hosts).", hostsDropped)
+		sink.Log("      which hosts exactly: the log of the host discovery stage named them, and the report's coverage.hosts_dropped_names has them too.")
 	}
 	if ppDropped > 0 {
-		// 这道上限和上面两道不一样: 被丢掉的端点是整个不存在的,
-		// 参数也不会登记成注入点, 等于那部分资产从没进过视野。
-		sink.Log("      归档里另有 %d 个不同端点因配额 (--passive-endpoints %d) 被整个丢弃。",
+		// This cap is not like the two above: a dropped endpoint does not exist at all, its
+		// parameters are not registered as injection points either, which means that part of
+		// the asset surface never entered view.
+		sink.Log("      %d more distinct endpoints in the archives were dropped outright by the quota (--passive-endpoints %d).",
 			ppDropped, ppLimit)
-		sink.Log("      注意这一条比上面两条更重: 被丢的端点连注入点都不会登记,")
-		sink.Log("      那部分资产这次根本没进过视野 —— 而归档里那些没有任何链接")
-		sink.Log("      指向的老接口, 恰恰是最容易出货的地方。")
-		sink.Log("      配额按 --max-requests 推算, 想多采纳就加大它, 或用")
-		sink.Log("      --passive-endpoints 直接指定。")
+		sink.Log("      note that this one is heavier than the two above: a dropped endpoint does not even get its injection points registered,")
+		sink.Log("      so that part of the asset surface never entered view this time -- and those old interfaces in")
+		sink.Log("      the archives that nothing links to are exactly where findings come out most easily.")
+		sink.Log("      the quota is derived from --max-requests, raise it to adopt more, or use")
+		sink.Log("      --passive-endpoints to set it directly.")
 	}
-	// 脚本没读到跟页面没抓到不是一回事。一个打包产物里能挖出几十个端点、
-	// 上百个参数名, 还带着 source map 和惰性分包这两条向下的路 ——
-	// 少读一个脚本, 丢的是一整片视野, 而不是一个地址。
+	// A script that was not read is not the same thing as a page that was not fetched. Dozens
+	// of endpoints and hundreds of parameter names can be mined out of one bundle, and it
+	// carries two further paths downward, the source map and the lazy chunks --
+	// reading one script fewer loses a whole swathe of view, not one URL.
 	//
-	// 两种原因分开说: 撞配额该去加预算, 抓不下来是那个文件够不着,
-	// 合成一句就会把人引去调一个根本没卡住的旋钮。
+	// The two causes are stated separately: hitting the quota calls for raising the budget,
+	// while not being able to fetch it means that file is out of reach, and merging them into
+	// one sentence would send people off to turn a knob that is not binding at all.
 	if jsQuota > 0 {
-		sink.Log("      另有 %d 个站内脚本因配额 (上限 %d) 没轮到读取。", jsQuota, jsLimit)
-		sink.Log("      脚本是端点的主要藏身处, 少读一个丢的是一整片视野;")
-		sink.Log("      加大 --max-requests 可以同时放宽这道配额。")
+		sink.Log("      %d more on-site scripts never got their turn to be read because of the quota (cap %d).", jsQuota, jsLimit)
+		sink.Log("      scripts are the main hiding place of endpoints, reading one fewer loses a whole swathe of view;")
+		sink.Log("      raising --max-requests widens this quota at the same time.")
 	}
 	if jsUnread > 0 {
-		sink.Log("      另有 %d 个站内脚本重试后仍然没能读取 (超时、被拦或体积超限)。", jsUnread)
-		sink.Log("      这跟配额无关, 加大预算也没用; 它们里面的端点这次没进视野。")
+		sink.Log("      %d more on-site scripts still could not be read after retries (timeout, blocked, or over the size cap).", jsUnread)
+		sink.Log("      this has nothing to do with the quota, raising the budget will not help either; the endpoints inside them did not enter view this time.")
 	}
-	// 惰性分包和 source map 走的是另一道配额, 跟上面的入口脚本配额不是一回事:
-	// 入口脚本读到了, 它引用的分包却可能没轮到 —— 路由表和接口调用多半在分包里。
+	// Lazy chunks and source maps go through a different quota, which is not the same thing as
+	// the entry script quota above: the entry script was read, but the chunks it references may
+	// never have got their turn -- the route table and the interface calls are mostly in the chunks.
 	if deepOver > 0 {
-		sink.Log("      另有 %d 个惰性分包或 source map 因深挖配额 (全局 %d 个, 每个主机最多 %d 个) 没有取回。",
+		sink.Log("      %d more lazy chunks or source maps were not fetched because of the deep-mining quota (global %d, at most %d per host).",
 			deepOver, deepLimit, deepShare)
-		sink.Log("      这个数是上界: 里面可能含本来就不存在的候选地址。没取回的分包里的路由和接口这次没进视野;")
-		// 自动推算的全局配额取预算的千分之二 (30~300), 每主机份额默认 30; 两者现在都能用选项调大。
-		sink.Log("      自动的全局配额取请求预算 (--max-requests) 的千分之二 (30~300 个), 每主机份额默认 %d 个; 两者都可以用下面的选项单独调大。", crawler.DefaultDeepPerHost)
+		sink.Log("      this number is an upper bound: it may include candidate URLs that never existed. The routes and interfaces inside the chunks that were not fetched did not enter view this time;")
+		// The automatically derived global quota is 0.2% of the budget (30-300), and the per-host share defaults to 30; both can now be raised with options.
+		sink.Log("      the automatic global quota is 0.2%% of the request budget (--max-requests) (30-300), and the per-host share defaults to %d; both can be raised separately with the options below.", crawler.DefaultDeepPerHost)
 		if adv != nil {
 			for _, l := range deepAdviceLines(adv.Deep) {
 				sink.Log("%s", l)
 			}
 		}
 	}
-	// 归档种子有两拨: 抓取期间到的排进队列, 抓取主体结束之后才到的单独有一份页数预算
-	// (最多页数的四分之一)。后一拨被挡下的这里点名, 免得以为归档地址都抓过了。
+	// Archive seeds come in two waves: the ones that arrive during the crawl are queued, and
+	// the ones that arrive only after the main crawl ends have a page budget of their own
+	// (a quarter of Max pages). The ones held back in the second wave are named here, so nobody
+	// assumes every archive URL was fetched.
 	if lateCapped > 0 {
-		sink.Log("      抓取主体结束后才到的归档种子里, 有 %d 个因后到种子的页数预算 (最多页数的四分之一) 或每主机页数没有抓取。", lateCapped)
+		sink.Log("      of the archive seeds that arrived after the main crawl ended, %d were not fetched because of the late seed page budget (a quarter of Max pages) or Pages per host.", lateCapped)
 	}
-	// robots.txt 和 sitemap 是站点亲口列出的入口, 采纳有上限 (500, 按形状轮转选取)。
+	// robots.txt and sitemap are the entries the site lists in its own words, and adopting them has a cap (500, chosen round-robin by shape).
 	if wkDropped > 0 || wk.UnreadSitemaps > 0 {
 		targetDropped := wk.PoolDropped
 		if wk.Candidates > wk.Adopted {
@@ -762,7 +816,7 @@ func reportCaps(cfg *config.Config, cw *crawler.Crawler, hostsDropped int, sink 
 			if adv != nil && adv.Sitemap != nil {
 				entryCap = adv.Sitemap.Cap
 			}
-			sink.Log("      目标站点的 robots.txt / sitemap 里另有约 %d 个入口没有采纳 (上限 %d, 已按形状轮转选取)。", targetDropped, entryCap)
+			sink.Log("      about %d more entries in the target site robots.txt / sitemap were not adopted (cap %d, chosen round-robin by shape).", targetDropped, entryCap)
 			if adv != nil {
 				if l := sitemapAdviceLine(adv.Sitemap); l != "" {
 					sink.Log("%s", l)
@@ -774,7 +828,7 @@ func reportCaps(cfg *config.Config, cw *crawler.Crawler, hostsDropped int, sink 
 			if wk.HostQuota > 0 {
 				perHost, total = wk.HostQuota, wk.HostTotalCap
 			}
-			sink.Log("      通配符发现的主机的 robots.txt / sitemap 里另有约 %d 个入口没有采纳 (每主机最多 %d 个, 合计最多 %d 个, 合计还按请求预算缩)。", hostEntriesDropped, perHost, total)
+			sink.Log("      about %d more entries in the robots.txt / sitemap of the hosts discovered by the wildcard were not adopted (at most %d per host, at most %d in total, and the total is shrunk by the request budget as well).", hostEntriesDropped, perHost, total)
 			if adv != nil {
 				for _, l := range hostAdviceLines(adv.HostEntries) {
 					sink.Log("%s", l)
@@ -782,53 +836,58 @@ func reportCaps(cfg *config.Config, cw *crawler.Crawler, hostsDropped int, sink 
 			}
 		}
 		if wk.UnreadSitemaps > 0 {
-			sink.Log("      sitemap 索引里有 %d 个子 sitemap 因读取上限没有读取。", wk.UnreadSitemaps)
+			sink.Log("      %d child sitemaps in the sitemap index were not read because of the read cap.", wk.UnreadSitemaps)
 		}
 	}
 	if byPages > 0 || byDepth > 0 || hostDropped > 0 || lateCapped > 0 {
-		sink.Log("      因页数或深度没抓的那些地址, 其参数仍然登记为注入点并会被检测。")
+		sink.Log("      the URLs that were not fetched because of the page or depth cap still have their parameters registered as injection points, and those are tested.")
 	}
 	if capped {
-		sink.Log("      想扫全就加大对应上限重跑, 同时注意 --max-requests %d 这道总闸。", cfg.MaxRequests)
+		sink.Log("      for full coverage raise the matching cap and rescan, and mind the --max-requests %d master gate at the same time.", cfg.MaxRequests)
 	}
 }
 
-// capDOMTargets 按调用方给的上限截断 DOM 检测目标, 上限 <= 0 时原样返回。
+// capDOMTargets truncates the DOM detection targets at the cap the caller gave; with a cap <= 0 it returns them unchanged.
 //
-// 为什么需要这道闸门: 这一轮的规模是按"页面 + 带参端点"算出来的, 实测一个
-// 门户站能到三千六百多个目标, 而每个目标都要用浏览器打开并跑完污点追踪 ——
-// 那是几个小时。没有上限的话, 命令行和界面上都只能整轮等下去。
+// Why this gate is needed: the size of this round is worked out as "pages + endpoints with
+// parameters", and a portal site was measured at more than three thousand six hundred targets,
+// while every target has to be opened in the browser and taken through the full taint trace --
+// that is several hours. Without a cap, both the command line and the UI could do nothing but
+// wait out the whole round.
 //
-// 截断是有代价的, 所以要如实报出来: 被截掉的那部分这次算没覆盖到,
-// 不能让人以为"没报就是没问题"。
+// Truncating has a price, so it has to be reported honestly: the part that was cut off counts
+// as not covered this time, and nobody must be left thinking "no report means no problem".
 func capDOMTargets(targets []scanner.DOMTarget, cap int, sink Sink) []scanner.DOMTarget {
 	if cap <= 0 || len(targets) <= cap {
 		return targets
 	}
-	sink.Log("注意: DOM 检测目标有 %d 个, 按本次设置的上限只测了前 %d 个。", len(targets), cap)
-	sink.Log("      其余 %d 个这次没有测 —— 它们的结论是空白, 不是没有问题。", len(targets)-cap)
-	sink.Log("      想扫全就调大 DOM 页数上限 (命令行 --dom-max-pages, 界面上的同名选项)。")
+	sink.Log("Caution: there are %d DOM detection targets, and under the cap set this time only the first %d were tested.", len(targets), cap)
+	sink.Log("      the other %d were not tested this time -- their verdict is blank, not that there is no problem.", len(targets)-cap)
+	sink.Log("      for full coverage raise the DOM page cap (--dom-max-pages on the command line, the option of the same name in the UI).")
 	return targets[:cap]
 }
 
-// protectDiscoveredHosts 把 discoverHosts 追加进 cfg.SeedURLs 的主机 (下标 from 起) 登记成扫描目标自己的主机。
-// 客户端在 New 时只登记了当时的种子, 探活出来的通配符主机是之后才追加的, 不补登记就享受不到
-// "永不进域名不存在记忆"的保护。
+// protectDiscoveredHosts registers the hosts that discoverHosts appended to cfg.SeedURLs (from index from onward) as the scan target's own hosts.
+// The client only registered the seeds that existed at New time, and the wildcard hosts found by liveness probing are appended later, so without
+// this extra registration they would not enjoy the protection of "never enters the memory for 'the domain does not exist'".
 func protectDiscoveredHosts(cli *httpx.Client, cfg *config.Config, from int) {
 	if from >= 0 && from < len(cfg.SeedURLs) {
 		cli.MarkAuthoritative(cfg.SeedURLs[from:]...)
 	}
 }
 
-// reachableGadgetReads 只保留"这个主机确实能被原型链污染"的那些页面。
+// reachableGadgetReads keeps only the pages where "this host really can be prototype-chain polluted".
 //
-// 这道条件是必须的。脚本里"读一个没设过的键"本身很常见 —— 那就是默认值处理;
-// 只有在原型能被污染的前提下, 那个位置才变成攻击者可控的入口。
-// 不加条件就会对每个站点吐出一堆无法利用的位置, 而噪声会把真的那条埋掉。
+// This condition is necessary. "Reading a key that was never set" is very common in scripts in
+// itself -- that is default-value handling; only given that the prototype can be polluted does
+// that position become an entry point the attacker controls.
+// Without the condition it would spit out a pile of unexploitable positions for every site, and
+// the noise would bury the one that is real.
 //
-// 实测 post.ch: 一兆的打包产物里只有两处命中, 其中
-// new Function(settings.variable...) 正是当时手工挖了几小时才找到、
-// 并且实际打通了任意代码执行的那一环。
+// Measured on post.ch: in a one-megabyte bundle there were only two matches, and among them
+// new Function(settings.variable...) was exactly the link in the chain that took several hours
+// of digging by hand to find back then, and that actually went through to arbitrary code
+// execution.
 func reachableGadgetReads(cw *crawler.Crawler, sc *scanner.Scanner) map[string][]crawler.GadgetRead {
 	all := cw.GadgetReads()
 	if len(all) == 0 {
@@ -847,10 +906,11 @@ func reachableGadgetReads(cw *crawler.Crawler, sc *scanner.Scanner) map[string][
 	return out
 }
 
-// riskyMessageHandlers 挑出值得人工看的 message 处理器。
+// riskyMessageHandlers picks out the message handlers worth a human look.
 //
-// 只留"不检查来源 + 有危险接收点"的。检查了来源的外站发不进去,
-// 没有接收点的打通了也没用 —— 两类都报出来只是噪声。
+// It keeps only the ones that "do not check the origin + have a dangerous sink". An outside
+// site cannot post into one that does check the origin, and going through on one with no sink
+// is useless anyway -- reporting either class is only noise.
 func riskyMessageHandlers(cw *crawler.Crawler) map[string][]crawler.MessageHandler {
 	all := cw.MessageHandlers()
 	if len(all) == 0 {
@@ -874,42 +934,45 @@ func riskyMessageHandlers(cw *crawler.Crawler) map[string][]crawler.MessageHandl
 	return out
 }
 
-// checkSession 在扫描开始前验一次登录凭据。
+// checkSession verifies the login credentials once before the scan starts.
 //
-// 做法是同一个地址取两次: 一次带凭据, 一次不带。凭据真的生效时,
-// 两次拿到的页面在"登录态特征"上必然不同 —— 带凭据的有登出链接,
-// 不带的有登录表单。没有区别就说明凭据没起作用。
+// It does so by fetching the same URL twice: once with the credentials, once without. When the
+// credentials really do take effect, the two pages that come back necessarily differ in their
+// "login-state markers" -- the one with credentials has a logout link, the one without has a
+// login form. No difference means the credentials did not work.
 //
-// 只比登录态特征, 不比长度或内容哈希: 页面上随处可见时间戳、随机 id、
-// 广告位, 两次取回本来就不会一模一样, 按内容比会一直误报。
+// Only the login-state markers are compared, not the length or a content hash: timestamps,
+// random ids and ad slots are everywhere on a page, so two fetches were never going to be
+// identical, and comparing by content would keep producing false positives.
 func checkSession(ctx context.Context, cfg *config.Config, cli *httpx.Client, logf func(string, ...any)) scanner.SessionState {
 	if strings.TrimSpace(cfg.Cookies) == "" || len(cfg.Targets) == 0 || ctx.Err() != nil {
 		return scanner.SessionNone
 	}
 	target := cfg.Targets[0]
 
-	// 限速的错误页上看不出登录态, 拿它去比对只会得出「凭据没生效」的假结论: 当作取不到, 不下结论。
-	// 只改结论, 不改请求: 两次请求照旧都发 (第一次限速也不跳过第二次), 判断放在两次都回来之后。
+	// The login state cannot be read off a rate-limited error page, and comparing with it would only reach the false conclusion "the credentials did not take effect": treat it as not fetched and reach no conclusion.
+	// Only the conclusion changes, not the requests: both requests are still sent as before (a rate limit on the first does not skip the second), and the judgement is made after both have come back.
 	limited := false
 	noteLimited := func(r *httpx.Response) {
 		if r != nil && r.RateLimited && !limited {
 			limited = true
-			logf("无法验证登录凭据: 目标在限速 (HTTP %d), 取回的不是真实页面。凭据是否生效没有结论, 不代表它有效。", r.Status)
+			logf("could not verify the login credentials: the target is rate limiting (HTTP %d), what came back is not the real page. whether the credentials took effect is inconclusive, which does not mean they are valid.", r.Status)
 		}
 	}
 
 	withCred, err := cli.Do(ctx, &model.Request{Method: http.MethodGet, URL: target})
 	if err != nil || withCred == nil || !withCred.IsHTML() {
 		noteLimited(withCred)
-		return scanner.SessionNone // 取不到就不下结论, 别凭空吓人
+		return scanner.SessionNone // if it cannot be fetched, reach no conclusion rather than frightening people for nothing
 	}
 	noteLimited(withCred)
 
-	// 同一个地址再取一次, 这次不带会话。
+	// Fetch the same URL once more, this time without the session.
 	//
-	// 配置里的 Cookie 是"头为空时才填"的, 所以这里预先放一个不含任何会话的
-	// 占位值, 填充就会跳过。这样走的还是同一个客户端 ——
-	// 速率、预算、作用域闸门全都照旧生效, 不会绕开任何一道。
+	// The Cookie in the configuration is "filled in only when the header is empty", so a
+	// placeholder value that contains no session at all is put in beforehand and the filling
+	// is skipped. That way it still goes through the same client --
+	// the rate, the budget and the scope gates all take effect as before, and not one of them is bypassed.
 	anon := &model.Request{Method: http.MethodGet, URL: target, Headers: http.Header{}}
 	anon.Headers.Set("Cookie", "rscan=0")
 	without, err := cli.Do(ctx, anon)
@@ -927,7 +990,7 @@ func checkSession(ctx context.Context, cfg *config.Config, cli *httpx.Client, lo
 		logf("%s", w)
 		logf("")
 	} else if st == scanner.SessionActive {
-		logf("登录凭据已生效, 本次覆盖登录后的区域。")
+		logf("the login credentials took effect, this scan covers the area behind the login.")
 		logf("")
 	}
 	return st

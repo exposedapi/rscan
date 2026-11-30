@@ -9,37 +9,41 @@ import (
 	"strings"
 )
 
-// 前端脚本读取 URL 的典型写法。
+// The typical forms a front-end script uses to read the URL.
 //
-// 只在出现了这些写法的脚本里挖参数名。不加这道门槛的话, 任何一段 JS 里
-// 的对象键访问都会被当成候选参数, 噪声会淹没真正有用的那几个。
+// Parameter names are only mined from scripts in which these forms appear. Without that
+// threshold, an object key access in any piece of JS at all would be taken for a candidate
+// parameter, and the noise would drown out the handful that are genuinely useful.
 var urlReadRe = regexp.MustCompile(
 	`location\s*\.\s*(hash|search|href)|URLSearchParams|getParameterByName|getUrlVars?|getVars|parseQuery|queryString|\bqs\s*\.\s*parse`)
 
-// 形似"从解析结果里按名字取值"的写法。
+// Forms that look like "take a value out of the parse result by name".
 //
-// getVars['search_api_fulltext'] 这种括号取键是最常见的形态,
-// 真实案例里那个漏洞参数就是这么暴露出来的。
+// Bracket key access such as getVars['search_api_fulltext'] is the most common shape, and it is
+// exactly how the vulnerable parameter was exposed in the real-world case.
 //
-// 方括号前面允许是标识符、右圆括号或右方括号, 这样 parseQuery(location.hash)['x']
-// 和 arr[0]['x'] 这类写法也能命中, 只认标识符会漏掉很多真实代码。
+// What precedes the square bracket may be an identifier, a closing round bracket or a closing
+// square bracket, so that forms like parseQuery(location.hash)['x'] and arr[0]['x'] match as
+// well; recognising only identifiers would miss a lot of real code.
 var bracketKeyRe = regexp.MustCompile(`[A-Za-z0-9_$)\]]\s*\[\s*["']([A-Za-z_][A-Za-z0-9_.\-]{0,48})["']\s*\]`)
 
-// URL 字面量里的查询参数名, 形如 "?ark=" 或 "&highlight="。
+// Query parameter names inside URL literals, in the form "?ark=" or "&highlight=".
 //
-// 前端拼 URL 时参数名常常只出现在这种片段里, 既不是括号取键也不是 get 调用。
-// 真实案例里漏洞参数就是这样暴露的: bundle 中只有 "&ark=/ark:/" 这一处痕迹。
+// When the front end assembles a URL the parameter name often appears only in a fragment like
+// this, which is neither a bracket key access nor a get call. That is how the vulnerable
+// parameter was exposed in the real-world case: the bundle held just the one trace, "&ark=/ark:/".
 var urlParamRe = regexp.MustCompile(`[?&]([A-Za-z_][A-Za-z0-9_.\-]{0,40})=`)
 
-// quotedRe 取出 JS 里的字符串字面量。
+// quotedRe picks out the string literals in JS.
 //
-// 参数名规则必须限定在字符串内部匹配。直接在整段代码上跑的话,
-// 三元表达式 a?b=c 会被当成查询参数 b, 压缩过的 bundle 里这种误匹配成百上千,
-// 名额瞬间被单字母噪声占满, 真正的参数名反而进不来。
+// The parameter-name rules must be confined to matching inside strings. Run them over the whole
+// body of code and the ternary expression a?b=c is taken for a query parameter b; in a minified
+// bundle there are hundreds of such mismatches, the slots fill up with single-letter noise in an
+// instant, and the real parameter names cannot get in.
 var quotedRe = regexp.MustCompile(`["']([^"'
 ]{2,300})["']`)
 
-// mineURLParams 只在字符串字面量里找形如 ?name= 或 &name= 的参数名。
+// mineURLParams looks for parameter names of the form ?name= or &name= inside string literals only.
 func mineURLParams(js string) []string {
 	var out []string
 	for _, q := range quotedRe.FindAllStringSubmatch(js, 20000) {
@@ -57,10 +61,10 @@ func mineURLParams(js string) []string {
 	return out
 }
 
-// searchParams.get('x') 与 getParameterByName('x') 这类直接取参数的调用。
+// Calls that take a parameter directly, such as searchParams.get('x') and getParameterByName('x').
 var getterCallRe = regexp.MustCompile(`(?:\.get|getParameterByName|getParam|param)\s*\(\s*["']([A-Za-z_][A-Za-z0-9_.\-]{0,48})["']\s*\)`)
 
-// 明显不是 URL 参数的键名, 挖出来只会浪费探测额度。
+// Key names that are plainly not URL parameters; mining them would only waste probe quota.
 var jsNoise = map[string]bool{
 	"length": true, "value": true, "type": true, "class": true, "style": true,
 	"data": true, "src": true, "href": true, "html": true, "text": true,
@@ -72,29 +76,40 @@ var jsNoise = map[string]bool{
 	"childNodes": true, "parentNode": true, "innerHTML": true, "className": true,
 }
 
-// maxMinedPerScript 限制单个脚本挖出的参数名数量, 防止被压缩后的大文件刷屏。
+// maxMinedPerScript limits how many parameter names a single script can yield, so a large
+// minified file cannot flood the screen.
 //
-// 这个数没有改, 而且"留哪 32 个"也没有改: 仍然是按规则强弱、再按文件位置取前 32 个,
-// 跟改动之前一个不差 (见 MineParamNames)。下游 DOM 检测每页只取 12 个名字,
-// 调大它只会让更多名字在内存里白躺着 (每个脚本每页都留一份), 而不会让任何一个多测一次。
-// 要改善的只是"谁排前面"; 挤不进前 32 个的高价值名字另有一小份额外名额, 见 maxMinedExtraPerScript。
+// This number did not change, and neither did "which 32 are kept": it is still the first 32 by
+// rule strength and then by position in the file, not one different from before the change (see
+// MineParamNames). The downstream DOM detection takes only 12 names per page, so raising it would
+// only leave more names lying idle in memory (one copy per script per page) without getting any
+// single one tested one more time. The only thing to improve is "who comes first"; high-value
+// names that cannot squeeze into the first 32 have a small extra allowance of their own, see
+// maxMinedExtraPerScript.
 const maxMinedPerScript = 32
 
-// maxMinedExtraPerScript 是在"前 32 个"之外, 最多再多留几个认得出的高价值名字
-// (url、returnUrl、q 这一类, 分数不低于 HighValueParamScore)。
+// maxMinedExtraPerScript is how many recognised high-value names may be kept on top of "the first
+// 32" (url, returnUrl, q and the like, scoring no lower than HighValueParamScore).
 //
-// 为什么是"额外"而不是"挤掉": 前 32 个里站点自造的名字 (build_dtl_cd、gugunCode 这一类)
-// 是脚本里明写着的参数, 跟认不认得出无关, 不能因为后面来了个 url 就把它们踢出去 ——
-// 排序只该改变顺序, 不该改变谁在名单里。实测 isale.land.example.com 的公共脚本有 59 个候选,
-// 位置在第 33 位之后的 returnUrl 和 url 原来整个被丢掉; 现在它们进名单并排在最前, 前 32 个一个不少。
+// Why "extra" and not "squeezed out": the site's own invented names among the first 32
+// (build_dtl_cd, gugunCode and the like) are parameters written out plainly in the script, which
+// has nothing to do with whether we recognise them, and they must not be kicked out just because
+// a url turned up later -- sorting should only change the order, never who is on the list.
+// Measured on the shared script of isale.land.example.com there were 59 candidates, and returnUrl
+// and url, sitting beyond position 33, used to be thrown away entirely; now they make the list and
+// come first, with all of the first 32 still there.
 //
-// 取 12: 下游 DOM 检测每页只测 12 个名字, 额外名额跟它对齐, 这样"改动之前排在前 12 的
-// 高价值名字"不会因为额外名额不够而少测。高价值名字的词表不大 (回显、地址、模板三类加几个后缀),
-// 一个脚本里排在 32 位之后的通常只有个位数; 每个脚本多留至多 12 个字符串, 内存上可以忽略。
+// Why 12: the downstream DOM detection tests only 12 names per page, so the extra allowance is
+// aligned with it, and a "high-value name that was among the first 12 before the change" is not
+// left untested because the extra allowance ran short. The vocabulary of high-value names is not
+// large (the reflection, URL and template classes plus a few suffixes), and in one script the ones
+// beyond position 32 are usually a single-digit count; keeping at most 12 more strings per script
+// is negligible in memory.
 const maxMinedExtraPerScript = 12
 
-// cssWords 是出现在连字符前就说明这不是 URL 参数的词。
-// 打包产物里的 CSS-in-JS 会产生大量 margin-top、aria-expanded 这样的键名。
+// cssWords holds the words which, appearing before a hyphen, mean this is not a URL parameter.
+// CSS-in-JS inside bundle artifacts produces large numbers of key names like margin-top and
+// aria-expanded.
 var cssWords = map[string]bool{
 	"margin": true, "padding": true, "border": true, "font": true, "text": true,
 	"background": true, "flex": true, "grid": true, "align": true, "justify": true,
@@ -106,13 +121,14 @@ var cssWords = map[string]bool{
 	"accept": true, "cache": true, "user": false,
 }
 
-// looksLikeStyleKey 判断一个名字更像样式键或属性名, 而不是 URL 参数。
+// looksLikeStyleKey judges whether a name looks more like a style key or an attribute name than a
+// URL parameter.
 func looksLikeStyleKey(n string) bool {
-	// JS 的属性路径, 例如 e.constructor、meta.author
+	// A JS property path, for example e.constructor or meta.author
 	if strings.Contains(n, ".") {
 		return true
 	}
-	// 打包工具和运行时的内部标识
+	// Internal identifiers of bundlers and runtimes
 	if strings.HasPrefix(n, "__") {
 		return true
 	}
@@ -123,35 +139,44 @@ func looksLikeStyleKey(n string) bool {
 	return cssWords[strings.ToLower(n[:i])]
 }
 
-// minedCand 是一个候选参数名, 连同排序要用的依据。
+// minedCand is one candidate parameter name together with the grounds used to sort it.
 type minedCand struct {
 	name  string
-	rule  int // 来自哪条规则: 0 URL 字面量, 1 取参数调用, 2 括号取键; 越小信号越强
-	score int // paramScore: 认得出的高价值名字 (url、q、redirect...) 分高, 站点自造的名字一律最低
+	rule  int // which rule it came from: 0 URL literal, 1 parameter-getter call, 2 bracket key access; smaller is a stronger signal
+	score int // paramScore: recognised high-value names (url, q, redirect...) score high, the site's own invented names always score lowest
 }
 
-// MineParamNames 从一段 JS 里挖出可能的 URL 参数名。
+// MineParamNames mines a piece of JS for possible URL parameter names.
 //
-// 这条路是必须有的。表单和链接只能暴露服务端认识的参数,
-// 而纯前端读取的参数往往只写在脚本里 —— 页面上没有表单, 也没有任何链接带上它,
-// 爬虫再怎么爬也看不见。真实案例里那个漏洞参数虽然恰好也出现在搜索表单里,
-// 但换一个没有表单的单页应用, 只靠爬链接就会彻底漏掉。
+// This path has to exist. Forms and links can only expose the parameters the server side knows
+// about, while a parameter read purely by the front end is often written down only in a script --
+// there is no form on the page and no link carries it, so no amount of crawling will see it. In
+// the real-world case the vulnerable parameter happened to appear in the search form as well, but
+// on a single-page application with no form at all, crawling links alone would have missed it
+// completely.
 //
-// 留哪些名字: 先按规则强弱 (URL 字面量最强)、再按文件里的出现先后取前 maxMinedPerScript 个 ——
-// 这一批跟改动之前完全一样。在它们之外, 排在第 33 位之后的名字里认得出的高价值名字
-// (分数不低于 HighValueParamScore), 再按分数高低最多补 maxMinedExtraPerScript 个。
-// 所以返回的集合永远是"改动之前那一批"的超集, 至多多出 maxMinedExtraPerScript 个。
+// Which names are kept: first the first maxMinedPerScript by rule strength (the URL literal is the
+// strongest) and then by order of appearance in the file -- that batch is exactly the same as
+// before the change. On top of them, from the names beyond position 33, the recognised high-value
+// names (scoring no lower than HighValueParamScore) top the list up by at most
+// maxMinedExtraPerScript, highest score first. So the returned set is always a superset of "that
+// batch from before the change", with at most maxMinedExtraPerScript more.
 //
-// 名字的顺序: 先按规则强弱, 同一条规则内认得出的高价值名字在前
-// (url、returnUrl、q 这一类), 其余站点自造的名字保持它们在文件里出现的先后。
+// The order of the names: by rule strength first, and within one rule the recognised high-value
+// names come first (url, returnUrl, q and the like), while the rest, the site's own invented names,
+// keep their order of appearance in the file.
 //
-// 以前是"取完前 32 个之后按 ASCII 排序"。排序把强弱信息抹掉了: 下游 DOM 检测每页只取前 12 个,
-// 取到的等于是字母表最靠前的 12 个, 而 url、returnUrl 这类一出现就该测的名字如果排在第 33 位之后,
-// 会被整个丢掉 —— 实测 4 个真实打包产物 (候选 35 到 65 个) 全都撞到这个上限。
-// 现在候选照样只从原来那批里出 (不多扫一个字节), 前 32 个不变, 只是先排序再交出去, 另加一小份高价值名字的额外名额。
+// It used to be "sort by ASCII after taking the first 32". Sorting wiped out the strength
+// information: the downstream DOM detection takes only the first 12 per page, so what it got was
+// effectively the 12 earliest in the alphabet, and names like url and returnUrl, which should be
+// tested the moment they appear, were thrown away entirely if they sat beyond position 33 --
+// measured on 4 real bundle artifacts (35 to 65 candidates), every one of them hit this cap. Now
+// the candidates still come only out of the original batch (not one extra byte is scanned), the
+// first 32 are unchanged, they are merely sorted before being handed over, and a small extra
+// allowance of high-value names is added.
 func MineParamNames(js string) []string {
-	// 门槛: 脚本要么读 URL, 要么拼 URL, 否则不挖。
-	// 不设门槛的话, 任意一段 JS 的对象键访问都会变成候选参数。
+	// The threshold: the script either reads a URL or assembles one, otherwise nothing is mined.
+	// Without a threshold, an object key access in any piece of JS would become a candidate parameter.
 	if !readsURL(js) && !urlParamRe.MatchString(js) {
 		return nil
 	}
@@ -165,23 +190,27 @@ func MineParamNames(js string) []string {
 		if looksLikeStyleKey(n) {
 			return
 		}
-		// 单字符参数名要保留: q、s、id 这类是最常见的搜索参数。
-		// 代价很小 —— 片段探测是把所有候选参数一次性拼进同一个 URL 的,
-		// 多几个名字只让 URL 长一点, 并不会多发一次请求。
+		// Single-character parameter names must be kept: q, s, id and the like are the most common
+		// search parameters. The cost is small -- fragment probing assembles all the candidate
+		// parameters into one and the same URL in a single go, so a few more names only make the
+		// URL longer and do not send one more request.
 		seen[n] = true
 		cands = append(cands, minedCand{name: n, rule: rule, score: paramScore(n)})
 	}
 
-	// 三条规则按信号强度排序, 强的先跑。
+	// The three rules are ordered by signal strength, the strong one runs first.
 	//
-	// 名额有限, 顺序直接决定结果好坏。实测一个 4MB 的打包产物:
-	// 括号取键规则先跑时, 名额全被 CSS-in-JS 的样式键和 aria 属性占满,
-	// 真正的漏洞参数被挤出了上限。把最像 URL 参数的规则放前面就正常了。
+	// The slots are limited, so the order decides outright how good the result is. Measured on a
+	// 4MB bundle artifact: when the bracket-key-access rule ran first, the slots filled up
+	// entirely with CSS-in-JS style keys and aria attributes, and the real vulnerable parameter
+	// was squeezed out past the cap. Putting the rule that looks most like a URL parameter first
+	// put it right.
 	for _, n := range mineURLParams(js) {
 		add(0, n)
 	}
-	// 后两条规则只在前面的名额没满时才跑, 跟原来一样: 强规则已经够 32 个,
-	// 弱规则的名字排在后面也进不了名额, 白扫一遍几 MB 的全文没有意义。
+	// The last two rules run only while the slots above are not full, just as before: if the strong
+	// rule already yielded 32, names from a weak rule sit behind them and cannot get a slot anyway,
+	// so scanning several MB of full text for nothing is pointless.
 	for i, re := range []*regexp.Regexp{getterCallRe, bracketKeyRe} {
 		if len(cands) >= maxMinedPerScript {
 			break
@@ -192,7 +221,8 @@ func MineParamNames(js string) []string {
 	}
 
 	cands = keepMinedCands(cands)
-	// 稳定排序: 规则弱的在后, 同一规则内分高的在前, 分相同的保持文件里的先后。
+	// A stable sort: the weaker rule goes last, within one rule the higher score comes first, and
+	// equal scores keep their order in the file.
 	sort.SliceStable(cands, func(i, j int) bool {
 		a, b := cands[i], cands[j]
 		if a.rule != b.rule {
@@ -202,19 +232,24 @@ func MineParamNames(js string) []string {
 	})
 	out := make([]string, len(cands))
 	for i, c := range cands {
-		// 名字是脚本全文的子串, 直接留着会把整份脚本 (几 MB) 一直钉在内存里 ——
-		// 而这些名字要跟着脚本缓存和页面记录活到扫描结束。拷贝出来只占几个字节。
+		// A name is a substring of the full script text, so keeping it as is would pin the whole
+		// script (several MB) in memory for good -- and these names have to live alongside the
+		// script cache and the page records until the scan ends. Copied out they take only a few
+		// bytes.
 		out[i] = strings.Clone(c.name)
 	}
 	return out
 }
 
-// keepMinedCands 决定留哪些候选: 按规则强弱和文件位置排好的前 maxMinedPerScript 个原样保留
-// (跟改动之前完全一样), 再从排在它们后面的候选里挑分数不低于 HighValueParamScore 的,
-// 按分数高低最多补 maxMinedExtraPerScript 个。
+// keepMinedCands decides which candidates are kept: the first maxMinedPerScript, ordered by rule
+// strength and position in the file, are kept as they are (exactly the same as before the change),
+// and then from the candidates behind them the ones scoring no lower than HighValueParamScore top
+// the list up by at most maxMinedExtraPerScript, highest score first.
 //
-// 入参必须已经是"规则强弱、再文件位置"的先后 (add 就是这么往里放的)。返回值保持这个先后:
-// 前 32 个在前, 补的名字按各自的原位置接在后面, 之后的稳定排序才能以位置作最后的依据。
+// The argument must already be in "rule strength, then position in the file" order (which is how
+// add puts them in). The return value keeps that order: the first 32 come first and the names
+// topping it up follow in their own original positions, so that the stable sort afterwards can use
+// position as its last tiebreaker.
 func keepMinedCands(cands []minedCand) []minedCand {
 	if len(cands) <= maxMinedPerScript {
 		return cands
@@ -226,7 +261,7 @@ func keepMinedCands(cands []minedCand) []minedCand {
 			tail = append(tail, i)
 		}
 	}
-	// 分数高的先补; 分数相同的稳定排序保持原位置的先后
+	// The higher score tops up first; for equal scores the stable sort keeps the original order of positions
 	sort.SliceStable(tail, func(a, b int) bool { return cands[tail[a]].score > cands[tail[b]].score })
 	if len(tail) > maxMinedExtraPerScript {
 		tail = tail[:maxMinedExtraPerScript]
@@ -238,19 +273,22 @@ func keepMinedCands(cands []minedCand) []minedCand {
 	return kept
 }
 
-// ParamNameScore 是 paramScore 的导出形式, 给 DOM 检测给全站参数名排序用。
+// ParamNameScore is the exported form of paramScore, for the DOM detection to rank the site-wide
+// parameter names with.
 func ParamNameScore(name string) int { return paramScore(name) }
 
-// HighValueParamScore 是"认得出的高价值参数名"的分数下限:
-// 达到它的是回显类 (q、search)、地址类 (url、redirect) 和模板类 (lang、tab) 名字,
-// 低于它的是站点自造、认不出来的名字。
+// HighValueParamScore is the lower bound of the score for a "recognised high-value parameter name":
+// at or above it are names of the reflection class (q, search), the URL class (url, redirect) and
+// the template class (lang, tab), and below it are the site's own invented names, the ones that
+// cannot be recognised.
 const HighValueParamScore = scoreTemplate
 
-// mergeRanked 把几份各自已经排好序的名单并成一份。
+// mergeRanked merges several lists, each already sorted, into one.
 //
-// 按名次轮流取: 每份的第 1 名先进, 然后是每份的第 2 名, 依此类推; 同名只留最靠前的一个。
-// 这样一个脚本再大也挤不掉别的脚本的头名 —— 直接首尾相接的话, 第二个脚本的
-// 第 1 名要排到第一个脚本的全部名字之后。
+// It takes turns by rank: the 1st of each list goes in first, then the 2nd of each, and so on; of
+// identical names only the earliest is kept. That way no script, however large, can squeeze out
+// another script's top name -- concatenated end to end, the 1st name of the second script would
+// land behind every name of the first.
 func mergeRanked(lists ...[]string) []string {
 	seen := map[string]bool{}
 	var out []string
@@ -272,47 +310,55 @@ func mergeRanked(lists ...[]string) []string {
 	}
 }
 
-// ScriptRefs 是一个页面上的脚本资源。
+// ScriptRefs holds the script resources on one page.
 type ScriptRefs struct {
-	Inline   []string // 内联脚本内容
-	External []string // 外部脚本的绝对地址
+	Inline   []string // inline script contents
+	External []string // absolute URLs of the external scripts
 }
 
-// 单个脚本的体积上限。单页脚本数和全站脚本数的配额见 scriptbudget.go。
+// The size cap for a single script. For the quotas on the number of scripts per page and
+// site-wide, see scriptbudget.go.
 const (
-	// 单个脚本的体积上限。
+	// The size cap for a single script.
 	//
-	// 这个值一开始设成 1MB, 结果一个真实站点的主 bundle 有 4MB, 整个被跳过,
-	// 里面的接口路径和参数名一个都没挖到。现代前端的打包产物普遍是几 MB,
-	// 上限定得太保守等于把最有价值的那个文件排除在外。
+	// This value was set to 1MB to begin with, and then a real site's main bundle turned out to be
+	// 4MB, was skipped whole, and not one of the API paths and parameter names inside it was
+	// mined. Modern front-end bundle artifacts are commonly several MB, so setting the cap too
+	// conservatively amounts to excluding the single most valuable file.
 	maxScriptBytes = 8 << 20
 )
 
-// mineScripts 从一个页面的脚本里挖出候选参数名。
+// mineScripts mines the candidate parameter names out of one page's scripts.
 //
-// 外部脚本按地址全局缓存。同一个站点的几十个页面通常引用同一批打包产物,
-// 不缓存的话光下载脚本就能把请求预算耗光。
-// ScriptMine 是从一个页面的脚本里读出的全部信息。
+// External scripts are cached globally by URL. Dozens of pages on the same site usually reference
+// the same batch of bundle artifacts, and without the cache downloading the scripts alone could
+// exhaust the request budget.
+// ScriptMine is everything read out of one page's scripts.
 type ScriptMine struct {
-	Params    []string        // 候选参数名
-	Paths     []string        // 站内路径
-	Endpoints []MinedEndpoint // 端点与其参数的对应关系
-	// Messages 是页面上装的 message 事件处理器。
+	Params    []string        // candidate parameter names
+	Paths     []string        // in-site paths
+	Endpoints []MinedEndpoint // the correspondence between endpoints and their parameters
+	// Messages are the message event handlers installed on the page.
 	//
-	// 它回答的是字符探针和污点追踪都答不上来的问题: 这个页面有没有跨窗口
-	// 通信的入口, 那个入口检不检查来源。不检查来源又落到危险接收点的,
-	// 是任何网页都能投数据进去的真入口。
+	// They answer the question that neither character probing nor taint tracking can: does this
+	// page have a cross-window communication entry point, and does that entry point check the
+	// origin. One that does not check the origin and also reaches a dangerous sink is a real entry
+	// point that any web page at all can post data into.
 	Messages []MessageHandler
-	// Gadgets 是脚本里"读了从没被赋值的属性, 而它流向危险接收点"的位置。
+	// Gadgets are the places in a script that "read a property that is never assigned, and that
+	// value flows into a dangerous sink".
 	//
-	// 这是原型链污染从原语变成任意代码执行的那一环。字节本来就在手里,
-	// 原先只从这些脚本里抽地址, 等于把最值钱的信息扔了。详见 jssink.go。
+	// This is the link in the chain that turns prototype pollution from a primitive into arbitrary
+	// code execution. The bytes were in hand all along; pulling nothing but URLs out of these
+	// scripts, as it used to, amounts to throwing away the most valuable information. See
+	// jssink.go for the detail.
 	Gadgets []GadgetRead
 }
 
 func (c *Crawler) mineScripts(ctx context.Context, base *url.URL, refs ScriptRefs) ScriptMine {
-	// 每个来源 (内联脚本、每个外部脚本、service worker) 的名单各自已经排好序,
-	// 最后按名次并成页面级的一份 (mergeRanked), 不再按 ASCII 重排。
+	// The list from each source (the inline scripts, each external script, the service worker) is
+	// already sorted on its own, and at the end they are merged by rank into one page-level list
+	// (mergeRanked), no longer re-sorted by ASCII.
 	var lists [][]string
 	add := func(names []string) {
 		if len(names) > 0 {
@@ -336,39 +382,44 @@ func (c *Crawler) mineScripts(ctx context.Context, base *url.URL, refs ScriptRef
 	var gadgets []GadgetRead
 	var swRefsExt []string
 	for _, raw := range refs.Inline {
-		// 页面里塞的初始状态是 JSON 转义过的, 不还原就一条地址都对不上。
+		// The initial state stuffed into the page is JSON-escaped; without unescaping it, not one
+		// URL matches.
 		js := unescapeIfJSON(raw)
 		add(MineParamNames(js))
 		endpoints = append(endpoints, MineEndpoints(js)...)
 		endpoints = append(endpoints, MineAbsEndpoints(js)...)
 		msgs = append(msgs, MineMessageHandlers(js)...)
 		gadgets = append(gadgets, MineGadgetReads(js)...)
-		// 内联脚本里也常常直接写着前端路由表。
+		// The front-end route table is also often written out directly in an inline script.
 		addPaths(MineRoutes(js))
 	}
 
 	fetched := 0
 	for _, src := range refs.External {
-		// 只数新抓的。命中缓存的脚本不消耗额度, 所以这道闸门挡的是
-		// "单个页面一次性吃光全局配额", 不是"这个页面只准看几个脚本"。
+		// Only newly fetched ones are counted. A script that hits the cache consumes no quota, so
+		// what this gate holds back is "a single page eating the whole global quota in one go",
+		// not "this page may only look at so many scripts".
 		if fetched >= maxNewScriptsPerPage || ctx.Err() != nil {
 			break
 		}
-		// 只抓同源脚本。CDN 上的第三方库既不在授权范围内, 也几乎不含业务参数。
+		// Only same-origin scripts are fetched. A third-party library on a CDN is neither within
+		// the authorised range nor likely to hold business parameters.
 		u, err := url.Parse(src)
-		if err != nil || !strings.EqualFold(u.Host, base.Host) { // 主机名不分大小写
+		if err != nil || !strings.EqualFold(u.Host, base.Host) { // the hostname is case-insensitive
 			continue
 		}
 		if !c.cfg.InScope(src) {
 			continue
 		}
 
-		// 缓存、额度、失败重试都按"去掉会话令牌之后的地址"记账, 取用的仍是第一次见到的写法。
+		// The cache, the quota and the failure retries are all booked against "the URL with the
+		// session token stripped", while what is fetched is still the spelling first seen.
 		//
-		// Tomcat 会把每个页面里 <script src> 都带上当次请求的会话号, 而 sitemap、归档这类
-		// 无令牌的入口每一个都会开一个新会话 —— 同一个脚本于是有几十种写法。
-		// 按原样记账的话, 每种写法各抓一遍、各占一个额度 (实测一个 40 页的站 60 个请求变成 249 个),
-		// 脚本内容却完全一样。
+		// Tomcat stamps every <script src> on every page with that request's session id, and
+		// token-free entries such as the sitemap and the archives each open a new session -- so one
+		// and the same script has dozens of spellings. Booked as they are, each spelling gets
+		// fetched once and takes one quota slot (measured on a 40-page site, 60 requests became
+		// 249) while the script contents are exactly identical.
 		key := sessionKey(src)
 
 		c.mu.Lock()
@@ -378,15 +429,17 @@ func (c *Crawler) mineScripts(ctx context.Context, base *url.URL, refs ScriptRef
 			add(cached)
 			continue
 		}
-		// 额度在这里申请, 也只在这里 —— 缓存命中已经提前返回了。
-		// 锁必须一直握到申请完, 否则并发抓取时两个页面会同时看到
-		// "还剩一个额度", 双双放行, 配额形同虚设。
+		// The quota is requested here, and only here -- a cache hit has already returned above.
+		// The lock must be held until the request is through, otherwise under concurrent crawling
+		// two pages would both see "one quota slot left" at the same time, both be let through,
+		// and the quota would count for nothing.
 		got := c.takeScriptSlot(key)
 		c.mu.Unlock()
 		if !got {
-			// 不 break: 继续走完这一页, 把剩下够得着的脚本如实记进
-			// "被额度挡掉"的名单。少发的请求是零, 换来的是一个准确的数字 ——
-			// 报"挡掉 1 个"和报"挡掉 40 个", 对使用者是完全不同的两件事。
+			// No break: carry on through this page and record the remaining reachable scripts
+			// faithfully in the "held back by the quota" list. The number of requests not sent is
+			// zero, and what it buys is an accurate figure -- reporting "1 held back" and
+			// reporting "40 held back" are two completely different things to the user.
 			continue
 		}
 
@@ -397,26 +450,32 @@ func (c *Crawler) mineScripts(ctx context.Context, base *url.URL, refs ScriptRef
 		if ok2 {
 			body := resp.Text()
 			names = MineParamNames(body)
-			// 顺手把脚本里的站内路径也挖出来。打包产物里常常藏着
-			// 页面上没有任何链接指向的入口, 只靠爬 a 标签永远到不了。
+			// While we are here, mine the in-site paths out of the script too. A bundle artifact
+			// often hides an entry point no link on the page points at, which crawling <a> tags
+			// alone would never reach.
 			addPaths(MinePaths(body))
-			// 更有价值的是端点和参数的对应关系: 应用自己的代码里写着
-			// 每个端点接受哪些参数, 照着读比猜准得多。
+			// More valuable still is the correspondence between endpoints and parameters: the
+			// application's own code states which parameters each endpoint accepts, and reading
+			// that off is far more accurate than guessing.
 			endpoints = append(endpoints, MineEndpoints(body)...)
-			// 完整写法的跨主机接口。jsPathRe 只认 / 开头的地址, 这一类原先整个看不见。
+			// Cross-host APIs in their full form. jsPathRe only recognises URLs starting with /, so
+			// this class used to be entirely invisible.
 			addPaths(MineAbsURLs(body))
 			endpoints = append(endpoints, MineAbsEndpoints(body)...)
-			// 注册调用多数在内联脚本里, 但框架把它封装进运行时的也不少
+			// The registration call is mostly in an inline script, but it is not rare for a
+			// framework to wrap it into its runtime
 			swRefsExt = append(swRefsExt, MineServiceWorkers(body)...)
-			// 外部脚本才是 message 处理器的主要藏身处 —— 实测 bns.example.com 上
-			// 那个 eval 就写在 milo.js 里, 页面本身干干净净。
+			// An external script is where message handlers mainly hide -- measured on
+			// bns.example.com, that eval was written in milo.js while the page itself was spotless.
 			msgs = append(msgs, MineMessageHandlers(body)...)
-			// 危险数据流。脚本已经下载回来了, 只抽地址等于把最值钱的信息扔了。
+			// Dangerous data flows. The script has already been downloaded, and pulling nothing but
+			// URLs out of it amounts to throwing away the most valuable information.
 			gadgets = append(gadgets, MineGadgetReads(body)...)
 
-			// 再往下一层: 还原 source map 拿到打包前的原文, 取回惰性分包。
-			// 压缩产物上正则能认出来的只是一部分, 而单页应用首页只加载入口
-			// 那一个分包, 其余路由和接口调用都在没被加载的分包里。
+			// One layer deeper: restore the source map to get the pre-bundling original, and fetch
+			// the lazy chunks back. What a regex can recognise in a minified artifact is only a
+			// part of it, and the home page of a single-page application loads only the one entry
+			// chunk, while the remaining routes and API calls sit in chunks that were never loaded.
 			deep := c.deepMine(ctx, src, body, 0)
 			names = mergeRanked(names, deep.Params)
 			addPaths(deep.Paths)
@@ -426,15 +485,17 @@ func (c *Crawler) mineScripts(ctx context.Context, base *url.URL, refs ScriptRef
 		if ok2 {
 			c.scriptMined[key] = names
 		} else {
-			// 抓失败时不能按"挖到了, 结果是空"来缓存。
+			// A failed fetch must not be cached as "mined it, the result was empty".
 			//
-			// 原来失败也照写缓存, 于是下一个页面查到 ok 为真、内容为空,
-			// 直接跳过 —— 一次超时就让整轮扫描对这个打包产物永久失明,
-			// 而且没有任何提示。脚本是端点的主要藏身处, 丢一个丢的是一整片视野。
+			// It used to write the cache on failure too, so the next page found ok true and the
+			// contents empty and skipped straight past -- one timeout blinded the whole scan round
+			// to this bundle artifact for good, and without any hint of it. Scripts are where
+			// endpoints mainly hide, and losing one loses a whole field of view.
 			//
-			// 但也不能无限重试: 一个始终打不开的脚本被几十个页面引用时,
-			// 每个页面都试一遍就是几十个白费的请求。所以给固定的重试次数,
-			// 用完了再落成"确实拿不到", 之后不再碰。
+			// But it must not retry without limit either: when a script that never opens is
+			// referenced by dozens of pages, trying it once per page is dozens of wasted requests.
+			// So there is a fixed retry count, and once it is used up the result settles as
+			// "genuinely cannot be fetched" and is not touched again.
 			c.noteScriptFailure(key)
 		}
 		c.mu.Unlock()
@@ -446,16 +507,17 @@ func (c *Crawler) mineScripts(ctx context.Context, base *url.URL, refs ScriptRef
 		js := unescapeIfJSON(raw)
 		addPaths(MinePaths(js))
 		addPaths(MineAbsURLs(js))
-		// 注册调用绝大多数写在内联脚本里
+		// The registration call is written in an inline script in the vast majority of cases
 		swRefs = append(swRefs, MineServiceWorkers(js)...)
 	}
 
 	swRefs = append(swRefs, swRefsExt...)
 
-	// service worker 的预缓存清单: 单页应用每一个页面的地址都在里面。
-	// 它既不在 <script src> 里, 又因为 .js 后缀会被当静态资源滤掉,
-	// 注册调用还多半写在不走深挖的内联脚本里 —— 三道门叠在一起,
-	// 原先一个字节都读不到。
+	// A service worker's precache manifest: the URL of every single page of a single-page
+	// application is in it. It is not in a <script src>, it gets filtered out as a static asset
+	// because of the .js suffix, and the registration call is mostly written in an inline script
+	// that deep-mining never visits -- three gates stacked on top of each other, and not one byte
+	// of it used to be read.
 	if len(swRefs) > 0 && ctx.Err() == nil {
 		sw := c.fetchServiceWorkers(ctx, base, swRefs)
 		add(sw.Params)
@@ -472,10 +534,13 @@ func (c *Crawler) mineScripts(ctx context.Context, base *url.URL, refs ScriptRef
 	}
 }
 
-// dedupeEndpoints 按路径归并, 合并同一端点在不同代码位置出现时各自带的参数。
+// dedupeEndpoints merges by path, joining the parameters that one and the same endpoint carries at
+// the different code positions where it appears.
 //
-// 归并的同时把路径和参数名拷贝一份: 它们是脚本全文的子串, 而端点会被登记成注入点
-// 活到扫描结束, 不拷贝的话每个有端点的脚本 (几百 KB 到几 MB) 都被一个参数名钉在内存里。
+// While merging it also copies the path and the parameter names: they are substrings of the full
+// script text, and an endpoint is registered as an injection point and lives until the scan ends,
+// so without the copy every script that has an endpoint (a few hundred KB to several MB) is pinned
+// in memory by one parameter name.
 func dedupeEndpoints(in []MinedEndpoint) []MinedEndpoint {
 	idx := map[string]int{}
 	var out []MinedEndpoint
@@ -496,16 +561,16 @@ func dedupeEndpoints(in []MinedEndpoint) []MinedEndpoint {
 	return out
 }
 
-// maxPathsPerScript 限制单个脚本挖出的路径数量。
+// maxPathsPerScript limits how many paths a single script can yield.
 const maxPathsPerScript = 60
 
-// MinePaths 从一段 JS 里挖出站内路径。
+// MinePaths mines the in-site paths out of a piece of JS.
 func MinePaths(js string) []string {
 	var out []string
 	seen := map[string]bool{}
 	for _, m := range jsPathRe.FindAllStringSubmatch(js, 600) {
 		p := m[1]
-		// 静态资源不是入口, 挖出来只会撑爆抓取队列
+		// A static asset is not an entry point; mining them would only burst the crawl queue
 		if hasStaticSuffix(p) || seen[p] {
 			continue
 		}
@@ -518,7 +583,7 @@ func MinePaths(js string) []string {
 	return out
 }
 
-// staticSuffixes 是不值得作为页面入口抓取的资源后缀。
+// staticSuffixes holds the asset suffixes not worth fetching as a page entry point.
 var staticSuffixes = []string{
 	".js", ".css", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico",
 	".woff", ".woff2", ".ttf", ".eot", ".mp4", ".webm", ".mp3", ".pdf", ".zip",
@@ -539,13 +604,13 @@ func hasStaticSuffix(p string) bool {
 	return false
 }
 
-// 运行期请求里值得跟进的资源类型。
-// 静态资源不是入口, 记录它们只会把抓取队列撑爆。
+// The resource types worth following up among the runtime requests.
+// A static asset is not an entry point; recording them would only burst the crawl queue.
 var usefulResourceTypes = map[string]bool{
 	"XHR":        true,
 	"Fetch":      true,
 	"Document":   true,
-	"Script":     false, // 脚本另有专门的挖掘流程
+	"Script":     false, // scripts have a dedicated mining path of their own
 	"Other":      true,
 	"WebSocket":  false,
 	"Stylesheet": false,
@@ -554,11 +619,12 @@ var usefulResourceTypes = map[string]bool{
 	"Media":      false,
 }
 
-// absorbRequests 把页面运行期间发出的请求转成可继续跟进的地址,
-// 同时为其中带查询参数的请求生成注入点。
+// absorbRequests turns the requests a page sent while running into URLs that can be followed up,
+// and at the same time generates injection points for those of them that carry query parameters.
 //
-// 这是最可靠的一类发现: 这些请求是应用自己发出来的, 端点真实存在,
-// 参数名和取值也都是业务本来就在用的, 不存在猜错或者凭空造出来的问题。
+// This is the most reliable class of finding: these requests were sent by the application itself,
+// so the endpoint really exists and the parameter names and values are the ones the business was
+// using all along; there is no question of guessing wrong or making something up out of thin air.
 func (c *Crawler) absorbRequests(reqs []RenderRequest) []string {
 	var out []string
 	for _, r := range reqs {
@@ -575,7 +641,8 @@ func (c *Crawler) absorbRequests(reqs []RenderRequest) []string {
 		if method == "" {
 			method = http.MethodGet
 		}
-		// 只跟进 GET。应用自己发的 POST 往往会改数据, 重放有副作用。
+		// Only GET is followed up. A POST the application sent itself often changes data, and
+		// replaying it has side effects.
 		if method != http.MethodGet {
 			continue
 		}
@@ -584,7 +651,7 @@ func (c *Crawler) absorbRequests(reqs []RenderRequest) []string {
 	return out
 }
 
-// shortenURL 截短 URL 用于日志单行显示。
+// shortenURL shortens a URL for single-line display in the log.
 func shortenURL(u string) string {
 	u = strings.TrimPrefix(strings.TrimPrefix(u, "https://"), "http://")
 	if len(u) <= 70 {
@@ -593,31 +660,36 @@ func shortenURL(u string) string {
 	return u[:40] + "..." + u[len(u)-25:]
 }
 
-// MinedEndpoint 是从脚本里读出的一个端点及其参数。
+// MinedEndpoint is one endpoint read out of a script together with its parameters.
 type MinedEndpoint struct {
 	Path   string
 	Params []string
 }
 
-// paramFragRe 匹配 URL 拼接中的参数片段, 形如 "&ark=" 或 "?id="。
+// paramFragRe matches a parameter fragment inside a URL being assembled, in the form "&ark=" or "?id=".
 var paramFragRe = regexp.MustCompile(`["'][?&]([A-Za-z_][A-Za-z0-9_.\-]{0,40})=`)
 
-// endpointParamWindow 是路径字面量之后用于关联参数的字符窗口。
+// endpointParamWindow is the character window after a path literal within which parameters are
+// associated with it.
 //
-// 前端拼 URL 通常是一串连续的 concat 或模板串, 路径和各个参数挨在一起。
-// 实测一个真实站点: 路径字面量和漏洞参数之间只隔 63 个字符。
-// 窗口定在几百字符, 既够覆盖一次完整的拼接, 又不会串到下一段代码。
+// When the front end assembles a URL it is usually a run of consecutive concat calls or a template
+// string, with the path and each parameter next to one another. Measured on one real site: only 63
+// characters separated the path literal from the vulnerable parameter. A window of a few hundred
+// characters is enough to cover one complete assembly and still will not run over into the next
+// piece of code.
 const endpointParamWindow = 400
 
-// MineEndpoints 从脚本里读出"端点 + 参数"的对应关系。
+// MineEndpoints reads the "endpoint + parameters" correspondence out of a script.
 //
-// 这和猜参数是两码事。应用自己的代码里写着这个端点接受哪些参数,
-// 照着读出来就是了。真实案例里的那段代码长这样:
+// This is a different matter from guessing parameters. The application's own code states which
+// parameters this endpoint accepts, and it is simply read off as written. In the real-world case
+// that piece of code looked like this:
 //
 //	"/in/imageReader.xhtml?id=" ... .concat(a ? "&ark=/ark:/".concat(a) : "")
 //
-// 路径和两个参数名写在同一次 URL 拼接里。只挖路径会漏掉参数,
-// 只挖参数又不知道它属于哪个端点, 两者必须一起读才有意义。
+// The path and both parameter names are written inside one and the same URL assembly. Mining the
+// path alone misses the parameters, and mining the parameters alone leaves it unknown which
+// endpoint they belong to; the two only mean anything read together.
 func MineEndpoints(js string) []MinedEndpoint {
 	locs := jsPathRe.FindAllStringSubmatchIndex(js, 600)
 	if len(locs) == 0 {
@@ -632,7 +704,7 @@ func MineEndpoints(js string) []MinedEndpoint {
 			continue
 		}
 
-		// 向后扫描一个窗口, 但不越过下一个路径字面量
+		// Scan forward over one window, but not past the next path literal
 		params = append(params, paramsInWindow(js, loc[1], windowEnd(js, loc[1], locs, k))...)
 
 		if len(params) == 0 {
@@ -646,7 +718,7 @@ func MineEndpoints(js string) []MinedEndpoint {
 	return out
 }
 
-// splitPathQuery 把 "/a/b?x=" 拆成路径和参数名。
+// splitPathQuery splits "/a/b?x=" into the path and the parameter names.
 func splitPathQuery(lit string) (string, []string) {
 	i := strings.IndexByte(lit, '?')
 	if i < 0 {
@@ -662,17 +734,20 @@ func splitPathQuery(lit string) (string, []string) {
 	return path, params
 }
 
-// queryNoise 是"绝不可能出现在查询串里"的名字。
+// queryNoise holds the names that "could never possibly appear in a query string".
 //
-// 和 jsNoise 分开是必要的, 不是洁癖。jsNoise 拦的是对象键访问里的
-// DOM 属性, 在那个场景下 target、value、type 确实全是噪声。
-// 但端点参数是从真实 URL 字面量的 ?name= 里读出来的 —— 写在查询串里的
-// target 就是 target, 而且正是开放重定向和 XSS 最常出现的参数名之一。
+// Keeping it separate from jsNoise is necessary, not fastidiousness. jsNoise holds back the DOM
+// properties in object key accesses, and in that setting target, value and type really are all
+// noise. But an endpoint parameter is read out of the ?name= of a real URL literal -- a target
+// written in a query string is just target, and it is in fact one of the parameter names that turns
+// up most often in open redirects and XSS.
 //
-// 两张表合成一张, 等于拿一边的噪声换另一边的漏报。实测 bing.html 上
-// "?a=1&amp;target=2" 这条, target 被当成 DOM 属性直接丢了。
+// Merging the two tables into one amounts to trading noise on one side for missed findings on the
+// other. Measured on bing.html: on the "?a=1&amp;target=2" entry, target was taken for a DOM
+// property and dropped outright.
 //
-// 所以这张表只留 JS 内部标识: 它们出现在查询串里没有任何意义。
+// So this table keeps only the JS internal identifiers: their appearing in a query string means
+// nothing at all.
 var queryNoise = map[string]bool{
 	"prototype": true, "constructor": true, "__proto__": true,
 	"innerhtml": true, "outerhtml": true, "textcontent": true,
@@ -680,15 +755,17 @@ var queryNoise = map[string]bool{
 	"nodetype": true, "nodename": true, "undefined": true,
 }
 
-// dedupeStrings 归并一组参数名, 顺带剥掉 HTML 实体前缀并剔除 JS 内部标识。
+// dedupeStrings merges a set of parameter names, stripping the HTML entity prefix and weeding out
+// the JS internal identifiers along the way.
 func dedupeStrings(in []string) []string {
 	seen := map[string]bool{}
 	var out []string
 	for _, s := range in {
-		// HTML 属性里的 &amp; 会让每个参数名都多顶一个 amp; 前缀。
-		// 实测 bing.html: 同一个地址被读成 resMode,amp;op_usm,amp;wid,...,
-		// 参数名全错, 探测发出去也白发。页面和脚本走的是同一条挖掘路径,
-		// 在这里统一剥掉最省事。
+		// An &amp; in an HTML attribute leaves every parameter name carrying an extra amp; prefix.
+		// Measured on bing.html: one and the same URL was read as
+		// resMode,amp;op_usm,amp;wid,..., every parameter name wrong, and the probes sent for
+		// nothing. Pages and scripts go down the same mining path, so stripping it in one place
+		// here is the simplest thing to do.
 		s = strings.TrimPrefix(s, "amp;")
 		if s == "" || seen[s] || queryNoise[strings.ToLower(s)] {
 			continue

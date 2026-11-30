@@ -11,24 +11,28 @@ import (
 	"time"
 )
 
-// defaultMemLimit 是进程内存的默认软上限。
+// defaultMemLimit is the default soft cap on process memory.
 //
-// Go 默认的回收策略 (GOGC=100) 是"堆涨到存活对象的两倍才回收", 而回收下来的
-// 内存又是惰性归还给操作系统的。扫大站点时存活集到几 GB 很正常, 翻倍再叠上
-// 归还延迟, 进程的提交内存能冲到几十 GB。
+// Go's default collection policy (GOGC=100) is "collect once the heap grows to twice the live set", and the
+// memory collected is then returned to the operating system lazily. When scanning a big site a live set of
+// several GB is perfectly normal; double that, add the return delay on top, and the process's committed memory
+// can shoot up to tens of GB.
 //
-// 在 Windows 上这笔账最后是记在硬盘上的: 提交内存超出物理内存的部分由页面
-// 文件兜底, 而页面文件只涨不缩。一次失控的长扫描就能永久占掉几十 GB 磁盘,
-// 同时把整机拖进换页颠簸 —— 症状正是"扫得越久越卡", 且不重启不会恢复。
+// On Windows that bill is finally paid out of the hard disk: the part of committed memory beyond physical
+// memory is backed by the page file, and the page file only grows, never shrinks. One runaway long scan can
+// permanently take tens of GB of disk, and at the same time drag the whole machine into paging thrash -- the
+// symptom being exactly "the longer it scans the slower it gets", and it does not recover without a reboot.
 //
-// 软上限让 GC 在逼近这条线时主动加大回收力度, 用一点 CPU 换住不再失控的内存。
-// 8 GiB 对本扫描器是宽裕的: 单个响应上限 8 MB, 正常扫描的存活集在百 MB 量级。
+// A soft cap makes the GC collect harder of its own accord as it approaches that line, trading a little CPU for
+// memory that no longer runs away. 8 GiB is generous for this scanner: a single response is capped at 8 MB, and
+// the live set of a normal scan is on the order of a hundred MB.
 const defaultMemLimit = 8 << 30 // 8 GiB
 
-// applyMemLimit 设置进程内存软上限, 返回实际生效的字节数, 0 表示不限。
+// applyMemLimit sets the soft cap on process memory and returns the number of bytes actually in effect, 0 means unlimited.
 //
-// 优先级: --mem-limit > 环境变量 GOMEMLIMIT > 默认值。GOMEMLIMIT 已经由
-// runtime 自己解析生效了, 使用者显式设过就不该被默认值悄悄覆盖掉。
+// Priority: --mem-limit > the GOMEMLIMIT environment variable > the default value. GOMEMLIMIT has already been
+// parsed and applied by the runtime itself, and once the user has set it explicitly it should not be quietly
+// overwritten by the default value.
 func applyMemLimit(flagValue string) (int64, error) {
 	if v := strings.TrimSpace(flagValue); v != "" {
 		n, err := parseSize(v)
@@ -38,7 +42,7 @@ func applyMemLimit(flagValue string) (int64, error) {
 		return setMemLimit(n), nil
 	}
 	if strings.TrimSpace(os.Getenv("GOMEMLIMIT")) != "" {
-		// runtime 已按环境变量设好了, 读回当前值原样报告即可。
+		// The runtime has already set it from the environment variable, so reading the current value back and reporting it as is will do.
 		if cur := debug.SetMemoryLimit(-1); cur != math.MaxInt64 {
 			return cur, nil
 		}
@@ -47,7 +51,7 @@ func applyMemLimit(flagValue string) (int64, error) {
 	return setMemLimit(defaultMemLimit), nil
 }
 
-// setMemLimit 落实上限, n <= 0 表示不限。
+// setMemLimit puts the cap into effect, n <= 0 means unlimited.
 func setMemLimit(n int64) int64 {
 	if n <= 0 {
 		debug.SetMemoryLimit(math.MaxInt64)
@@ -57,11 +61,11 @@ func setMemLimit(n int64) int64 {
 	return n
 }
 
-// parseSize 解析 "8GiB" / "8GB" / "8g" / "512m" / "0" / 纯字节数这几种写法。
+// parseSize parses the forms "8GiB" / "8GB" / "8g" / "512m" / "0" and a bare byte count.
 func parseSize(s string) (int64, error) {
 	up := strings.ToUpper(strings.TrimSpace(s))
 	if up == "" {
-		return 0, fmt.Errorf("不能为空")
+		return 0, fmt.Errorf("it cannot be empty")
 	}
 	up = strings.TrimSuffix(up, "IB")
 	up = strings.TrimSuffix(up, "B")
@@ -78,19 +82,19 @@ func parseSize(s string) (int64, error) {
 	}
 	n, err := strconv.ParseFloat(strings.TrimSpace(up), 64)
 	if err != nil {
-		return 0, fmt.Errorf("看不懂的大小写法, 可用 8GiB / 512m / 0")
+		return 0, fmt.Errorf("unintelligible size notation, 8GiB / 512m / 0 can be used")
 	}
 	if n < 0 {
-		return 0, fmt.Errorf("不能为负数")
+		return 0, fmt.Errorf("it cannot be negative")
 	}
 	return int64(n * float64(mult)), nil
 }
 
-// formatSize 把字节数写成便于阅读的形式。
+// formatSize writes a byte count in a form that is easy to read.
 func formatSize(n int64) string {
 	switch {
 	case n <= 0:
-		return "不限"
+		return "unlimited"
 	case n >= 1<<30:
 		return fmt.Sprintf("%g GiB", float64(n)/(1<<30))
 	case n >= 1<<20:
@@ -99,23 +103,24 @@ func formatSize(n int64) string {
 	return fmt.Sprintf("%d B", n)
 }
 
-// memWarnRatio 是触发提醒的占用比例。
+// memWarnRatio is the usage ratio that triggers the reminder.
 const memWarnRatio = 0.85
 
-// memWarnInterval 是两次提醒之间的最小间隔, 免得刷屏盖住扫描输出。
+// memWarnInterval is the minimum gap between two reminders, so they do not flood the screen and bury the scan output.
 const memWarnInterval = 5 * time.Minute
 
-// watchMemLimit 在存活堆逼近内存软上限时提醒使用者。
+// watchMemLimit reminds the user when the live heap approaches the soft memory cap.
 //
-// 软上限不会让扫描出错: 它不会让分配失败, 不会中断扫描, 更不会丢发现 ——
-// 只是让 GC 更卖力。但堆长期贴着上限时 GC 会占掉可观的 CPU, 表现出来就是
-// "扫描莫名变慢", 而使用者根本不会想到去关联一个自己从没设过的默认值。
+// The soft cap does not make the scan go wrong: it will not make an allocation fail, it will not interrupt the
+// scan, and it certainly will not lose findings -- it only makes the GC work harder. But when the heap sits
+// against the cap for a long time the GC takes a considerable amount of CPU, which shows up as "the scan got
+// mysteriously slower", and it would never occur to the user to connect that to a default value they never set.
 //
-// 静默的性能劣化比直接报错更难查。与其让它悄悄发生, 不如说出来,
-// 并且把下一步直接写在提示里。
+// A silent performance degradation is harder to track down than a plain error. Rather than letting it happen
+// quietly, better to say it out loud, and put the next step straight into the message.
 func watchMemLimit(limit int64) {
 	if limit <= 0 {
-		return // 不限就没什么可提醒的
+		return // unlimited leaves nothing to remind about
 	}
 	threshold := int64(float64(limit) * memWarnRatio)
 	go func() {
@@ -129,19 +134,20 @@ func watchMemLimit(limit int64) {
 			}
 			last = time.Now()
 			fmt.Fprintf(os.Stderr,
-				"\n提示: 内存占用 %s 已接近上限 %s。\n"+
-					"      扫描不会出错也不会漏报, 但 GC 会更频繁, 速度可能下降。\n"+
-					"      若这个目标确实需要更多内存, 用 --mem-limit 调高, 例如 --mem-limit 16GiB。\n\n",
+				"\nHint: memory use %s is already close to the cap %s.\n"+
+					"      The scan will not go wrong and will not miss findings, but the GC runs more often and the speed may drop.\n"+
+					"      If this target really does need more memory, raise it with --mem-limit, for example --mem-limit 16GiB.\n\n",
 				formatSize(used), formatSize(limit))
 		}
 	}()
 }
 
-// memoryInUse 返回 runtime 当前占着、尚未归还给操作系统的内存字节数。
+// memoryInUse returns the number of bytes of memory the runtime currently holds and has not yet returned to the operating system.
 //
-// 这是 GOMEMLIMIT 实际核算的口径: 映射的全部内存减去已归还的部分。
-// 不能用 /gc/heap/live:bytes —— 那只是上一轮 GC 标记的存活堆, 既漏掉了
-// 栈和 runtime 自身的开销, 又在第一次 GC 发生前恒为 0, 看门狗会静默失效。
+// This is the measure GOMEMLIMIT actually accounts against: all mapped memory minus the part already returned.
+// /gc/heap/live:bytes cannot be used -- that is only the live heap marked by the previous GC round, which both
+// leaves out the stacks and the runtime's own overhead and is constantly 0 before the first GC happens, so the
+// watchdog would silently stop working.
 func memoryInUse() int64 {
 	s := []metrics.Sample{
 		{Name: "/memory/classes/total:bytes"},

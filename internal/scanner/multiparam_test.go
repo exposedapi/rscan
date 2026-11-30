@@ -8,7 +8,8 @@ import (
 	"github.com/r1s1226/rscan/internal/model"
 )
 
-// sv 造一个只保留指定字符的落点, 用来模拟"被部分过滤"的回显。
+// sv builds a reflection site that keeps only the given characters, used to simulate a "partly
+// filtered" reflection.
 func sv(ctx model.Context, keep string) *detect.Survival {
 	s := &detect.Survival{
 		Context:  ctx,
@@ -23,61 +24,61 @@ func sv(ctx model.Context, keep string) *detect.Survival {
 	return s
 }
 
-// 并集的意义: 单独看都缺字符, 合起来才凑得齐。
+// The point of the union: taken on its own each one is missing characters, only together do they add up.
 func TestUnionCharSetJoinsSurvivors(t *testing.T) {
 	a := sv(model.CtxHTMLText, "<(){};=")
 	b := sv(model.CtxHTMLText, ">(){};=")
 
 	if a.Allows('>') || b.Allows('<') {
-		t.Fatal("构造有误: 两处应当各缺一个尖括号")
+		t.Fatal("the fixture is wrong: each of the two sites should be missing one angle bracket")
 	}
 	u := unionCharSet{a, b}
 	if !u.Allows('<', '>') {
-		t.Error("并集应当同时允许左右尖括号")
+		t.Error("the union should allow the left and the right angle bracket at the same time")
 	}
 	if u.Allows('~') {
-		t.Error("两处都没有的字符不该被并集放行")
+		t.Error("a character neither site has should not be let through by the union")
 	}
 }
 
-// 拆分点必须让前半段的字符全部由 a 送、后半段全部由 b 送。
+// The split point must leave every character of the first half to be carried by a and every character of the second half by b.
 func TestSplitPointRespectsEachSideFilter(t *testing.T) {
-	a := sv(model.CtxHTMLText, "<(){};=:-+&$* ,") // a 丢掉了 >
-	b := sv(model.CtxHTMLText, ">(){};=:-+&$* ,") // b 丢掉了 <
+	a := sv(model.CtxHTMLText, "<(){};=:-+&$* ,") // a dropped >
+	b := sv(model.CtxHTMLText, ">(){};=:-+&$* ,") // b dropped <
 	const p = "<svg onload=alert(1)>"
 
 	i := splitPoint(p, a, b)
 	if i <= 0 {
-		t.Fatalf("应当能拆分 %q", p)
+		t.Fatalf("%q should be splittable", p)
 	}
 	if !carries(p[:i], a) {
-		t.Errorf("前半段 %q 的字符不是都能从 a 送达", p[:i])
+		t.Errorf("not every character of the first half %q can be delivered through a", p[:i])
 	}
 	if !carries(p[i:], b) {
-		t.Errorf("后半段 %q 的字符不是都能从 b 送达", p[i:])
+		t.Errorf("not every character of the second half %q can be delivered through b", p[i:])
 	}
-	// 左尖括号只有 a 能送, 右尖括号只有 b 能送, 所以拆点必须落在两者之间
+	// only a can carry the left angle bracket and only b the right one, so the split point has to land between the two
 	if strings.Contains(p[i:], "<") || strings.Contains(p[:i], ">") {
-		t.Errorf("拆点 %d 把字符分错了边: %q | %q", i, p[:i], p[i:])
+		t.Errorf("split point %d put the characters on the wrong sides: %q | %q", i, p[:i], p[i:])
 	}
 }
 
-// 两边都送不出的字符, 整条载荷就拆不开, 不能硬报一个拆法。
+// With characters neither side can carry, the whole payload cannot be split, and a split must not be forced out regardless.
 func TestSplitPointGivesUpWhenImpossible(t *testing.T) {
 	a := sv(model.CtxHTMLText, "(){};=")
 	b := sv(model.CtxHTMLText, "(){};=")
 	if i := splitPoint("<svg onload=alert(1)>", a, b); i != 0 {
-		t.Errorf("两边都没有尖括号时不该给出拆分点, 得到 %d", i)
+		t.Errorf("no split point should be given when neither side has an angle bracket, got %d", i)
 	}
 }
 
-// 拆不开时要老实说, 而不是给一条打不通的载荷。
+// When it cannot be split, say so honestly instead of handing out a payload that does not go through.
 func TestSplitSuggestionsFallsBackHonestly(t *testing.T) {
 	a := sv(model.CtxHTMLText, "(){};=")
 	b := sv(model.CtxHTMLText, "(){};=")
 	out := splitSuggestions([]string{"<svg onload=alert(1)>"}, a, b, "x", "y")
-	if len(out) != 1 || !strings.Contains(out[0], "需自行") {
-		t.Errorf("拆不开时应当给出说明, 得到 %v", out)
+	if len(out) != 1 || !strings.Contains(out[0], "you must") {
+		t.Errorf("a note should be given when it cannot be split, got %v", out)
 	}
 }
 
@@ -86,14 +87,14 @@ func TestSplitSuggestionsNamesBothSides(t *testing.T) {
 	b := sv(model.CtxHTMLText, ">(){};=:-+&$* ,")
 	out := splitSuggestions([]string{"<svg onload=alert(1)>"}, a, b, "kw", "cat")
 	if len(out) == 0 {
-		t.Fatal("应当给出可用的拆分建议")
+		t.Fatal("a usable split suggestion should be given")
 	}
 	if !strings.Contains(out[0], "kw=") || !strings.Contains(out[0], "cat=") {
-		t.Errorf("建议里应当点名两个参数各放什么, 得到 %q", out[0])
+		t.Errorf("the suggestion should name what goes into each of the two parameters, got %q", out[0])
 	}
 }
 
-// 中间夹着标签的两处回显处在不同节点里, 拼不成一条载荷, 必须排除。
+// Two reflections with a tag in between sit in different nodes, they cannot be joined into one payload and must be excluded.
 func TestGapBetweenMeasuresRawText(t *testing.T) {
 	body := "<div>AAAA中间</div><hr>BBBB</div>"
 	a := comboHit{canary: "AAAA", offset: strings.Index(body, "AAAA")}
@@ -101,30 +102,30 @@ func TestGapBetweenMeasuresRawText(t *testing.T) {
 
 	gap := gapBetween(body, a, b)
 	if gap != "中间</div><hr>" {
-		t.Fatalf("夹着的原文是 %q", gap)
+		t.Fatalf("the raw text in between is %q", gap)
 	}
 	if !strings.ContainsAny(gap, "<>") {
-		t.Error("这段原文里有标签, 判定应当据此排除该组合")
+		t.Error("this stretch of raw text contains a tag, the verdict should exclude this combination on that basis")
 	}
 }
 
 func TestGapBetweenHandlesBadOffsets(t *testing.T) {
 	body := "hello"
-	// b 在 a 前面, 或偏移越界时不能 panic
+	// must not panic when b comes before a, or when an offset is out of range
 	a := comboHit{canary: "xx", offset: 4}
 	b := comboHit{canary: "yy", offset: 0}
 	if got := gapBetween(body, a, b); got != "" {
-		t.Errorf("次序颠倒时应当返回空串, 得到 %q", got)
+		t.Errorf("an empty string should be returned when the order is reversed, got %q", got)
 	}
 	a = comboHit{canary: "xx", offset: 99}
 	b = comboHit{canary: "yy", offset: 120}
 	if got := gapBetween(body, a, b); got != "" {
-		t.Errorf("偏移越界时应当返回空串, 得到 %q", got)
+		t.Errorf("an empty string should be returned when the offset is out of range, got %q", got)
 	}
 }
 
-// 只有能在同一个请求里同时赋值的位置才谈得上组合;
-// 已经能单独打通的也不该再进组合轮, 否则会和逐参数那轮重复报。
+// Only positions that can be assigned at the same time within one request can be combined at all;
+// one that already goes through on its own should not enter the combo round either, otherwise it is reported twice along with the per-parameter round.
 func TestGroupForComboFiltersCandidates(t *testing.T) {
 	base := &model.Request{Method: "GET", URL: "https://a.com/s"}
 	mk := func(loc model.ParamLocation, name string) *model.InjectionPoint {
@@ -143,19 +144,19 @@ func TestGroupForComboFiltersCandidates(t *testing.T) {
 
 	groups := s.groupForCombo([]*model.InjectionPoint{pa, pb, feasible, pathPt, noRecon})
 	if len(groups) != 1 {
-		t.Fatalf("应当只归出 1 组, 得到 %d 组", len(groups))
+		t.Fatalf("only 1 group should be formed, got %d groups", len(groups))
 	}
 	if len(groups[0]) != 2 {
-		t.Fatalf("组里应当只有 a 和 b 两个参数, 得到 %d 个", len(groups[0]))
+		t.Fatalf("the group should hold only the two parameters a and b, got %d", len(groups[0]))
 	}
 	for _, p := range groups[0] {
 		if p.Name != "a" && p.Name != "b" {
-			t.Errorf("不该入选的参数进了组: %s", p.Name)
+			t.Errorf("a parameter that should not have been selected entered the group: %s", p.Name)
 		}
 	}
 }
 
-// 单个参数凑不成组合。
+// A single parameter cannot make up a combination.
 func TestGroupForComboNeedsTwo(t *testing.T) {
 	base := &model.Request{Method: "GET", URL: "https://a.com/s"}
 	p := &model.InjectionPoint{Base: base, Location: model.LocQuery, Name: "only"}
@@ -163,6 +164,6 @@ func TestGroupForComboNeedsTwo(t *testing.T) {
 		p.ID(): {sv: sv(model.CtxHTMLText, "<"), feasible: false},
 	}}
 	if got := s.groupForCombo([]*model.InjectionPoint{p}); len(got) != 0 {
-		t.Errorf("只有一个参数时不该归出组, 得到 %d 组", len(got))
+		t.Errorf("no group should be formed when there is only one parameter, got %d groups", len(got))
 	}
 }

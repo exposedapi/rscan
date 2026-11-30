@@ -14,23 +14,24 @@ import (
 	"github.com/r1s1226/rscan/internal/report"
 )
 
-// 每主机页数以前写死在 buildScanConfig 里 (200), 现在界面能传。
-// 默认值必须一点没变: 不传、传 0、传负数都得是原来的 200 —— 老客户端和 API 调用方不该受影响。
+// Pages per host used to be hard-coded in buildScanConfig (200); the UI can pass it now.
+// The default must not have changed one bit: not passing it, passing 0 and passing a negative number
+// all have to be the original 200 -- old clients and API callers should not be affected.
 func TestPagesPerHostDefaultUnchanged(t *testing.T) {
 	for name, req := range map[string]ScanRequest{
-		"缺省": {Target: "example.com"},
-		"零":  {Target: "example.com", PagesPerHost: 0},
-		"负数": {Target: "example.com", PagesPerHost: -5},
+		"default":  {Target: "example.com"},
+		"zero":     {Target: "example.com", PagesPerHost: 0},
+		"negative": {Target: "example.com", PagesPerHost: -5},
 	} {
 		_, opts, err := buildScanConfig(req)
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
 		if opts.PagesPerHost != 200 {
-			t.Errorf("%s: 每主机页数应保持默认 200, 实际 %d", name, opts.PagesPerHost)
+			t.Errorf("%s: Pages per host should stay at the default 200, got %d", name, opts.PagesPerHost)
 		}
 		if opts.MaxHosts != 40 {
-			t.Errorf("%s: 最多主机数应保持默认 40, 实际 %d", name, opts.MaxHosts)
+			t.Errorf("%s: max hosts should stay at the default 40, got %d", name, opts.MaxHosts)
 		}
 	}
 }
@@ -41,17 +42,18 @@ func TestPagesPerHostOverride(t *testing.T) {
 		t.Fatal(err)
 	}
 	if opts.PagesPerHost != 800 {
-		t.Errorf("传 800 应当生效, 实际 %d", opts.PagesPerHost)
+		t.Errorf("passing 800 should take effect, got %d", opts.PagesPerHost)
 	}
 	if opts.MaxHosts != 40 {
-		t.Errorf("最多主机数暂不开放, 应保持 40, 实际 %d", opts.MaxHosts)
+		t.Errorf("max hosts is not exposed yet and should stay 40, got %d", opts.MaxHosts)
 	}
 }
 
-// 留档记的是引擎实际采用的值, 不是请求里的原样。
+// The record notes the values the engine actually adopted, not the request verbatim.
 //
-// 界面发来 0 或负数时引擎会悄悄改回默认值; 留档照抄请求的话,
-// 历史里会写着"并发 -3"而实际跑的是 10, 事后没法还原这次扫描是怎么配的。
+// When the UI sends 0 or a negative number the engine quietly puts the default back; if the record
+// copied the request verbatim, the history would say "concurrency -3" while what actually ran was
+// 10, and afterwards there would be no way to reconstruct how this scan was configured.
 func TestEffectiveRequestRecordsWhatEngineUsed(t *testing.T) {
 	req := ScanRequest{
 		Target: "example.com", Depth: -1, MaxPages: 0, MaxRequests: -9,
@@ -67,23 +69,24 @@ func TestEffectiveRequestRecordsWhatEngineUsed(t *testing.T) {
 	if got.Depth != def.MaxDepth || got.MaxPages != def.MaxPages ||
 		got.MaxRequests != def.MaxRequests || got.Concurrency != def.Concurrency ||
 		got.Rate != def.RateLimit || got.PagesPerHost != 200 {
-		t.Errorf("非法输入应当记成引擎实际用的默认值, 实际 %+v", got)
+		t.Errorf("an invalid input should be recorded as the default the engine actually used, got %+v", got)
 	}
-	// 不属于"数值参数"的字段原样保留。
+	// Fields that are not "numeric parameters" are kept as they are.
 	if got.Target != "example.com" || got.Cookie != "a=b" || !got.Wildcard {
-		t.Errorf("目标、cookie、开关不该被改: %+v", got)
+		t.Errorf("target, cookie and the switches should not be changed: %+v", got)
 	}
 
-	// 合法输入原样留档。
+	// A valid input is recorded as it is.
 	ok := ScanRequest{Target: "example.com", Depth: 7, MaxPages: 20000, MaxRequests: 180000,
 		Rate: 12.5, Concurrency: 6, PagesPerHost: 800}
 	cfg2, opts2, _ := buildScanConfig(ok)
 	if g := effectiveRequest(ok, cfg2, opts2); g != ok {
-		t.Errorf("合法输入应当原样留档:\n想要 %+v\n实际 %+v", ok, g)
+		t.Errorf("a valid input should be recorded as it is:\nwant %+v\ngot  %+v", ok, g)
 	}
 }
 
-// 老历史文件里没有 pagesPerHost / capHits, 读进来不能出错, 且是零值。
+// An old history file has no pagesPerHost / capHits; loading it must not error, and they must be
+// zero values.
 func TestOldHistoryStillLoads(t *testing.T) {
 	old := `{"id":"x","target":"a.com","state":"done","started":"2026-09-22T19:04:00Z",
 	  "findings":[],"opts":{"target":"a.com","depth":3,"maxPages":5000,"maxRequests":60000,
@@ -94,36 +97,37 @@ func TestOldHistoryStillLoads(t *testing.T) {
 	  "blocked_requests":0,"by_severity":{},"by_kind":{},"by_confidence":{}}}`
 	var s Scan
 	if err := json.Unmarshal([]byte(old), &s); err != nil {
-		t.Fatalf("老记录读不进来: %v", err)
+		t.Fatalf("old record would not load: %v", err)
 	}
 	if s.Opts.PagesPerHost != 0 || len(s.CapHits) != 0 || s.Summary == nil || s.Summary.Coverage != nil {
-		t.Errorf("老记录里没有的字段应当是零值: opts=%+v capHits=%v summary=%+v", s.Opts, s.CapHits, s.Summary)
+		t.Errorf("a field an old record does not have should be the zero value: opts=%+v capHits=%v summary=%+v", s.Opts, s.CapHits, s.Summary)
 	}
 }
 
-// scanSink 要满足 engine.CapNotifier, 撞顶通知才收得到; 同一种只记一次。
+// scanSink has to satisfy engine.CapNotifier, or the cap-hit notification never arrives; the same
+// kind is recorded only once.
 func TestScanSinkCapHit(t *testing.T) {
 	var sink any = &scanSink{s: &Scan{subs: map[chan Event]struct{}{}, maxKeep: 100}}
 	n, ok := sink.(engine.CapNotifier)
 	if !ok {
-		t.Fatal("scanSink 没实现 engine.CapNotifier, 界面永远收不到撞顶通知")
+		t.Fatal("scanSink does not implement engine.CapNotifier, the UI will never receive a cap-hit notification")
 	}
 	k := sink.(*scanSink)
 
 	n.CapHit(engine.CapPages)
-	n.CapHit(engine.CapPages) // 重复
+	n.CapHit(engine.CapPages) // duplicate
 	n.CapHit(engine.CapBudget)
 
 	snap := k.s.Snapshot()
 	if len(snap.CapHits) != 2 || snap.CapHits[0] != "pages" || snap.CapHits[1] != "budget" {
-		t.Errorf("撞顶记录应当去重并保持顺序, 实际 %v", snap.CapHits)
+		t.Errorf("the cap-hit record should be deduplicated and keep its order, got %v", snap.CapHits)
 	}
-	// 快照是副本: 改它不该影响原记录。
+	// The snapshot is a copy: changing it should not affect the original record.
 	snap.CapHits[0] = "x"
 	if k.s.CapHits[0] != "pages" {
-		t.Error("Snapshot 的 CapHits 应当是副本")
+		t.Error("Snapshot's CapHits should be a copy")
 	}
-	// 每一次新撞顶都推一条 cap 事件, 重复的不推。
+	// Every new cap hit pushes one cap event; a duplicate pushes none.
 	caps := 0
 	for _, ev := range k.s.Events() {
 		if ev.Kind == "cap" {
@@ -131,11 +135,12 @@ func TestScanSinkCapHit(t *testing.T) {
 		}
 	}
 	if caps != 2 {
-		t.Errorf("应当推 2 条 cap 事件, 实际 %d", caps)
+		t.Errorf("should push 2 cap events, got %d", caps)
 	}
 }
 
-// 引擎里的种类常量和界面 (app.js) 认的字符串必须一致, 改一处忘另一处界面就静默失效。
+// The kind constants in the engine and the strings the UI (app.js) recognises have to be identical;
+// change one and forget the other and the UI silently stops working.
 func TestCapKindsMatchUI(t *testing.T) {
 	b, err := os.ReadFile("ui/app.js")
 	if err != nil {
@@ -144,13 +149,14 @@ func TestCapKindsMatchUI(t *testing.T) {
 	src := string(b)
 	for _, kind := range []string{engine.CapPages, engine.CapHost, engine.CapBudget} {
 		if !strings.Contains(src, "caps.has('"+kind+"')") {
-			t.Errorf("app.js 没有处理撞顶种类 %q", kind)
+			t.Errorf("app.js does not handle cap kind %q", kind)
 		}
 	}
 }
 
-// 界面里用到的每一条文案两种语言都得有: 缺一条就会在那种语言下直接显示成键名。
-func TestI18nKeysUsedByUIExistInBothLanguages(t *testing.T) {
+// Every piece of copy used in the UI has to be in the dictionary: one missing and it is displayed as
+// the raw key name.
+func TestI18nKeysUsedByUIExist(t *testing.T) {
 	appB, err := os.ReadFile("ui/app.js")
 	if err != nil {
 		t.Fatal(err)
@@ -160,55 +166,54 @@ func TestI18nKeysUsedByUIExistInBothLanguages(t *testing.T) {
 		t.Fatal(err)
 	}
 	dict := string(dictB)
-	zhAt := strings.Index(dict, "  zh: {")
 	enAt := strings.Index(dict, "  en: {")
-	if zhAt < 0 || enAt < 0 || enAt < zhAt {
-		t.Fatal("i18n.js 里找不到 zh / en 两个词典")
+	if enAt < 0 {
+		t.Fatal("cannot find the en dictionary in i18n.js")
 	}
-	zh, en := dict[zhAt:enAt], dict[enAt:]
+	en := dict[enAt:]
 
 	keys := map[string]bool{}
-	// t('key') / t('key', ...) 直接调用; t('nav_' + x) 这种拼出来的不在此列
+	// t('key') / t('key', ...) called directly; ones built up like t('nav_' + x) are not in this list
 	for _, m := range regexp.MustCompile(`\bt\('([a-z][a-z0-9_]*)'\s*[,)]`).FindAllStringSubmatch(string(appB), -1) {
 		keys[m[1]] = true
 	}
-	// ADV_LABEL / FLAG_LABEL 里登记的键, 是 t(ADV_LABEL[k]) 间接调用的
+	// the keys registered in ADV_LABEL / FLAG_LABEL, called indirectly as t(ADV_LABEL[k])
 	for _, m := range regexp.MustCompile(`:\s*'((?:f|opt)_[a-z0-9_]+)'`).FindAllStringSubmatch(string(appB), -1) {
 		keys[m[1]] = true
 	}
 	if len(keys) < 30 {
-		t.Fatalf("只解析出 %d 个键, 解析规则多半失效了", len(keys))
+		t.Fatalf("only %d keys were parsed out, the parsing rule has most likely stopped working", len(keys))
 	}
 	for k := range keys {
 		re := regexp.MustCompile(`\b` + regexp.QuoteMeta(k) + `\s*:`)
-		if !re.MatchString(zh) {
-			t.Errorf("中文词典缺 %q", k)
-		}
 		if !re.MatchString(en) {
-			t.Errorf("英文词典缺 %q", k)
+			t.Errorf("the dictionary is missing %q", k)
 		}
 	}
 }
 
-// 目标写成 *.example.com 时不勾"通配符"也是通配符模式, 留档要记生效的模式。
+// A target written as *.example.com is wildcard mode even without the "wildcard" box ticked; the
+// record has to note the mode that took effect.
 func TestEffectiveRequestRecordsWildcardMode(t *testing.T) {
-	req := ScanRequest{Target: "*.example.com"} // 没勾选项
+	req := ScanRequest{Target: "*.example.com"} // no box ticked
 	cfg, opts, err := buildScanConfig(req)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got := effectiveRequest(req, cfg, opts); !got.Wildcard {
-		t.Error("*. 开头的目标是通配符扫描, 留档却记成了 false")
+		t.Error("a target starting with *. is a wildcard scan, but the record noted it as false")
 	}
 	plain := ScanRequest{Target: "example.com"}
 	cfg2, opts2, _ := buildScanConfig(plain)
 	if got := effectiveRequest(plain, cfg2, opts2); got.Wildcard {
-		t.Error("普通目标不该被记成通配符")
+		t.Error("a plain target should not be recorded as wildcard")
 	}
 }
 
-// 网页版留档靠"有没有 coverage 这一项"分辨"确实没被截断"和"老记录"。
-// 引擎没被截断时不写它 (命令行 JSON 不变), 所以收尾时要补一个全零的。
+// A record in the web version tells "genuinely not truncated" from an "old record" by whether there
+// is a coverage item.
+// The engine does not write it when nothing was truncated (the command-line JSON is unchanged), so
+// an all-zero one is filled in when finishing up.
 func TestFinishMarksCoverageTracked(t *testing.T) {
 	newScan := func() *Scan {
 		return &Scan{subs: map[chan Event]struct{}{}, maxKeep: 100}
@@ -218,10 +223,10 @@ func TestFinishMarksCoverageTracked(t *testing.T) {
 	res := &engine.Result{Report: report.Build(nil, time.Now(), nil, report.Summary{Pages: 3})}
 	s.finish(res, nil, false)
 	if s.Summary == nil || s.Summary.Coverage == nil {
-		t.Fatal("没被截断的扫描收尾后应当带一个全零的 coverage")
+		t.Fatal("a scan that was not truncated should carry an all-zero coverage after finishing up")
 	}
 	if s.Summary.Coverage.Any() {
-		t.Errorf("补出来的应当是全零: %+v", s.Summary.Coverage)
+		t.Errorf("the one filled in should be all zero: %+v", s.Summary.Coverage)
 	}
 
 	s2 := newScan()
@@ -229,15 +234,17 @@ func TestFinishMarksCoverageTracked(t *testing.T) {
 		report.Summary{Coverage: &report.Coverage{PagesCapped: 9}})}
 	s2.finish(res2, nil, false)
 	if s2.Summary.Coverage.PagesCapped != 9 {
-		t.Errorf("引擎给出的覆盖情况不该被覆盖: %+v", s2.Summary.Coverage)
+		t.Errorf("the coverage the engine gave should not be overwritten: %+v", s2.Summary.Coverage)
 	}
 }
 
-// 事件广播和订阅者取消 / 扫描收尾会同时发生。
+// Event broadcasting and a subscriber cancelling / a scan finishing up happen at the same time.
 //
-// 原来 emit 先解锁再往订阅通道发送, 而取消和收尾是在锁里 close 那个通道的 ——
-// 一旦撞上就是 "send on closed channel", 在协程里不可恢复, 整个服务进程
-// (连同别的长扫描) 一起挂掉。这条测试在原来的写法下几秒内必 panic。
+// emit used to unlock first and then send to the subscription channel, while cancelling and
+// finishing up close that channel inside the lock -- once they collide it is a
+// "send on closed channel", which is unrecoverable inside a goroutine and takes the whole service
+// process (along with the other long scans) down with it. Under the old code this test panics
+// within seconds.
 func TestEmitAndUnsubscribeDoNotRace(t *testing.T) {
 	s := &Scan{subs: map[chan Event]struct{}{}, maxKeep: 50}
 	stop := make(chan struct{})

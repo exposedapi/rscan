@@ -9,7 +9,8 @@ import (
 	"github.com/r1s1226/rscan/internal/scanner"
 )
 
-// capDOMTargets 的判据: 0 表示不限, 正数表示截断, 截断时必须说明。
+// The criteria of capDOMTargets: 0 means unlimited, a positive number means truncate, and a
+// truncation must be explained.
 func TestCapDOMTargets(t *testing.T) {
 	mk := func(n int) []scanner.DOMTarget {
 		out := make([]scanner.DOMTarget, n)
@@ -19,41 +20,42 @@ func TestCapDOMTargets(t *testing.T) {
 		return out
 	}
 
-	// 0 与负数都表示不限 —— 后者是防御性的: 万一有人算出负数,
-	// 不该把目标整片清空。
+	// Both 0 and a negative number mean unlimited -- the latter is defensive: should anyone ever
+	// compute a negative number, the whole set of targets must not be wiped out.
 	for _, cap := range []int{0, -1} {
 		if got := capDOMTargets(mk(50), cap, quietSink{}); len(got) != 50 {
-			t.Errorf("上限 %d 应当不限, 得到 %d 个", cap, len(got))
+			t.Errorf("a cap of %d should be unlimited, got %d", cap, len(got))
 		}
 	}
 
-	// 刚好等于上限时不该截断。
+	// Exactly equal to the cap should not truncate.
 	if got := capDOMTargets(mk(10), 10, quietSink{}); len(got) != 10 {
-		t.Errorf("刚好等于上限时不该截断, 得到 %d", len(got))
+		t.Errorf("exactly equal to the cap should not truncate, got %d", len(got))
 	}
 
-	// 超了要截, 并且把"少测了多少"在日志里说清楚。
+	// Going over must truncate, and must make "how many were left untested" clear in the log.
 	sink := &captureSink{}
 	got := capDOMTargets(mk(3685), 300, sink)
 	if len(got) != 300 {
-		t.Fatalf("应当截到 300 个, 得到 %d", len(got))
+		t.Fatalf("should truncate to 300, got %d", len(got))
 	}
-	// 从头取: 前面的目标是爬虫先找到的, 优先级更高。
+	// Taken from the front: the earlier targets are the ones the crawler found first, so they have
+	// the higher priority.
 	if got[0].URL != "http://x/0" || got[299].URL != "http://x/299" {
-		t.Errorf("截断应当从头取: 首=%s 末=%s", got[0].URL, got[299].URL)
+		t.Errorf("truncation should take from the front: first=%s last=%s", got[0].URL, got[299].URL)
 	}
 	joined := strings.Join(sink.logs, "\n")
 	if len(sink.logs) == 0 {
-		t.Fatal("截断时必须在日志里说明 —— 不说的话使用者会以为没测到的部分没问题")
+		t.Fatal("a truncation must be explained in the log -- without it the user will think the untested part has no problem")
 	}
-	for _, want := range []string{"3685", "300", "3385", "不是没有问题"} {
+	for _, want := range []string{"3685", "300", "3385", "not that there is no problem"} {
 		if !strings.Contains(joined, want) {
-			t.Errorf("截断说明里应当提到 %q, 实际日志:\n%s", want, joined)
+			t.Errorf("the truncation note should mention %q, actual log:\n%s", want, joined)
 		}
 	}
 }
 
-// captureSink 只把日志收起来。
+// captureSink only collects the log.
 type captureSink struct{ logs []string }
 
 func (c *captureSink) Log(format string, args ...any) {
@@ -64,7 +66,7 @@ func (c *captureSink) CrawlProgress(int, int, string, string) {}
 func (c *captureSink) ScanProgress(scanner.Event)             {}
 func (c *captureSink) Finding(*model.Finding, int)            {}
 
-// quietSink 什么都不做。
+// quietSink does nothing at all.
 type quietSink struct{}
 
 func (quietSink) Log(string, ...any)                     {}

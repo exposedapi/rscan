@@ -37,18 +37,21 @@ jobs:
       - name: go build
         run: go build ./...
 
-      # -short 跳过需要真开 Chrome 的端到端用例。
-      # 完整跑法见 README: go test ./... -timeout 40m
+      # -short skips the end-to-end cases that need a real Chrome to be opened.
+      # For the full way to run them see the README: go test ./... -timeout 40m
       - name: go test -short
         run: go test ./... -short -timeout 20m
 
-      # lowprio 这组测试要求子进程以 NORMAL 优先级起步, 而这个前提随环境变:
-      # 不满足时 startPing 会把整组跳过 (见 lowprio_windows_test.go 里的说明)。
-      # 跳过在非 verbose 的输出里是隐形的, 于是上面那一步的"绿"分不清
-      # "测过了"和"根本没测到" —— 这正是这几条路径之前在 runner 上红了两轮
-      # 却看不出所以然的原因。单独 verbose 跑一遍, 让它在日志里留痕。
+      # The lowprio group of tests requires the subprocess to start at NORMAL priority, and that
+      # precondition varies with the environment: when it is not met, startPing skips the whole
+      # group (see the note in lowprio_windows_test.go).
+      # A skip is invisible in non-verbose output, so the "green" of the step above cannot tell
+      # "it was tested" apart from "it was never tested at all" -- which is exactly the reason
+      # these few paths went red twice on the runner earlier and nobody could see why. Run it
+      # once on its own in verbose mode, so that it leaves a trace in the log.
       #
-      # -count=1 不能省: 上一步刚跑过, 不禁用缓存的话这里只会打印 (cached)。
-      - name: go test -v (lowprio 跑了还是跳过)
+      # -count=1 cannot be left out: the step above has just run it, and without disabling the
+      # cache this one would only print (cached).
+      - name: go test -v (lowprio ran or was skipped)
         if: matrix.os == 'windows-latest'
         run: go test ./internal/verify -short -count=1 -v -run TestOverlapLowPriority

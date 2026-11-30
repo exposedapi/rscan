@@ -5,16 +5,17 @@ import (
 	"testing"
 )
 
-// 拿真实脚本验一遍。跑不到文件就跳过, 不让它成为 CI 的硬依赖。
+// Verify once against a real script. Skip if the file cannot be read, so it does not become a
+// hard CI dependency.
 func TestMineRealMiloJS(t *testing.T) {
 	b, err := os.ReadFile(os.Getenv("RSCAN_REAL_JS"))
 	if err != nil {
-		t.Skip("没给 RSCAN_REAL_JS, 跳过")
+		t.Skip("RSCAN_REAL_JS not given, skipping")
 	}
 	hs := MineMessageHandlers(string(b))
-	t.Logf("挖出 %d 个 message 处理器", len(hs))
+	t.Logf("mined %d message handlers", len(hs))
 	for i, h := range hs {
-		t.Logf("  #%d 检查来源=%v  接收点=%v  字段=%v  风险线索=%v",
+		t.Logf("  #%d checks origin=%v  sinks=%v  fields=%v  risk hints=%v",
 			i+1, h.ChecksOrigin, h.Sinks, h.Fields, h.Risky())
 	}
 }

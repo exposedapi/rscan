@@ -12,30 +12,30 @@ func TestSourceMapURL(t *testing.T) {
 		js   string
 		want string
 	}{
-		{"现行写法", "var a=1;\n//# sourceMappingURL=app.js.map", "app.js.map"},
-		{"旧版写法", "var a=1;\n//@ sourceMappingURL=app.js.map", "app.js.map"},
-		{"块注释写法", "var a=1;\n/*# sourceMappingURL=/static/a.map */", "/static/a.map"},
-		{"内联的不必再请求", "var a=1;\n//# sourceMappingURL=data:application/json;base64,eyJ2IjozfQ==", ""},
-		{"没有声明", "var a=1;", ""},
+		{"current form", "var a=1;\n//# sourceMappingURL=app.js.map", "app.js.map"},
+		{"old form", "var a=1;\n//@ sourceMappingURL=app.js.map", "app.js.map"},
+		{"block comment form", "var a=1;\n/*# sourceMappingURL=/static/a.map */", "/static/a.map"},
+		{"an inline one needs no further request", "var a=1;\n//# sourceMappingURL=data:application/json;base64,eyJ2IjozfQ==", ""},
+		{"no declaration", "var a=1;", ""},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			if got := SourceMapURL(c.js); got != c.want {
-				t.Errorf("得到 %q, 期望 %q", got, c.want)
+				t.Errorf("got %q, want %q", got, c.want)
 			}
 		})
 	}
 }
 
-// 声明按规范写在文件末尾。只扫尾部既是为了快, 也是为了不撞上
-// 代码里恰好含有这个字样的字符串常量。
+// By the spec the declaration is written at the end of the file. Scanning only the tail is both for speed and so as
+// not to run into a string constant in the code that happens to contain this wording.
 func TestSourceMapURLOnlyLooksAtTail(t *testing.T) {
 	js := `var s="//# sourceMappingURL=fake.map";` + strings.Repeat("x", 9000)
 	if got := SourceMapURL(js); got != "" {
-		t.Errorf("正文里的假声明不该被采纳, 得到 %q", got)
+		t.Errorf("a fake declaration in the body should not be adopted, got %q", got)
 	}
 	if got := SourceMapURL(js + "\n//# sourceMappingURL=real.map"); got != "real.map" {
-		t.Errorf("尾部的真声明应当被采纳, 得到 %q", got)
+		t.Errorf("the real declaration at the tail should be adopted, got %q", got)
 	}
 }
 
@@ -45,32 +45,32 @@ func TestMineSourceMapReturnsOriginalSource(t *testing.T) {
 		"sourcesContent":["const q = new URLSearchParams(location.search); const keyword = q.get('kw')","","const tab = q.get('tab')"]}`)
 	sources, content := MineSourceMap(raw)
 	if len(sources) != 2 {
-		t.Fatalf("源文件路径取到 %d 条", len(sources))
+		t.Fatalf("got %d source file paths", len(sources))
 	}
 	if !strings.Contains(content, "'kw'") || !strings.Contains(content, "'tab'") {
-		t.Errorf("原始源码不完整: %q", content)
+		t.Errorf("the original source code is incomplete: %q", content)
 	}
-	// 各文件之间要隔开, 否则前一个的末尾和后一个的开头会粘成假串
+	// The files have to be kept apart, otherwise the end of the previous one and the start of the next one stick together into a fake string
 	if strings.Contains(content, "get('kw')const") {
-		t.Error("相邻文件之间没有分隔")
+		t.Error("no separator between adjacent files")
 	}
-	// 拿去跑现有的挖掘逻辑应当能读出参数名 —— 这才是还原 source map 的意义。
-	// 注意原文里必须有"读 URL"的痕迹, MineParamNames 的门槛才放行;
-	// 这也正是压缩产物上挖不干净、还原原文才管用的原因。
+	// Running the existing mining logic over it should read out the parameter names -- that is the whole point of restoring the source map.
+	// Note that the original text has to bear traces of "reading the URL" before MineParamNames's threshold lets it through;
+	// this is also exactly why mining the minified artifact is not clean and restoring the original text is what works.
 	names := MineParamNames(content)
 	found := map[string]bool{}
 	for _, n := range names {
 		found[n] = true
 	}
 	if !found["kw"] {
-		t.Errorf("原始源码里的参数名 kw 没被挖出来, 实际挖到 %v", names)
+		t.Errorf("the parameter name kw in the original source code was not mined out, got %v", names)
 	}
 }
 
 func TestMineSourceMapRejectsGarbage(t *testing.T) {
 	for _, raw := range []string{"", "not json", "{", "[1,2,3]"} {
 		if _, content := MineSourceMap([]byte(raw)); content != "" {
-			t.Errorf("%q 不是 source map, 不该返回内容", raw)
+			t.Errorf("%q is not a source map, it should not return content", raw)
 		}
 	}
 }
@@ -86,12 +86,12 @@ func TestMineRoutesCoversThreeRouters(t *testing.T) {
 	}
 	for _, want := range []string{"/vue/list", "/vue/item/1", "/ng/users/1", "/react/admin"} {
 		if !set[want] {
-			t.Errorf("缺少路由 %s, 实际挖到 %v", want, got)
+			t.Errorf("missing route %s, got %v", want, got)
 		}
 	}
 }
 
-// 占位段要填成具体值才能请求; 通配和静态资源没有对应的真实页面。
+// Placeholder segments have to be filled with concrete values to be requestable; wildcards and static assets have no corresponding real page.
 func TestNormalizeRoute(t *testing.T) {
 	cases := []struct{ in, want string }{
 		{"/user/:id", "/user/1"},
@@ -99,23 +99,23 @@ func TestNormalizeRoute(t *testing.T) {
 		{"/blog/:slug?", "/blog/1"},
 		{"/", ""},
 		{"", ""},
-		{"relative/path", ""},  // 不是绝对路径, 解析不出目标
-		{"/files/app.js", ""},  // 静态资源不是页面
-		{"/a/(b|c)", ""},       // 正则式路由没有确定的目标
-		{"/a/[id]", ""},        // 文件式路由的占位语法
-		{"/shop/*", "/shop/1"}, // 通配尾段填成具体值
+		{"relative/path", ""},  // not an absolute path, no target can be resolved from it
+		{"/files/app.js", ""},  // a static asset is not a page
+		{"/a/(b|c)", ""},       // a regex route has no definite target
+		{"/a/[id]", ""},        // the placeholder syntax of file-based routing
+		{"/shop/*", "/shop/1"}, // a wildcard tail segment is filled with a concrete value
 	}
 	for _, c := range cases {
 		if got := normalizeRoute(c.in); got != c.want {
-			t.Errorf("%q -> %q, 期望 %q", c.in, got, c.want)
+			t.Errorf("%q -> %q, want %q", c.in, got, c.want)
 		}
 	}
 }
 
-// 分包的相对路径要按脚本自己所在的目录解析, 不是按页面地址。
+// A chunk's relative path has to be resolved against the directory the script itself sits in, not against the page URL.
 //
-// 打包产物里写的 "js/chunk-abc.js" 指的是脚本旁边那个目录,
-// 按页面地址解析会算到站点根下, 全部取不到。
+// The "js/chunk-abc.js" written in the bundle means the directory next to the script;
+// resolving against the page URL would work out to under the site root, and none of them would be fetched.
 func TestMineChunkURLsResolvesAgainstScriptDir(t *testing.T) {
 	script, _ := url.Parse("https://x.com/static/js/app.1a2b.js")
 	js := `import("chunk-lazy.js");t.src="js/vendor.js";u="/abs/other.js"`
@@ -130,7 +130,7 @@ func TestMineChunkURLsResolvesAgainstScriptDir(t *testing.T) {
 		"https://x.com/abs/other.js",
 	} {
 		if !set[want] {
-			t.Errorf("缺少分包 %s, 实际挖到 %v", want, got)
+			t.Errorf("missing chunk %s, got %v", want, got)
 		}
 	}
 }
@@ -140,16 +140,16 @@ func TestMineChunkURLsSkipsSelf(t *testing.T) {
 	got := MineChunkURLs(`var self="app.js";import("other.js")`, script)
 	for _, u := range got {
 		if u == script.String() {
-			t.Error("自引用不该被当成分包")
+			t.Error("a self-reference should not be taken for a chunk")
 		}
 	}
 	if len(got) != 1 || got[0] != "https://x.com/static/other.js" {
-		t.Errorf("应当只挖出 other.js, 实际 %v", got)
+		t.Errorf("should mine only other.js, got %v", got)
 	}
 }
 
 func TestMineChunkURLsNeedsScriptURL(t *testing.T) {
 	if got := MineChunkURLs(`import("a.js")`, nil); got != nil {
-		t.Errorf("没有脚本地址时无法解析相对路径, 应当返回空, 得到 %v", got)
+		t.Errorf("without a script URL a relative path cannot be resolved, it should return empty, got %v", got)
 	}
 }

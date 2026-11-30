@@ -11,80 +11,98 @@ import (
 	"time"
 )
 
-// 按主机分别查归档, 而不是一次查整个域。
+// Query the archives per host, instead of querying the whole domain in one go.
 //
-// 这个文件解决的是"为什么有些端点怎么都扫不到"。
+// What this file solves is "why some endpoints can never be scanned at all".
 //
-// CDX 的索引按 urlkey 排序, 也就是"主机名倒写 + 路径"。同一个主机的记录
-// 因此挤在一段连续的区间里, 而区间长度差得非常离谱。实测 *.example.com:
+// The CDX index is sorted by urlkey, that is, "hostname written backwards + path". The
+// records of one host therefore crowd into one continuous interval, and the interval
+// lengths differ outrageously. Measured on *.example.com:
 //
-//     blog.example.com             5563 页
-//     cafe.example.com             2610 页
-//     search.example.com            701 页
-//     sh.game.example.com             1 页
-//     gf.game.example.com             1 页
-//     isale.land.example.com          1 页
-//     api-guestbook.blog.example.com  1 页
-//     admin.pay.example.com           2 页
+//     blog.example.com             5563 pages
+//     cafe.example.com             2610 pages
+//     search.example.com            701 pages
+//     sh.game.example.com             1 page
+//     gf.game.example.com             1 page
+//     isale.land.example.com          1 page
+//     api-guestbook.blog.example.com  1 page
+//     admin.pay.example.com           2 pages
 //
-// 整个域一共 40472 页, 而抽样只取 24 个点。这 24 个点几乎必然全部落进
-// 那几个巨型内容站的内部 —— 实测抽 4 整页出来, 只碰到 5 个不同主机,
-// 其中两整页分别落在 contents.premium 和 myhome 里面。
+// The whole domain has 40472 pages in all, while sampling takes only 24 points. Those
+// 24 points almost inevitably land entirely inside those few giant content sites --
+// measured by drawing 4 whole pages, only 5 distinct hosts were met,
+// and two whole pages of those landed inside contents.premium and myhome respectively.
 //
-// 所以小主机不是"运气不好没抽中", 是系统性地根本没有机会:
-// 抽中它的概率约等于它的页数除以四万。
+// So a small host is not "unlucky, not drawn": it systematically has no chance at all.
+// The probability of drawing it is roughly its page count divided by forty thousand.
 //
-// 而小主机恰恰是最值钱的。上面那几个一页的主机是什么? 管理后台、
-// 各种 api 子域、游戏活动站 —— 防护比主站弱, 被人扫过的次数也少得多。
-// 实测本项目拿到过的反射型漏洞, 出自 sh.game、gf.game、
-// isale.land 这三个主机, 全都是一页的量级。
+// And the small hosts are precisely the most valuable. What are those one-page hosts
+// above? Admin back ends,
+// all kinds of api subdomains, game campaign sites -- their protection is weaker than
+// the main site's, and they have been scanned by others far fewer times.
+// Measured, the reflected vulnerabilities this project has obtained came out of the
+// sh.game, gf.game and
+// isale.land hosts, all of them of the one-page order.
 //
-// 按主机分别查之后, 这些主机的归档可以一条不漏地全部取回。
-// 实测样本里 71% 的主机在 24 页以内, 也就是现有的抽样额度就能吃满。
-// 剩下那几个巨站仍然只能抽样 —— 六千多万条记录、绝大部分是博客文章
-// 这类内容页而不是接口, 那部分确实拿不全, 也没必要拿全。
+// Once they are queried per host, the archives of these hosts can be fetched back in
+// full, without a single entry missing.
+// Measured, 71% of the hosts in the sample are within 24 pages, which means the
+// existing sampling quota is already enough to fill them.
+// The remaining few giant sites can still only be sampled -- sixty-odd million records,
+// the vast majority of them content pages such as blog articles rather than endpoints,
+// so that part really cannot be fetched in full, and there is no need to.
 
 const (
-	// perHostFullPages 是"小主机"的页数上限。
+	// perHostFullPages is the page cap for a "small host".
 	//
-	// 不超过这个数就整个取回来, 一页不落。三十二比抽样用的 24 略高一点:
-	// 对这个量级的主机, 与其抽 24 页不如直接全取, 多出来的几页很便宜。
+	// Anything not over this number is fetched back whole, without losing a page.
+	// Thirty-two is a little higher than the 24 that sampling uses:
+	// for a host of this order, fetching it all outright beats drawing 24 pages, and the
+	// extra few pages are very cheap.
 	perHostFullPages = 32
 
-	// perHostMaxHosts 是一次扫描最多按主机单独查几个。
+	// perHostMaxHosts is how many hosts at most one scan queries separately.
 	//
-	// 四十, 跟 --max-hosts 的默认值对齐 —— 通配符扫描本来也只扫这么多主机,
-	// 查更多主机的归档没有意义。
+	// Forty, aligned with the default value of --max-hosts -- a wildcard scan only scans
+	// that many hosts anyway,
+	// so querying the archives of more hosts is pointless.
 	//
-	// 归档服务是别人的免费资源, 一个域名一次敲上百次不合适。
-	// 实测九个主机七十六秒 (四个并发), 四十个约五分钟,
-	// 正好落在给它的六分钟时限内。
+	// The archive services are someone else's free resource, and knocking a hundred-odd
+	// times on one domain in one go is not appropriate.
+	// Measured, nine hosts took seventy-six seconds (four concurrent), and forty take
+	// about five minutes,
+	// which falls right inside the six-minute limit given to it.
 	perHostMaxHosts = 40
 
-	// perHostWorkers 是并发数。跟域级抽样用同一个数 ——
-	// 那个 4 是实测出来的上限, 调到 8 会被归档服务直接 503。
+	// perHostWorkers is the concurrency. The same number the domain-level sampling uses --
+	// that 4 is the cap measurement produced; raised to 8 the archive service answers
+	// 503 outright.
 	perHostWorkers = waybackPageWorkers
 
-	// perHostDelay 是每个主机查完之后的间隔, 把请求摊开一点。
+	// perHostDelay is the interval after each host is queried, to spread the requests
+	// out a little.
 	perHostDelay = 150 * time.Millisecond
 )
 
-// HostArchive 是一个主机的归档查询结果。
+// HostArchive is the archive query result for one host.
 type HostArchive struct {
 	Host     string
-	Pages    int      // 该主机在 CDX 里占多少页
-	URLs     []string // 取回的地址
-	Complete bool     // 是否一条不漏地全部取回
+	Pages    int      // how many pages this host occupies in CDX
+	URLs     []string // the URLs fetched back
+	Complete bool     // whether every single entry was fetched back
 	Err      error
 }
 
-// FetchPerHost 逐个主机查归档。
+// FetchPerHost queries the archives host by host.
 //
-// 页数在 perHostFullPages 以内的整个取回, 超过的交给域级抽样去覆盖 ——
-// 在这里对巨站再抽一次样是浪费: 域级查询已经把抽样额度几乎全花在它们身上了。
+// Hosts within perHostFullPages pages are fetched back whole; those over it are left to
+// the domain-level sampling to cover --
+// sampling the giant sites once more here would be a waste: the domain-level query has
+// already spent nearly the whole sampling quota on them.
 //
-// 任何一个主机失败都只影响它自己。这类查询天生就会有一部分失败
-// (限流、超时), 为一个主机放弃其余几十个不值得。
+// A failure on any one host affects only itself. This kind of query is bound to have a
+// part of it fail (rate limiting, timeouts), and giving up on the other few dozen hosts
+// for the sake of one is not worth it.
 func FetchPerHost(ctx context.Context, c *http.Client, hosts []string) []HostArchive {
 	if len(hosts) > perHostMaxHosts {
 		hosts = hosts[:perHostMaxHosts]
@@ -115,7 +133,7 @@ func FetchPerHost(ctx context.Context, c *http.Client, hosts []string) []HostArc
 	return out
 }
 
-// fetchOneHost 查一个主机的归档。
+// fetchOneHost queries the archives of one host.
 func fetchOneHost(ctx context.Context, c *http.Client, host string) HostArchive {
 	res := HostArchive{Host: host}
 	scope := host + "/*"
@@ -127,7 +145,7 @@ func fetchOneHost(ctx context.Context, c *http.Client, host string) HostArchive 
 	}
 	res.Pages = pages
 
-	// 页数为 0 或 1 的时候不用分页, 一次查询就够。
+	// When the page count is 0 or 1 there is no need to page; one query is enough.
 	if pages <= 1 {
 		urls, err := hostSinglePass(ctx, c, scope)
 		if err != nil {
@@ -139,12 +157,14 @@ func fetchOneHost(ctx context.Context, c *http.Client, host string) HostArchive 
 		return res
 	}
 	if pages > perHostFullPages {
-		// 巨站留给域级抽样。这里不做事, 但页数要记下来并如实报出去 ——
-		// "这个主机太大, 只能抽样"跟"这个主机查过了"是两回事。
+		// A giant site is left to the domain-level sampling. Nothing is done here, but
+		// the page count must be recorded and reported truthfully --
+		// "this host is too big, it can only be sampled" and "this host was queried" are
+		// two different things.
 		return res
 	}
 
-	// 小主机: 一页一页全取。
+	// A small host: fetch it all, one page at a time.
 	var (
 		mu     sync.Mutex
 		all    []string
@@ -178,19 +198,21 @@ func fetchOneHost(ctx context.Context, c *http.Client, host string) HostArchive 
 	wg.Wait()
 
 	res.URLs = all
-	// 只有一页都没失败才算"一条不漏"。这个标记会被如实报给使用者,
-	// 所以不能含糊 —— 差一页就不是完整覆盖。
+	// Only if not a single page failed does it count as "not one entry missing". This
+	// mark is reported to the user truthfully,
+	// so it must not be vague -- one page short is not complete coverage.
 	res.Complete = failed == 0
 	if failed == pages {
-		// 全部失败是失败, 不是"这个主机没有归档记录"。
-		// 返回空切片会让两者长得一模一样, 而含义天差地别。
-		res.Err = fmt.Errorf("%d 页全部取失败", failed)
+		// All of them failing is a failure, not "this host has no archive record".
+		// Returning an empty slice would make the two look exactly alike, while their
+		// meanings are worlds apart.
+		res.Err = fmt.Errorf("fetching all %d pages failed", failed)
 		res.URLs = nil
 	}
 	return res
 }
 
-// hostSinglePass 是单页主机的一次性查询。
+// hostSinglePass is the one-shot query for a single-page host.
 func hostSinglePass(ctx context.Context, c *http.Client, scope string) ([]string, error) {
 	u := cdxEndpoint() + "?url=" + url.QueryEscape(scope) +
 		"&output=text&fl=original&collapse=urlkey&limit=" + strconv.Itoa(maxPerSource)
@@ -201,19 +223,20 @@ func hostSinglePass(ctx context.Context, c *http.Client, scope string) ([]string
 	return splitLines(body), nil
 }
 
-// PerHostSummary 把逐主机的结果汇总成一句话能说清的数字。
+// PerHostSummary aggregates the per-host results into numbers that one sentence can state.
 type PerHostSummary struct {
-	Queried  int // 查了几个主机
-	Complete int // 其中几个是完整取回的
-	TooBig   int // 因为太大而留给域级抽样的
-	Failed   int // 查失败的
-	URLs     int // 一共拿到多少条地址
+	Queried  int // how many hosts were queried
+	Complete int // how many of them were fetched back completely
+	TooBig   int // those left to the domain-level sampling for being too big
+	Failed   int // those whose query failed
+	URLs     int // how many URLs were obtained in all
 }
 
-// Summarize 汇总, 并把全部地址按主机名排序后合并返回。
+// Summarize aggregates, and returns all the URLs merged after sorting by hostname.
 //
-// 排序是为了结果可复现: 并发查询的完成顺序每次都不一样,
-// 不排的话同样的目标两次扫描会得到不同顺序的种子。
+// The sorting is for reproducible results: the completion order of concurrent queries
+// differs every time, and without sorting, two scans of the same target would get seeds
+// in a different order.
 func Summarize(res []HostArchive) ([]string, PerHostSummary) {
 	sorted := make([]HostArchive, len(res))
 	copy(sorted, res)

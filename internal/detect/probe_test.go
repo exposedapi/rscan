@@ -8,69 +8,73 @@ import (
 	"github.com/r1s1226/rscan/internal/model"
 )
 
-// TestProbeRawEcho: 服务端原样回显, 所有特殊字符都应判定为存活。
+// TestProbeRawEcho: the server reflects verbatim, so every special character should be judged
+// to have survived.
 func TestProbeRawEcho(t *testing.T) {
 	p := NewProbe()
 	body := "<html><body><div>" + p.Value + "</div></body></html>"
 
 	res := p.Inspect(body)
 	if len(res) != 1 {
-		t.Fatalf("期望 1 处落点, 实际 %d", len(res))
+		t.Fatalf("want 1 reflection site, got %d", len(res))
 	}
 	s := res[0]
 	if !s.Complete {
-		t.Fatalf("探针切片不完整, 已解析: %q", s.KeptString())
+		t.Fatalf("the probe slicing is incomplete, parsed so far: %q", s.KeptString())
 	}
 	if s.Context != model.CtxHTMLText {
-		t.Errorf("上下文应为 HTML 文本, 实际 %s", s.Context)
+		t.Errorf("the context should be HTML text, got %s", s.Context)
 	}
 	for _, c := range specials {
 		if !s.Kept[c] {
-			t.Errorf("字符 %q 应存活, 实际回显为 %q", string(c), s.Raw[c])
+			t.Errorf("character %q should have survived, was actually reflected as %q", string(c), s.Raw[c])
 		}
 	}
 	if !s.Allows('<', '>', '/') {
-		t.Error("Allows 应对原样回显返回 true")
+		t.Error("Allows should return true for a verbatim reflection")
 	}
 }
 
-// TestProbeHTMLEscaped: 服务端做了标准 HTML 实体编码。
-// 这是最常见的正确防护, 扫描器必须认出来并且不报漏洞。
+// TestProbeHTMLEscaped: the server did standard HTML entity encoding.
+// This is the most common correct protection, and the scanner must recognise it and not report
+// a vulnerability.
 func TestProbeHTMLEscaped(t *testing.T) {
 	p := NewProbe()
 	body := "<div>" + html.EscapeString(p.Value) + "</div>"
 
 	res := p.Inspect(body)
 	if len(res) != 1 || !res[0].Complete {
-		t.Fatalf("探针解析失败: %+v", res)
+		t.Fatalf("probe parsing failed: %+v", res)
 	}
 	s := res[0]
 
-	// html.EscapeString 会处理 < > & ' "
+	// html.EscapeString handles < > & ' "
 	for _, c := range []byte{'<', '>', '&', '\'', '"'} {
 		if s.Kept[c] {
-			t.Errorf("字符 %q 已被实体编码, 不应判为存活", string(c))
+			t.Errorf("character %q has been entity-encoded, it should not be judged to have survived", string(c))
 		}
 		if s.Raw[c] == string(c) || s.Raw[c] == "" {
-			t.Errorf("字符 %q 的回显记录异常: %q", string(c), s.Raw[c])
+			t.Errorf("the reflection record for character %q is abnormal: %q", string(c), s.Raw[c])
 		}
 	}
-	// 其余字符未被编码, 应当存活
+	// The other characters were not encoded, so they should have survived
 	for _, c := range []byte{'/', 0x5c, '(', ')', '{', '}', ';', '=', ':', '-', '+', '`'} {
 		if !s.Kept[c] {
-			t.Errorf("字符 %q 未被编码, 应判为存活, 实际 %q", string(c), s.Raw[c])
+			t.Errorf("character %q was not encoded, it should be judged to have survived, got %q", string(c), s.Raw[c])
 		}
 	}
 	if s.Allows('<') {
-		t.Error("尖括号已被编码, Allows 必须返回 false")
+		t.Error("the angle bracket has been encoded, Allows must return false")
 	}
 	if got := s.FilteredString(); !strings.Contains(got, "&lt;") {
-		t.Errorf("过滤说明应包含实体编码结果, 实际 %q", got)
+		t.Errorf("the filtering explanation should contain the entity-encoded result, got %q", got)
 	}
 }
 
-// TestProbePartialFilter: 黑名单只删尖括号, 引号仍然放行。
-// 这类半吊子防护在属性上下文里依然可以被打穿, 探针必须精确区分。
+// TestProbePartialFilter: the blacklist only deletes the angle brackets, quotes are still let
+// through.
+// This kind of half-hearted protection can still be broken through in an attribute context, and
+// the probe must tell them apart precisely.
 func TestProbePartialFilter(t *testing.T) {
 	p := NewProbe()
 	filtered := strings.NewReplacer("<", "", ">", "").Replace(p.Value)
@@ -78,85 +82,88 @@ func TestProbePartialFilter(t *testing.T) {
 
 	res := p.Inspect(body)
 	if len(res) != 1 || !res[0].Complete {
-		t.Fatalf("探针解析失败: %+v", res)
+		t.Fatalf("probe parsing failed: %+v", res)
 	}
 	s := res[0]
 	if s.Context != model.CtxAttrDouble {
-		t.Errorf("上下文应为双引号属性, 实际 %s", s.Context)
+		t.Errorf("the context should be a double-quoted attribute, got %s", s.Context)
 	}
 	if s.Kept['<'] || s.Kept['>'] {
-		t.Error("尖括号被删除, 不应判为存活")
+		t.Error("the angle brackets were deleted, they should not be judged to have survived")
 	}
 	if s.Raw['<'] != "" {
-		t.Errorf("被删除的字符回显应为空, 实际 %q", s.Raw['<'])
+		t.Errorf("the reflection of a deleted character should be empty, got %q", s.Raw['<'])
 	}
-	// 属性上下文里, 双引号存活就意味着可以逃逸出属性
+	// In an attribute context, a surviving double quote means the attribute can be escaped out of
 	if !s.Kept['"'] {
-		t.Error("双引号未被过滤, 应判为存活")
+		t.Error("the double quote was not filtered, it should be judged to have survived")
 	}
 	if !s.Allows('"', '=', '(') {
-		t.Error("引号等号括号都在, Allows 应返回 true")
+		t.Error("the quote, the equals sign and the parenthesis are all there, Allows should return true")
 	}
 }
 
-// TestProbeNoReflection: 参数根本没有回显。
+// TestProbeNoReflection: the parameter has no reflection at all.
 func TestProbeNoReflection(t *testing.T) {
 	p := NewProbe()
 	if res := p.Inspect("<html><body>nothing here</body></html>"); res != nil {
-		t.Errorf("无反射时应返回 nil, 实际 %+v", res)
+		t.Errorf("with no reflection it should return nil, got %+v", res)
 	}
 }
 
-// TestProbeInScriptString: 落在 JS 字符串里, 上下文与字符存活都要正确。
+// TestProbeInScriptString: landing inside a JS string, both the context and the character
+// survival have to be right.
 func TestProbeInScriptString(t *testing.T) {
 	p := NewProbe()
 	body := "<script>var name='" + p.Value + "';</script>"
 
 	res := p.Inspect(body)
 	if len(res) != 1 || !res[0].Complete {
-		t.Fatalf("探针解析失败: %+v", res)
+		t.Fatalf("probe parsing failed: %+v", res)
 	}
 	if res[0].Context != model.CtxScriptString {
-		t.Errorf("上下文应为 JS 字符串, 实际 %s", res[0].Context)
+		t.Errorf("the context should be a JS string, got %s", res[0].Context)
 	}
 	if !res[0].Kept['\''] {
-		t.Error("单引号原样回显, 应判为存活")
+		t.Error("the single quote was reflected verbatim, it should be judged to have survived")
 	}
 }
 
-// TestProbeMultipleReflections: 同一个参数在页面上回显多次, 各自上下文不同。
+// TestProbeMultipleReflections: the same parameter is reflected several times on the page, each
+// in a different context.
 func TestProbeMultipleReflections(t *testing.T) {
 	p := NewProbe()
 	body := "<div>" + p.Value + "</div><input value=\"" + html.EscapeString(p.Value) + "\">"
 
 	res := p.Inspect(body)
 	if len(res) != 2 {
-		t.Fatalf("期望 2 处落点, 实际 %d", len(res))
+		t.Fatalf("want 2 reflection sites, got %d", len(res))
 	}
 	if res[0].Context != model.CtxHTMLText {
-		t.Errorf("第一处应为 HTML 文本, 实际 %s", res[0].Context)
+		t.Errorf("the first one should be HTML text, got %s", res[0].Context)
 	}
 	if res[1].Context != model.CtxAttrDouble {
-		t.Errorf("第二处应为双引号属性, 实际 %s", res[1].Context)
+		t.Errorf("the second one should be a double-quoted attribute, got %s", res[1].Context)
 	}
 	if !res[0].Kept['<'] {
-		t.Error("第一处未编码, 尖括号应存活")
+		t.Error("the first one was not encoded, the angle bracket should have survived")
 	}
 	if res[1].Kept['<'] {
-		t.Error("第二处已编码, 尖括号不应存活")
+		t.Error("the second one was encoded, the angle bracket should not have survived")
 	}
 }
 
-// TestRandTokenUnique: 令牌必须互不相同, 否则存储型的关联会串。
+// TestRandTokenUnique: the tokens must all differ, otherwise the correlation of stored detection
+// gets crossed.
 func TestRandTokenUnique(t *testing.T) {
 	seen := map[string]bool{}
 	for i := 0; i < 2000; i++ {
 		tok := RandToken(8)
 		if len(tok) != 8 {
-			t.Fatalf("长度应为 8, 实际 %d", len(tok))
+			t.Fatalf("the length should be 8, got %d", len(tok))
 		}
 		if seen[tok] {
-			t.Fatalf("出现重复令牌: %s", tok)
+			t.Fatalf("a duplicate token appeared: %s", tok)
 		}
 		seen[tok] = true
 	}

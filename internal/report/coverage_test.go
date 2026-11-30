@@ -7,20 +7,22 @@ import (
 	"time"
 )
 
-// 没有覆盖情况的老摘要序列化后不该多出 coverage 字段:
-// 落档的历史文件、CI 里消费 JSON 的脚本都不该因为这次新增而变样。
+// An old summary with no coverage information must not grow a coverage field once serialised:
+// neither the live-written history files nor the scripts consuming the JSON in CI should look any
+// different because of this addition.
 func TestSummaryWithoutCoverageOmitsField(t *testing.T) {
 	b, err := json.Marshal(Summary{Requests: 3})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(string(b), "coverage") {
-		t.Errorf("没有覆盖情况时不该出现 coverage 字段: %s", b)
+		t.Errorf("with no coverage information the coverage field should not appear: %s", b)
 	}
 }
 
-// 有留档但一道都没卡住 (各字段全零) 也要写出来, 而且是个空对象:
-// 界面靠"有没有这个字段"分辨"确实没被截断"和"加这个功能之前的老记录"。
+// A ledger where nothing was capped at all (every field zero) must still be written out, and as an
+// empty object: the UI relies on "whether there is a coverage item" to tell "genuinely not
+// truncated" from "an old record from before this feature".
 func TestEmptyCoverageIsStillWritten(t *testing.T) {
 	rep := Build(nil, time.Now(), nil, Summary{Coverage: &Coverage{}})
 	b, err := json.Marshal(rep.Summary)
@@ -28,10 +30,10 @@ func TestEmptyCoverageIsStillWritten(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !strings.Contains(string(b), `"coverage":{}`) {
-		t.Errorf("全零的覆盖情况应当写成空对象: %s", b)
+		t.Errorf("an all-zero coverage should be written as an empty object: %s", b)
 	}
 	if rep.Summary.Coverage.Any() {
-		t.Error("全零的覆盖情况不该报告有上限卡住")
+		t.Error("an all-zero coverage should not report that a cap held it back")
 	}
 }
 
@@ -49,16 +51,17 @@ func TestCoverageAnyCoversEveryField(t *testing.T) {
 	for name, c := range cases {
 		c := c
 		if !c.Any() {
-			t.Errorf("%s 卡住了, Any() 却说没有", name)
+			t.Errorf("%s was capped, yet Any() says it was not", name)
 		}
 	}
 	var nilCov *Coverage
 	if nilCov.Any() {
-		t.Error("nil 不该报告有上限卡住")
+		t.Error("nil should not report that a cap held it back")
 	}
 }
 
-// 字段名是界面 (app.js) 和历史文件共同依赖的契约, 改了名两边都会静默失效。
+// The field names are a contract the UI (app.js) and the history files both depend on; renaming
+// one silently breaks both sides.
 func TestCoverageJSONFieldNames(t *testing.T) {
 	c := Coverage{
 		PagesCapped: 1, DepthCapped: 2, HostPagesCapped: 3,
@@ -74,12 +77,13 @@ func TestCoverageJSONFieldNames(t *testing.T) {
 		`"budget_exhausted":true`,
 	} {
 		if !strings.Contains(string(b), want) {
-			t.Errorf("缺 %s: %s", want, b)
+			t.Errorf("missing %s: %s", want, b)
 		}
 	}
 }
 
-// 新增的几道截断也要让 Any() 为真; 而有意折叠的计数不算截断, 单独存在时 Any() 为假。
+// The newly added truncations must make Any() true as well; while a deliberate fold count is not a
+// truncation, so on its own it leaves Any() false.
 func TestCoverageAnyForLateSeedsWellKnownAndFolds(t *testing.T) {
 	for name, c := range map[string]Coverage{
 		"late":      {LateSeedsCapped: 1},
@@ -88,7 +92,7 @@ func TestCoverageAnyForLateSeedsWellKnownAndFolds(t *testing.T) {
 	} {
 		c := c
 		if !c.Any() {
-			t.Errorf("%s 是截断, Any 该为真", name)
+			t.Errorf("%s is a truncation, Any should be true", name)
 		}
 	}
 	for name, c := range map[string]Coverage{
@@ -97,7 +101,7 @@ func TestCoverageAnyForLateSeedsWellKnownAndFolds(t *testing.T) {
 	} {
 		c := c
 		if c.Any() {
-			t.Errorf("%s 是有意折叠, 不该算截断", name)
+			t.Errorf("%s is a deliberate fold, it should not count as a truncation", name)
 		}
 	}
 }

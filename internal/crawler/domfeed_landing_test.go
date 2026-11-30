@@ -14,20 +14,25 @@ import (
 	"github.com/r1s1226/rscan/internal/httpx"
 )
 
-// 并行 DOM 的完成页面登记必须和 c.pages / jsParams 用同一个键 (折过小写的 landing),
-// 不能用 resp.URL。
+// The done-page registration of parallel DOM must use the same key as c.pages / jsParams (the
+// lowercased landing), it must not use resp.URL.
 //
-// 为什么要专门守这一条: 跳转落点的主机名带大写在企业环境里很常见 (IIS / NetBIOS,
-// 302 到 http://INTRANET01/…)。发出去的地址都过了 normalizeURL (主机名已小写),
-// 但**重定向落点**是 HTTP 客户端给的最终地址, 不归一 —— 这是大写唯一的来源。
-// 键不统一的后果完全是静默的:
-//   - jsParams 按 landing (小写) 存, 而 DonePage.URL 带大写 ⇒ 提前阶段按大写键查不到
-//     这一页挖出的参数名, 真名字全丢, 只剩全站兜底名字;
-//   - 抓取结束后的 BuildDOMTargets 按 c.pages (小写) 建目标 ⇒ 同一页会被当成两个目标,
-//     收尾阶段把它当成"没有账"的新页面重测一遍 (白跑一轮浏览器)。
+// Why this one needs a guard of its own: an uppercase hostname on a redirect landing is very common
+// in enterprise environments (IIS / NetBIOS, a 302 to http://INTRANET01/...). Every URL that goes
+// out has been through normalizeURL (the hostname is already lowercase), but the **redirect
+// landing** is the final URL the HTTP client hands back, and it is not normalised -- that is the
+// only source of uppercase.
+// The consequences of the keys not matching are completely silent:
+//   - jsParams stores by landing (lowercase) while DonePage.URL carries uppercase ⇒ the early stage
+//     looks up by the uppercase key and cannot find the parameter names mined from this page, so
+//     the real names are all lost and only the site-wide fallback names are left;
+//   - the post-crawl BuildDOMTargets builds its targets by c.pages (lowercase) ⇒ the same page is
+//     treated as two targets, and the wrap-up stage re-tests it as a new page that has "no ledger
+//     entry" (a wasted browser round).
 //
-// 访问序列、发现数、拦截计数三样都看不出差别, 所以只能靠这条测试。
-// 把 noteDonePage 的键改回 resp.URL, 这个测试必须变红。
+// The visit sequence, the discovery count and the block count all three show no difference, so
+// only this test can catch it.
+// Change the key in noteDonePage back to resp.URL and this test must go red.
 func TestDOMFeedKeysUseLoweredLanding(t *testing.T) {
 	mux := http.NewServeMux()
 	var port string
@@ -35,12 +40,12 @@ func TestDOMFeedKeysUseLoweredLanding(t *testing.T) {
 		w.Header().Set("Content-Type", "application/javascript")
 		fmt.Fprint(w, `var x = getParameterByName('land_name'); document.title = x;`)
 	})
-	// 落点页: 带脚本, 所以会写 jsParams —— 键比对才有东西可比。
+	// the landing page: it carries a script, so it writes jsParams -- otherwise the key comparison would have nothing to compare.
 	mux.HandleFunc("/landing", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
 		fmt.Fprint(w, `<html><body><script src="/app.js"></script><a href="/landing?q=1">x</a></body></html>`)
 	})
-	// 跳转页: Location 的主机名刻意带大写, 模拟 IIS/NetBIOS 环境里的 302。
+	// the redirect page: the hostname in Location deliberately carries uppercase, to simulate a 302 in an IIS/NetBIOS environment.
 	mux.HandleFunc("/go", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "http://LOCALHOST:"+port+"/landing", http.StatusFound)
 	})
@@ -56,11 +61,11 @@ func TestDOMFeedKeysUseLoweredLanding(t *testing.T) {
 	}
 	port = u.Port()
 
-	// httptest 只监听 127.0.0.1; 这台机器上 localhost 不一定解析到它。
-	// 够不着就跳过, 而不是让测试在"根本没抓到落点页"的情况下假绿。
+	// httptest listens on 127.0.0.1 only; localhost does not necessarily resolve to it on this machine.
+	// If it cannot be reached, skip, rather than letting the test go falsely green while "the landing page was never fetched at all".
 	probe, perr := http.Get("http://localhost:" + port + "/landing")
 	if perr != nil {
-		t.Skipf("localhost 够不着 httptest 监听地址, 跳过: %v", perr)
+		t.Skipf("localhost cannot reach the httptest listen address, skipping: %v", perr)
 	}
 	probe.Body.Close()
 
@@ -70,19 +75,19 @@ func TestDOMFeedKeysUseLoweredLanding(t *testing.T) {
 	cfg.RateLimit = 0
 	cfg.Concurrency = 4
 	if err := cfg.Compile(); err != nil {
-		t.Fatalf("配置编译失败: %v", err)
+		t.Fatalf("config compile failed: %v", err)
 	}
 	c := New(cfg, httpx.New(cfg))
 	c.EnableDOMFeed()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	if err := c.Run(ctx); err != nil {
-		t.Fatalf("抓取失败: %v", err)
+		t.Fatalf("crawl failed: %v", err)
 	}
 
 	_, pages, _, _ := c.DOMFeedSince(0, 0)
 	if len(pages) == 0 {
-		t.Fatal("一个完成页面都没登记, 测试没有意义")
+		t.Fatal("not a single done page was registered, the test is meaningless")
 	}
 	crawled := map[string]bool{}
 	for _, p := range c.Pages() {
@@ -90,7 +95,7 @@ func TestDOMFeedKeysUseLoweredLanding(t *testing.T) {
 	}
 	scriptParams := c.ScriptParams()
 
-	// 先确认这一轮真的抓到了那个跳转落点 (否则下面的断言在任何实现下都会过)。
+	// first confirm that this run really did fetch that redirect landing (otherwise the assertions below pass under any implementation).
 	var sawLanding bool
 	for _, dp := range pages {
 		if strings.HasSuffix(strings.ToLower(dp.URL), "/landing") {
@@ -99,26 +104,26 @@ func TestDOMFeedKeysUseLoweredLanding(t *testing.T) {
 		}
 	}
 	if !sawLanding {
-		t.Fatalf("没有抓到跳转落点 /landing, 这次没覆盖到大写主机那条路径; 已登记: %v", doneURLs(pages))
+		t.Fatalf("the redirect landing /landing was not fetched, this run did not cover the uppercase-host path; registered: %v", doneURLs(pages))
 	}
 
 	for _, dp := range pages {
 		pu, perr := url.Parse(dp.URL)
 		if perr != nil {
-			t.Errorf("登记的地址解析不了: %s", dp.URL)
+			t.Errorf("the registered URL cannot be parsed: %s", dp.URL)
 			continue
 		}
 		if strings.ToLower(pu.Host) != pu.Host {
-			t.Errorf("DonePage.URL 的主机名带大写 (应当用折过小写的 landing): %s", dp.URL)
+			t.Errorf("the hostname in DonePage.URL carries uppercase (it should use the lowercased landing): %s", dp.URL)
 		}
-		// 登记的键必须就是抓取清单里的那个键, 否则 BuildDOMTargets 会把同一页拆成两个目标。
+		// the registered key must be exactly the key in the crawl list, otherwise BuildDOMTargets splits the same page into two targets.
 		if !crawled[dp.URL] {
-			t.Errorf("DonePage.URL 不在 Pages() 里, 键不统一: %s (Pages: %v)", dp.URL, c.Pages())
+			t.Errorf("DonePage.URL is not in Pages(), the keys do not match: %s (Pages: %v)", dp.URL, c.Pages())
 		}
-		// 这一页挖出过参数名的话, 必须能用同一个键查到 (提前阶段就是这么查的)。
+		// if parameter names were mined from this page, they must be findable by the same key (that is exactly how the early stage looks them up).
 		if len(dp.Mined) > 0 {
 			if _, ok := scriptParams[dp.URL]; !ok {
-				t.Errorf("用 DonePage.URL 查不到 ScriptParams, 键不统一: %s", dp.URL)
+				t.Errorf("ScriptParams cannot be found by DonePage.URL, the keys do not match: %s", dp.URL)
 			}
 		}
 	}

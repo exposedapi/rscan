@@ -10,34 +10,45 @@ import (
 	"github.com/r1s1226/rscan/internal/httpx"
 )
 
-// 限速 (HTTP 429, 或带 Retry-After 的 503) 在探测结论里的记法 (RL1L)。
+// How a rate limit (HTTP 429, or a 503 carrying Retry-After) is recorded in the probe verdict (RL1L).
 //
-// 目标限速时, 响应里没有应用自己的输出。把这样的探测记成「无回显」或「防护有效」,
-// 就是给出一个虚假的"干净"结论 (2026-10-01 某物流站通配符扫描: 2342 个探测被记成
-// 了「无回显」, 其实是 429)。这里只改"怎么分类和记账":
-//   - 每个解读响应的地方, 遇到限速响应, 就把这个注入点 (或这批试探) 记成"无法判断";
-//   - 发什么请求、发几个、什么顺序、花多少预算、止损计数怎么喂, 与没有这层记账时一模一样
-//     (不等待、不重试、不补发、不跳过, 也不改 Blocked / blockGuard / noteBlocked 的任何一处);
-//   - 本来会成为发现的探测照旧成为发现。
+// When the target is rate limiting, the response carries none of the application's own output.
+// Recording such a probe as "no reflection" or "protection holds" means handing out a false "clean"
+// verdict (2026-10-01, wildcard scan of a logistics site: 2342 probes were recorded as
+// "no reflection" when they were really 429s). Only "how it is classified and accounted for" changes
+// here:
+//   - every place that interprets a response records this injection point (or this batch of
+//     discovery probes) as "inconclusive" when it meets a rate limited response;
+//   - which requests are sent, how many, in what order, how much budget is spent and how the
+//     stop-loss counters are fed are exactly as they were without this accounting layer
+//     (no waiting, no retrying, no resending, no skipping, and not one place in
+//     Blocked / blockGuard / noteBlocked is changed);
+//   - a probe that would have become a finding still becomes a finding.
 
-// resultRateLimited 是进度里这类探测的结论文字 (界面的英文映射表里有同一句, 改动要同步)。
-const resultRateLimited = "无法判断 (被限速)"
+// resultRateLimited is the verdict text for this kind of probe in the progress log (the UI's English
+// mapping table carries the same sentence, a change has to be kept in sync).
+const resultRateLimited = "inconclusive (rate limited)"
 
-// rlMark 记着一个注入点的探测过程中有没有收到过限速响应。
+// rlMark records whether a rate limited response was received at any point while probing one
+// injection point.
 //
-// 用上下文携带而不是改一路上函数的签名: 主探针、短探针补问、序列确认都是同一个注入点的子步骤,
-// 它们各自看到的限速响应要汇到同一个结论上, 而这些函数的签名和返回值不该因此变动。
+// It is carried on the context rather than by changing the signatures of the functions along the
+// way: the main probe, the short-probe follow-up and the sequence confirmation are all sub-steps of
+// the same injection point, the rate limited responses each of them sees have to converge on one
+// verdict, and the signatures and return values of those functions should not change because of it.
 type rlMark struct{ hit atomic.Bool }
 
 type rlMarkKey struct{}
 
-// withRLMark 派生一个带标记的上下文。取消、截止时间等一概继承, 对 HTTP 客户端没有任何影响。
+// withRLMark derives a context carrying the mark. Cancellation, deadlines and everything else are
+// inherited, and it has no effect whatsoever on the HTTP client.
 func withRLMark(ctx context.Context) (context.Context, *rlMark) {
 	m := &rlMark{}
 	return context.WithValue(ctx, rlMarkKey{}, m), m
 }
 
-// markRL 在响应是限速时给上下文里的标记打上记号 (没有标记就什么都不做)。返回响应是否限速。
+// markRL sets the mark on the context when the response is rate limited (does nothing when there is
+// no mark). Returns whether the response was rate limited.
 func markRL(ctx context.Context, resp *httpx.Response) bool {
 	if resp == nil || !resp.RateLimited {
 		return false
@@ -50,14 +61,16 @@ func markRL(ctx context.Context, resp *httpx.Response) bool {
 
 func (m *rlMark) seen() bool { return m != nil && m.hit.Load() }
 
-// maxRLHosts 是最多逐个跟踪几个主机的"无法判断"计数, 超出的合并到其余主机桶 (与 httpx / 查询串探测同一个上界)。
+// maxRLHosts is how many hosts have their "inconclusive" count tracked individually at most; those
+// beyond it are merged into the other hosts bucket (the same cap as httpx / the query string probe).
 const maxRLHosts = 1024
 
-// rlOverflowKey 是其余主机桶的键。它不是合法的主机名。
+// rlOverflowKey is the key of the other hosts bucket. It is not a valid hostname.
 const rlOverflowKey = "*"
 
-// rlTally 是逐主机的"无法判断"计数, 零值可用, 自带叶子锁。注入点和辅助探测共用同一张表 (同一组主机键),
-// 所以整张表 (含其余主机桶) 不超过 maxRLHosts 项。
+// rlTally is the per-host "inconclusive" count; the zero value is usable and it carries its own leaf
+// lock. Injection points and auxiliary probes share one table (the same set of host keys), so the
+// whole table (the other hosts bucket included) never exceeds maxRLHosts entries.
 type rlTally struct {
 	mu    sync.Mutex
 	hosts map[string]*HostInconclusive
@@ -65,7 +78,7 @@ type rlTally struct {
 
 func (t *rlTally) add(aux bool, host string) {
 	if host == "" {
-		host = rlOverflowKey // 取不出主机名的地址并进其余主机桶
+		host = rlOverflowKey // a URL with no hostname to take goes into the other hosts bucket
 	}
 	k := strings.ToLower(host)
 	t.mu.Lock()
@@ -75,7 +88,7 @@ func (t *rlTally) add(aux bool, host string) {
 	}
 	e := t.hosts[k]
 	if e == nil {
-		// 留一格给其余主机桶, 整张表不会超过 maxRLHosts。
+		// Keep one slot for the other hosts bucket, so the whole table never exceeds maxRLHosts.
 		if len(t.hosts) >= maxRLHosts-1 && k != rlOverflowKey {
 			k = rlOverflowKey
 			e = t.hosts[k]
@@ -92,28 +105,31 @@ func (t *rlTally) add(aux bool, host string) {
 	}
 }
 
-// noteInconclusive 记一个注入点因限速而无法判断。每个注入点至多记一次 (调用方在结论处调用)。
+// noteInconclusive records one injection point as inconclusive because of rate limiting. At most
+// once per injection point (the caller calls it where the verdict is made).
 func (s *Scanner) noteInconclusive(rawURL string) {
 	s.Stats.ProbesInconclusive.Add(1)
 	s.rl.add(false, hostOf(rawURL))
 }
 
-// noteAuxInconclusive 记一次辅助探测 (一批参数试探、一次组合定位、一次存储型播种或回查、一次盲打投放)
-// 因限速而没有得出结论。它们不是注入点, 单位不同, 单独计数。
+// noteAuxInconclusive records one auxiliary probe (one batch of param discovery, one combo locate,
+// one stored seeding or recheck, one blind planting) that reached no verdict because of rate
+// limiting. They are not injection points, the unit is different, so they are counted separately.
 func (s *Scanner) noteAuxInconclusive(rawURL string) {
 	s.Stats.AuxInconclusive.Add(1)
 	s.rl.add(true, hostOf(rawURL))
 }
 
-// HostInconclusive 是一个主机上无法判断的探测数。
+// HostInconclusive is the number of inconclusive probes on one host.
 type HostInconclusive struct {
 	Host   string
-	Probes int // 注入点
-	Aux    int // 辅助探测
+	Probes int // injection points
+	Aux    int // auxiliary probes
 }
 
-// RateLimitStats 返回因限速而无法判断的探测: 总数 (注入点 / 辅助探测) 和逐主机明细 (多的在前, 同数按主机名)。
-// 其余主机桶若有记录, 以 "*" 列在其中。只读。
+// RateLimitStats returns the probes that are inconclusive because of rate limiting: the totals
+// (injection points / auxiliary probes) and the per-host breakdown (the larger first, ties by
+// hostname). The other hosts bucket, if it has any record, is listed among them as "*". Read-only.
 func (s *Scanner) RateLimitStats() (probes, aux int64, hosts []HostInconclusive) {
 	probes, aux = s.Stats.ProbesInconclusive.Load(), s.Stats.AuxInconclusive.Load()
 	s.rl.mu.Lock()

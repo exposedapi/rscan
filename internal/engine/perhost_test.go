@@ -14,7 +14,7 @@ func wildcardCfg(t *testing.T, seeds ...string) *config.Config {
 	cfg.AllowHosts = []string{"*.example.com"}
 	cfg.SeedURLs = seeds
 	if err := cfg.Compile(); err != nil {
-		t.Fatalf("配置编译失败: %v", err)
+		t.Fatalf("config compile failed: %v", err)
 	}
 	return cfg
 }
@@ -28,15 +28,17 @@ func has(hosts []string, want string) bool {
 	return false
 }
 
-// 通配符扫描发现的主机必须被逐个查归档。
+// The hosts a wildcard scan discovers must each be queried against the archives.
 //
-// 这条是拿一次静默失效换来的。第一版只看 passive.Collect 返回的 subdomains,
-// 而那个列表要开 --passive-subdomains 才有值; 通配符扫描走的是另一条路 ——
-// discoverHosts 把子域查齐、探活、归并之后写进 cfg.SeedURLs。
+// This one was bought with a silent failure. The first version looked only at the subdomains
+// passive.Collect returns, and that list only has values once --passive-subdomains is on; a
+// wildcard scan takes another route -- discoverHosts queries the subdomains, probes them for
+// liveness, merges them, and then writes them into cfg.SeedURLs.
 //
-// 结果是逐主机查询在通配符扫描上一次都没跑起来, 日志里连一行都没有,
-// 而那恰恰是它唯一真正有用的场景: 单主机扫描的域级查询本来就只查那一个主机;
-// 几十个主机挤在一次域级抽样里, 小主机才会被巨站吃光额度。
+// The result was that the per-host query never ran once on a wildcard scan, with not a single line
+// in the log, and that is precisely its only genuinely useful case: the domain-level query of a
+// single-host scan only ever queries that one host; it is when dozens of hosts are crammed into one
+// domain-level sample that the small hosts have their quota eaten up by the giant site.
 func TestWildcardDiscoveredHostsAreQueried(t *testing.T) {
 	cfg := wildcardCfg(t,
 		"https://sh.game.example.com/",
@@ -47,25 +49,26 @@ func TestWildcardDiscoveredHostsAreQueried(t *testing.T) {
 
 	for _, want := range []string{"sh.game.example.com", "gf.game.example.com", "isale.land.example.com"} {
 		if !has(got, want) {
-			t.Errorf("通配符发现的主机 %s 没有进入逐主机查询列表: %v", want, got)
+			t.Errorf("host %s discovered by the wildcard did not enter the per-host query list: %v", want, got)
 		}
 	}
 	if !has(got, "example.com") {
-		t.Errorf("目标主机自己也该查: %v", got)
+		t.Errorf("the target host itself should be queried too: %v", got)
 	}
 }
 
-// 两个来源都要认: 通配符发现的, 和 --passive-subdomains 查出来的。
+// Both sources must be accepted: the ones the wildcard discovered, and the ones
+// --passive-subdomains found.
 func TestBothHostSourcesAreMerged(t *testing.T) {
 	cfg := wildcardCfg(t, "https://a.example.com/")
 	got := inScopeHosts(cfg, []string{"b.example.com"}, "example.com")
 
 	if !has(got, "a.example.com") || !has(got, "b.example.com") {
-		t.Errorf("两个来源应当合并, 实际 %v", got)
+		t.Errorf("the two sources should be merged, got %v", got)
 	}
 }
 
-// 重复的主机只算一次。
+// A duplicate host counts only once.
 func TestDuplicateHostsAreDeduped(t *testing.T) {
 	cfg := wildcardCfg(t,
 		"https://a.example.com/", "https://a.example.com/x", "http://a.example.com/")
@@ -78,62 +81,64 @@ func TestDuplicateHostsAreDeduped(t *testing.T) {
 		}
 	}
 	if n != 1 {
-		t.Errorf("同一个主机出现了 %d 次: %v", n, got)
+		t.Errorf("the same host appeared %d times: %v", n, got)
 	}
 }
 
-// 作用域之外的主机一个都不能查。
+// Not one host outside the scope may be queried.
 //
-// 这条边界不能松: 证书透明度或归档里查出来的域名, 不等于有权扫描它。
+// This boundary must not be loosened: a domain turned up by certificate transparency or by the
+// archives does not mean there is permission to scan it.
 func TestOutOfScopeHostsAreRejected(t *testing.T) {
 	cfg := wildcardCfg(t, "https://ok.example.com/", "https://evil.com/", "https://example.com.evil.com/")
 	got := inScopeHosts(cfg, []string{"also-evil.net"}, "example.com")
 
 	for _, bad := range []string{"evil.com", "example.com.evil.com", "also-evil.net"} {
 		if has(got, bad) {
-			t.Errorf("作用域外的主机 %s 被放进来了: %v", bad, got)
+			t.Errorf("host %s outside the scope was let in: %v", bad, got)
 		}
 	}
 	if !has(got, "ok.example.com") {
-		t.Errorf("作用域内的主机反而丢了: %v", got)
+		t.Errorf("a host in scope was lost instead: %v", got)
 	}
 }
 
-// 内网主机不送去查第三方归档 —— 那些服务查不到任何东西,
-// 而"我们正在扫这个域名"这件事本身反倒泄露给了第三方。
+// Internal hosts are not sent off to third-party archives -- those services will not find anything,
+// while the very fact that "we are scanning this domain" leaks to a third party instead.
 func TestInternalHostsAreNotQueried(t *testing.T) {
 	cfg := config.Default()
 	cfg.Targets = []string{"https://app.internal/"}
 	cfg.AllowHosts = []string{"*.internal", "localhost"}
 	cfg.SeedURLs = []string{"https://api.internal/", "http://localhost:8080/"}
 	if err := cfg.Compile(); err != nil {
-		t.Fatalf("配置编译失败: %v", err)
+		t.Fatalf("config compile failed: %v", err)
 	}
 	for _, h := range inScopeHosts(cfg, nil, "app.internal") {
 		if strings.HasSuffix(h, ".internal") || h == "localhost" {
-			t.Errorf("内网主机 %s 不该被送去查归档", h)
+			t.Errorf("internal host %s should not be sent off to the archives", h)
 		}
 	}
 }
 
-// 结果顺序要稳定: 目标主机在前, 其余按名字排序。
-// 不排的话同一个目标两次扫描单独查的会是不同的主机子集 (有上限截断)。
+// The result order must be stable: the target host first, the other hosts sorted by name.
+// Without the sort, two scans of the same target would each query a different subset of hosts
+// (there is a cap that truncates).
 func TestHostOrderIsStable(t *testing.T) {
 	cfg := wildcardCfg(t, "https://z.example.com/", "https://a.example.com/", "https://m.example.com/")
 	first := inScopeHosts(cfg, nil, "example.com")
 	for i := 0; i < 3; i++ {
 		got := inScopeHosts(cfg, nil, "example.com")
 		if strings.Join(got, ",") != strings.Join(first, ",") {
-			t.Fatalf("两次结果不同:\n  %v\n  %v", first, got)
+			t.Fatalf("the two results differ:\n  %v\n  %v", first, got)
 		}
 	}
 	if first[0] != "example.com" {
-		t.Errorf("目标主机应排第一, 实际 %v", first)
+		t.Errorf("the target host should come first, got %v", first)
 	}
 	rest := first[1:]
 	for i := 1; i < len(rest); i++ {
 		if rest[i-1] > rest[i] {
-			t.Errorf("其余主机应按名字排序, 实际 %v", rest)
+			t.Errorf("the other hosts should be sorted by name, got %v", rest)
 			break
 		}
 	}
@@ -149,7 +154,7 @@ func TestHostOfSeed(t *testing.T) {
 	}
 	for in, want := range cases {
 		if got := hostOfSeed(in); got != want {
-			t.Errorf("hostOfSeed(%q) = %q, 期望 %q", in, got, want)
+			t.Errorf("hostOfSeed(%q) = %q, want %q", in, got, want)
 		}
 	}
 }

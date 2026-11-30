@@ -1,45 +1,57 @@
 package crawler
 
-// 归档端点配额在打分档位之间怎么分。
+// How the archive endpoint quota is divided between the score tiers.
 //
-// 这个文件是拿一次实打实的漏报换来的。
+// This file was bought with one real missed finding.
 //
-// 原来的做法是: 全部端点按分数从高到低排成一列, 取前 N 个。看着合理,
-// 实际上有个要命的后果 —— 高分端点只要超过配额, 低分那一档就一个都进不去。
-// 实测 example.com: 归并出 25927 个不同端点, 配额 914, 于是"认不出名字"
-// 那一档拿到零个名额。
+// The original approach was: line every endpoint up by score from high to low,
+// then take the first N. It looks reasonable, but in practice it has one fatal
+// consequence -- as soon as the high-scoring endpoints exceed the quota, not a
+// single one from the low-scoring tier gets in. Measured on example.com:
+// 25927 distinct endpoints were merged out, quota 914, so the "name is not
+// recognised" tier got zero slots.
 //
-// 而真实出货恰恰在那一档。把手头全部真实站点的报告统计了一遍,
-// 12 条反射型发现里:
+// And the real yield is in exactly that tier. Going through the reports of
+// every real site on hand, of the 12 Reflected findings:
 //
-//	scoreEcho     6 分   1 条 ( 8%)   q
-//	scoreURL      5 分   1 条 ( 8%)   openerurl
-//	scoreTemplate 4 分   0 条 ( 0%)
-//	scoreWeak     1 分  10 条 (83%)   centerLatitude, dtm_source, idx, sm ...
+//	scoreEcho     6 pts    1 finding  ( 8%)   q
+//	scoreURL      5 pts    1 finding  ( 8%)   openerurl
+//	scoreTemplate 4 pts    0 findings ( 0%)
+//	scoreWeak     1 pt    10 findings (83%)   centerLatitude, dtm_source, idx, sm ...
 //
-// 八成三的发现来自被排在最后、而且会被整档饿死的那一层。
+// Eighty-three percent of the findings come from the layer that is ranked last
+// and that is starved as a whole tier.
 //
-// 这不是偶然。q、search、page 这些名字开发者天天看见, 也天天在防;
-// centerLatitude、dtm_source 这种站点自造的名字没人记得, 也就没人转义。
-// 赏金就在没人记得的地方 —— 按"名字眼熟程度"排序, 等于专挑防得最好的打。
+// This is no accident. Names like q, search, page are ones developers see every
+// day and therefore defend every day; names a site invents for itself, such as
+// centerLatitude or dtm_source, nobody remembers, and so nobody encodes them.
+// The bounty is exactly where nobody remembers -- sorting by "how familiar the
+// name looks" amounts to deliberately attacking what is best defended.
 //
-// 所以改成: 给低分档留一块保底名额, 谁也饿不死谁。
-// 打分没有废弃 —— 它仍然决定各档内部的先后, 也仍然让高分端点在自己那块
-// 名额里优先。变的只是"高分档可以把配额吃光"这一条。
+// So it was changed to: keep a block of reserved slots for the low-scoring tier,
+// so neither tier starves the other. Scoring has not been abandoned -- it still
+// decides the order inside each tier, and it still gives high-scoring endpoints
+// priority within their own block of slots. The only thing that changed is the
+// rule that "the high-scoring tier may eat the whole quota".
 const (
-	// weakReservePercent 是留给 scoreWeak 那一档的保底名额比例。
+	// weakReservePercent is the proportion of reserved slots kept for the
+	// scoreWeak tier.
 	//
-	// 五成。证据支持的数字是八成三, 这里刻意取得更保守:
-	// 样本只有 12 条, 来自少数几个目标, 不该照着它一把梭。
-	// 五成已经足够让那一档拿到有意义的覆盖, 同时高分档还留着一半,
-	// 万一以后的证据翻过来, 损失也有限。
+	// Fifty percent. The number the evidence supports is eighty-three percent;
+	// this is deliberately more conservative: the sample is only 12 items, from
+	// a handful of targets, and should not be bet on all at once. Fifty percent
+	// is already enough to give that tier meaningful coverage, while the
+	// high-scoring tier still keeps half, so if later evidence turns the other
+	// way the loss is limited.
 	weakReservePercent = 50
 )
 
-// splitQuota 把配额分成"高分档"和"低分保底档"两份。
+// splitQuota divides the quota into two parts, the "high-scoring tier" and the
+// "low-scoring reserved tier".
 //
-// 任何一份用不完, 剩下的都归另一份 —— 名额不能浪费。
-// 比如某个站点压根没有低分端点, 那五成保底就该全部还给高分档。
+// Whichever part is not used up, the rest goes to the other one -- slots must
+// not be wasted. If a site has no low-scoring endpoints at all, for instance,
+// that fifty-percent reserve should all go back to the high-scoring tier.
 func splitQuota(limit, scoredCount, weakCount int) (scored, weak int) {
 	if limit <= 0 {
 		return 0, 0
@@ -47,7 +59,7 @@ func splitQuota(limit, scoredCount, weakCount int) (scored, weak int) {
 	weak = limit * weakReservePercent / 100
 	scored = limit - weak
 
-	// 一方要不了那么多, 剩额还给另一方。
+	// One side cannot take that many, so the leftover goes back to the other side.
 	if weakCount < weak {
 		scored += weak - weakCount
 		weak = weakCount
@@ -56,7 +68,7 @@ func splitQuota(limit, scoredCount, weakCount int) (scored, weak int) {
 		weak += scored - scoredCount
 		scored = scoredCount
 	}
-	// 还回来之后可能又超了对方的存量, 再夹一次。
+	// After the giving back it may exceed the other side's stock again, so clamp once more.
 	if weak > weakCount {
 		weak = weakCount
 	}
@@ -66,13 +78,16 @@ func splitQuota(limit, scoredCount, weakCount int) (scored, weak int) {
 	return scored, weak
 }
 
-// takeByTier 按档位取够配额, 保持各档内部原有的先后。
+// takeByTier takes enough to fill the quota tier by tier, keeping the original
+// order inside each tier.
 //
-// sigs 必须是已经排好序的全量列表 (带参数的在前, 然后按分数、参数个数、字典序),
-// isWeak 判断一个端点属不属于低分保底档。
+// sigs must be the complete list, already sorted (those with parameters first,
+// then by score, parameter count, lexicographic order), and isWeak decides
+// whether an endpoint belongs to the low-scoring reserved tier.
 //
-// 返回的结果保持原列表的相对顺序, 这样同样的输入永远得到同样的输出 ——
-// 扫描结果可复现这一条不能因为换了取法就丢掉。
+// The returned result keeps the relative order of the original list, so the same
+// input always yields the same output -- reproducible scan results must not be
+// lost just because the way of taking them changed.
 func takeByTier(sigs []string, limit int, isWeak func(string) bool) []string {
 	if limit <= 0 || len(sigs) <= limit {
 		return sigs

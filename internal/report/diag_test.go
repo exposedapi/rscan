@@ -8,62 +8,67 @@ import (
 	"time"
 )
 
-// 入口页判定: 路径段注入点不算"测过的面"。默认配置下抓到的每个页面都会登记一个路径段注入点,
-// 所以只看"注入点为 0"的话, 入口被跳走的扫描永远走不进告警分支, 最后一句是"未发现 XSS 漏洞"。
+// The entry-page verdict: a path-segment injection point does not count as "surface actually
+// tested". Under the default configuration every page fetched registers one path-segment injection
+// point, so going by "zero injection points" alone, a scan whose entry was redirected away would
+// never reach the warning branch and the closing line would be "No XSS vulnerabilities found".
 func TestEntryOnlyScanIsNotTrustworthyEvenWithPathPoints(t *testing.T) {
 	r := Build([]string{"https://t.example/"}, time.Now(), nil, Summary{Requests: 5, Pages: 1, Endpoints: 0, InjectionPoints: 1})
 	if r.Trustworthy() {
-		t.Error("只抓到入口页、没有任何带参数端点的扫描不可信")
+		t.Error("a scan that only fetched the entry page and has no endpoint with parameters is not trustworthy")
 	}
 	w := r.Warning()
-	if w == "" || !strings.Contains(w, "只抓到入口页") {
-		t.Errorf("应当给出入口页提示, 实际 %q", w)
+	if w == "" || !strings.Contains(w, "only the entry page was fetched") {
+		t.Errorf("it should give the entry-page hint, got %q", w)
 	}
 	var buf bytes.Buffer
 	r.WriteText(&buf)
-	if strings.Contains(buf.String(), "未发现 XSS 漏洞") || !strings.Contains(buf.String(), "没有得到有效结果") {
-		t.Errorf("文本报告的结论不对:\n%s", buf.String())
+	if strings.Contains(buf.String(), "No XSS vulnerabilities found") || !strings.Contains(buf.String(), "no usable result") {
+		t.Errorf("the conclusion of the text report is wrong:\n%s", buf.String())
 	}
 }
 
-// 对照: 这些情形的可信判断和告警跟改动前完全一样。
+// control: the trustworthiness verdict and the warning for these shapes are exactly as they were
+// before the change.
 func TestTrustworthyUnchangedForOtherShapes(t *testing.T) {
 	for name, c := range map[string]struct {
 		s       Summary
 		trusted bool
 	}{
-		"单页但有带参数端点": {Summary{Pages: 1, Endpoints: 2, InjectionPoints: 4}, true},
-		"多页干净":      {Summary{Pages: 20, Endpoints: 15, InjectionPoints: 40}, true},
-		"两页无端点有注入点": {Summary{Pages: 2, Endpoints: 0, InjectionPoints: 2}, true},
-		"零页":        {Summary{Pages: 0}, false},
-		"被拦":        {Summary{Pages: 10, Endpoints: 3, InjectionPoints: 9, Blocked: 1}, false},
-		"多页无注入点":    {Summary{Pages: 18, InjectionPoints: 0}, false},
+		"single page but has endpoints with parameters": {Summary{Pages: 1, Endpoints: 2, InjectionPoints: 4}, true},
+		"many pages, clean":                             {Summary{Pages: 20, Endpoints: 15, InjectionPoints: 40}, true},
+		"two pages, no endpoint but injection points":   {Summary{Pages: 2, Endpoints: 0, InjectionPoints: 2}, true},
+		"zero pages":                     {Summary{Pages: 0}, false},
+		"blocked":                        {Summary{Pages: 10, Endpoints: 3, InjectionPoints: 9, Blocked: 1}, false},
+		"many pages, no injection point": {Summary{Pages: 18, InjectionPoints: 0}, false},
 	} {
 		r := Build(nil, time.Now(), nil, c.s)
 		if r.Trustworthy() != c.trusted {
-			t.Errorf("%s: Trustworthy = %v, 期望 %v", name, r.Trustworthy(), c.trusted)
+			t.Errorf("%s: Trustworthy = %v, want %v", name, r.Trustworthy(), c.trusted)
 		}
 		if c.trusted && r.Warning() != "" {
-			t.Errorf("%s: 可信时不该有告警: %q", name, r.Warning())
+			t.Errorf("%s: there should be no warning when it is trustworthy: %q", name, r.Warning())
 		}
 	}
 }
 
-// 入口 302 到站外主机: 警告点名那个主机、状态码和下一步该做什么。
+// The entry 302s to an off-site host: the warning names that host, the status code and what to do
+// next.
 func TestWarningNamesOffsiteRedirect(t *testing.T) {
 	s := Summary{Pages: 1, InjectionPoints: 1, Diagnostics: &Diagnostics{
 		Entry: []EntryOutcome{{URL: "https://www.t.example/", Status: 302, Redirect: "idp.example.net"}},
 	}}
 	w := Build(nil, time.Now(), nil, s).Warning()
-	for _, want := range []string{"入口 302 -> idp.example.net (超出作用域)", "扫描没有进入站点", `--scope "idp.example.net"`, "--cookie", "https://www.t.example/"} {
+	for _, want := range []string{"entry 302 -> idp.example.net (out of scope)", "the scan did not enter the site", `--scope "idp.example.net"`, "--cookie", "https://www.t.example/"} {
 		if !strings.Contains(w, want) {
-			t.Errorf("警告里缺 %q:\n%s", want, w)
+			t.Errorf("the warning is missing %q:\n%s", want, w)
 		}
 	}
-	// 对照: 没有账目时还是原来那段"纯接口主机"的说明, 一个字没变。
+	// control: with no ledger it is still the same old passage about an "API-only host", not a
+	// word changed.
 	plain := Build(nil, time.Now(), nil, Summary{Pages: 1, InjectionPoints: 1}).Warning()
-	if !strings.Contains(plain, "纯接口主机的典型形态") || strings.Contains(plain, "idp.example.net") {
-		t.Errorf("没有账目时应当是原来的说明: %q", plain)
+	if !strings.Contains(plain, "the classic shape of an API-only host") || strings.Contains(plain, "idp.example.net") {
+		t.Errorf("with no ledger it should be the original passage: %q", plain)
 	}
 }
 
@@ -72,54 +77,56 @@ func TestWarningNamesEntryErrorStatus(t *testing.T) {
 		Entry: []EntryOutcome{{URL: "https://t.example/", Status: 404}},
 	}}
 	w := Build(nil, time.Now(), nil, s).Warning()
-	if !strings.Contains(w, "入口返回 HTTP 404") {
-		t.Errorf("警告里应当说入口返回 404: %q", w)
+	if !strings.Contains(w, "the entry returned HTTP 404") {
+		t.Errorf("the warning should say the entry returned 404: %q", w)
 	}
 	s.Diagnostics.Entry[0] = EntryOutcome{URL: "https://t.example/", Status: 301}
-	if w := Build(nil, time.Now(), nil, s).Warning(); !strings.Contains(w, "入口返回 301 跳转") {
-		t.Errorf("站内跳转没跟进的入口应当单独说: %q", w)
+	if w := Build(nil, time.Now(), nil, s).Warning(); !strings.Contains(w, "the entry returned a 301 redirect") {
+		t.Errorf("an entry whose in-site redirect was not followed should be said separately: %q", w)
 	}
 }
 
-// 被页数 / 深度上限截断在入口页: 别说"加大深度没有用", 那是反话。
+// Truncated by the page / depth cap at the entry page: do not say "a larger depth will not help",
+// that is the opposite of the truth.
 func TestEntryOnlyWithCapDoesNotClaimDepthIsUseless(t *testing.T) {
 	s := Summary{Pages: 1, InjectionPoints: 1, Coverage: &Coverage{DepthCapped: 12}}
 	w := Build(nil, time.Now(), nil, s).Warning()
-	if strings.Contains(w, "加大深度没有用") || !strings.Contains(w, "上限截断") {
-		t.Errorf("被深度截断时应当提示调上限: %q", w)
+	if strings.Contains(w, "a larger depth will not help") || !strings.Contains(w, "truncated by a cap") {
+		t.Errorf("when truncated by the depth cap it should suggest raising the cap: %q", w)
 	}
 }
 
-// 0 页: 警告点名主要失败原因和下一步。
+// 0 pages: the warning names the dominant failure cause and what to do next.
 func TestZeroPageWarningNamesDominantFailureClass(t *testing.T) {
 	d := &Diagnostics{Fetch: &FetchHealth{Attempts: 9, Failures: 9, Errors: []ErrorClass{
 		{Class: ErrClassRefused, Count: 7, Example: `Get "http://127.0.0.1:1/": dial tcp 127.0.0.1:1: connectex: refused`},
 		{Class: ErrClassTimeout, Count: 2},
 	}}}
 	w := Build(nil, time.Now(), nil, Summary{Pages: 0, Diagnostics: d}).Warning()
-	for _, want := range []string{"一个页面都没抓到", "主要原因: 连接被拒绝 (refused), 共 7 次", "connectex", "协议"} {
+	for _, want := range []string{"not a single page was fetched", "main cause: connection refused (refused), 7 times", "connectex", "protocol"} {
 		if !strings.Contains(w, want) {
-			t.Errorf("0 页警告里缺 %q:\n%s", want, w)
+			t.Errorf("the 0-page warning is missing %q:\n%s", want, w)
 		}
 	}
-	// 入口自己被挡在门外
+	// The entry itself was blocked at the door
 	d2 := &Diagnostics{Entry: []EntryOutcome{{URL: "http://t.example/logout", Class: ErrClassSkippedDangerous}}}
 	w2 := Build(nil, time.Now(), nil, Summary{Pages: 0, Diagnostics: d2}).Warning()
-	if !strings.Contains(w2, "破坏性操作关键字") || !strings.Contains(w2, "一个请求都没发") {
-		t.Errorf("入口被危险关键字挡下时应当说清楚: %q", w2)
+	if !strings.Contains(w2, "destructive-action keyword") || !strings.Contains(w2, "no request was sent") {
+		t.Errorf("when the entry is stopped by a destructive keyword it should say so plainly: %q", w2)
 	}
-	// 对照: 没有账目的 0 页警告一个字没变。
-	if got := Build(nil, time.Now(), nil, Summary{Pages: 0}).Warning(); got != "扫描未能进行: 一个页面都没抓到。请确认目标可达, 以及作用域配置是否正确。" {
-		t.Errorf("没有账目时 0 页警告变了: %q", got)
+	// control: the 0-page warning with no ledger has not a word changed.
+	if got := Build(nil, time.Now(), nil, Summary{Pages: 0}).Warning(); got != "the scan could not proceed: not a single page was fetched. Check that the target is reachable and that the scope is configured correctly." {
+		t.Errorf("the 0-page warning with no ledger has changed: %q", got)
 	}
 }
 
-// JSON: 没有账目时没有 diagnostics 这一项 (命令行 JSON 一字不差); 有账目时字段名稳定;
-// 账目不进 Coverage.Any() —— 读 JSON 的脚本把 coverage 当截断标志。
+// JSON: with no ledger there is no diagnostics item (the CLI JSON is word for word the same); with
+// a ledger the field names are stable; and the ledger does not enter Coverage.Any() -- a script
+// reading the JSON treats coverage as the truncation flag.
 func TestDiagnosticsJSONContract(t *testing.T) {
 	plain, _ := json.Marshal(Build([]string{"x"}, time.Now(), nil, Summary{Pages: 20, Endpoints: 9}).Summary)
 	if strings.Contains(string(plain), "diagnostics") {
-		t.Errorf("没有账目时不该有这一项: %s", plain)
+		t.Errorf("with no ledger this item should not be there: %s", plain)
 	}
 
 	d := &Diagnostics{
@@ -147,29 +154,30 @@ func TestDiagnosticsJSONContract(t *testing.T) {
 		`"offsite_stub_renders"`, `"offsite_stub_skipped"`,
 	} {
 		if !strings.Contains(string(b), key) {
-			t.Errorf("JSON 里缺 %s", key)
+			t.Errorf("the JSON is missing %s", key)
 		}
 	}
 	var back Summary
 	if err := json.Unmarshal(b, &back); err != nil || back.Diagnostics == nil || back.Diagnostics.Crawl.SigFolded != 5 {
-		t.Errorf("往返失败: %v %+v", err, back.Diagnostics)
+		t.Errorf("the round trip failed: %v %+v", err, back.Diagnostics)
 	}
 
-	// 账目不是截断: 不影响 Coverage.Any(), 也不会让 coverage 出现。
+	// A ledger is not a truncation: it does not affect Coverage.Any(), and it does not make
+	// coverage appear.
 	if (&Coverage{}).Any() {
-		t.Error("空 coverage 不该算截断")
+		t.Error("an empty coverage should not count as a truncation")
 	}
 	if Build(nil, time.Now(), nil, Summary{Diagnostics: d}).Summary.Coverage != nil {
-		t.Error("带账目不该顺带产生 coverage")
+		t.Error("carrying a ledger should not produce a coverage along the way")
 	}
 }
 
-// 老记录 (没有 diagnostics 这一项) 照常读得进来。
+// An old record (with no diagnostics item) still loads as usual.
 func TestOldSummaryWithoutDiagnosticsLoads(t *testing.T) {
 	var s Summary
 	old := `{"requests":10,"pages":2,"endpoints":1,"injection_points":1,"reflected_points":0,"protected_points":0,
 	"payloads_sent":0,"browser_checks":0,"blocked_requests":0,"by_severity":{},"by_kind":{},"by_confidence":{},"coverage":{}}`
 	if err := json.Unmarshal([]byte(old), &s); err != nil || s.Diagnostics != nil || s.Pages != 2 {
-		t.Errorf("老记录读取失败: %v %+v", err, s)
+		t.Errorf("reading the old record failed: %v %+v", err, s)
 	}
 }

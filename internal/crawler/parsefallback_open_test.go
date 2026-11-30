@@ -7,13 +7,20 @@ import (
 	"testing"
 )
 
-// 后备解析器里"栈中每个标签名打开了几个"的计数表 (open) 必须随弹栈清理: 计数归零就删键。
+// The count table in the fallback parser holding "how many of each tag name are open in the stack"
+// (open) must be cleaned up as the stack pops: the key is deleted once the count reaches zero.
 //
-// 恶意页面: 先把栈顶到 520 层逼 html.Parse 报错进后备, 再来 29 万个互不相同的标签名 (撞上节点数上限被截断, map 最多涨到上限那么多个名字) <t000001>x</t000001> ……
-// 每个开了又关。不删键的话 map 只增不减, 一路涨到节点数上限 (实测多分配 14 MB); 删了, 它始终只有栈里真正打开的那几个名字。
+// Hostile page: first push the stack top to 520 levels to force html.Parse to error out and enter
+// the fallback, then 290,000 mutually distinct tag names (it runs into the node cap and is
+// truncated, so the map can grow to at most as many names as that cap) <t000001>x</t000001> ...
+// each opened and closed again. Without deleting the key the map only ever grows, all the way up to
+// the node cap (measured: 14 MB more allocated); with the delete it only ever holds the handful of
+// names genuinely open in the stack.
 //
-// 判据是分配量, 不看耗时, 结果是确定的: 对照页和测试页逐字节等长 —— 对照页 29 万次用同一个标签名,
-// 测试页 29 万个互不相同的名字 (宽度固定, 字符串分配一样大), 唯一的差别就是 map 要不要装 29 万个键。
+// The criterion is the allocation volume, not the elapsed time, so the result is deterministic: the
+// control page and the test page are byte-for-byte the same length -- the control page uses the same
+// tag name 290,000 times, the test page 290,000 mutually distinct names (fixed width, so the string
+// allocation is the same size), and the only difference is whether the map has to hold 290,000 keys.
 func TestFallbackOpenCountMapIsCleanedUp(t *testing.T) {
 	deep := strings.Repeat("<div>", 520) + strings.Repeat("</div>", 520)
 	build := func(unique bool) []byte {
@@ -36,10 +43,11 @@ func TestFallbackOpenCountMapIsCleanedUp(t *testing.T) {
 			runtime.ReadMemStats(&a)
 			doc, res := parseBounded(body)
 			runtime.ReadMemStats(&b)
-			// 29 万对标签 (每对两个节点) 远超节点数上限, 后备树会在 maxFallbackNodes 处截断 —— 这正是要的:
-			// map 能涨到的最大规模就是上限那么多个互不相同的名字。
+			// 290,000 tag pairs (two nodes each) are far beyond the node cap, so the fallback tree
+			// gets truncated at maxFallbackNodes -- which is exactly what is wanted: the largest the
+			// map can grow to is as many mutually distinct names as that cap.
 			if doc == nil || !res.truncated {
-				t.Fatalf("用例失效: doc=%v truncated=%v", doc != nil, res.truncated)
+				t.Fatalf("the case is void: doc=%v truncated=%v", doc != nil, res.truncated)
 			}
 			if d := b.TotalAlloc - a.TotalAlloc; d < best {
 				best = d
@@ -48,18 +56,20 @@ func TestFallbackOpenCountMapIsCleanedUp(t *testing.T) {
 		return best
 	}
 	same, uniq := alloc(build(false)), alloc(build(true))
-	t.Logf("同名 %.1f MB, 29 万个不同名字 %.1f MB", float64(same)/1e6, float64(uniq)/1e6)
-	// 不同名字的 map 键如果不删, 多出 14 MB 左右; 留 6 MB 的余量给计数噪声
+	t.Logf("same name %.1f MB, 290,000 distinct names %.1f MB", float64(same)/1e6, float64(uniq)/1e6)
+	// If the map keys for the distinct names are not deleted, that is about 14 MB more; leave 6 MB of
+	// headroom for counting noise
 	if uniq > same+6<<20 {
-		t.Errorf("open 计数表没有随弹栈清理: 不同名字比同名多分配 %.1f MB", float64(uniq-same)/1e6)
+		t.Errorf("the open count table is not cleaned up as the stack pops: distinct names allocated %.1f MB more than the same name", float64(uniq-same)/1e6)
 	}
 }
 
-// 删键不能改变语义: 名字归零后再来的结束标签是孤立的 (忽略), 名字重新打开后又能正常匹配。
+// Deleting the key must not change the semantics: an end tag arriving after the name has gone to
+// zero is an orphan (ignored), and once the name is opened again it matches normally.
 func TestFallbackOpenCountReopenAfterCleanup(t *testing.T) {
 	in := `<div><b>1</b></b><b>2</b></div><b>3</b></b>`
 	doc, _ := parseBounded([]byte(in))
 	if got, want := strings.TrimSpace(dumpTree(doc)), `div(b(1) b(2)) b(3)`; got != want {
-		t.Errorf("得到 %s, 期望 %s", got, want)
+		t.Errorf("got %s, want %s", got, want)
 	}
 }

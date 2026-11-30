@@ -16,8 +16,8 @@ import (
 	"github.com/r1s1226/rscan/internal/httpx"
 )
 
-// reconRequests 起一个本机站点 (只有 "/" 返回 index, 其余路径回显 body / note / q 之类的参数), 抓取 + 侦察一遍,
-// 返回服务端收到的所有请求 ("方法 路径 请求体或查询串")。
+// reconRequests starts a local site (only "/" returns index, every other path reflects parameters such as body / note / q),
+// crawls and reconnoitres it once, and returns every request the server received ("method path body-or-query-string").
 func reconRequests(t *testing.T, index string) []string {
 	t.Helper()
 	var (
@@ -51,7 +51,7 @@ func reconRequests(t *testing.T, index string) []string {
 	cli := httpx.New(cfg)
 	cw := crawler.New(cfg, cli)
 	if err := cw.Run(ctx); err != nil {
-		t.Fatalf("抓取失败: %v", err)
+		t.Fatalf("crawl failed: %v", err)
 	}
 	New(cfg, cli, nil).ScanRecon(ctx, cw.Points())
 
@@ -60,9 +60,9 @@ func reconRequests(t *testing.T, index string) []string {
 	return append([]string(nil), reqs...)
 }
 
-// 复现 (审查者, 下拉框占位项): 动作字段名不在动词字段表里的下拉框 bulk_action, 占位项 value="" 后面是 delete。
-// 改前 (H1 跳过占位项): 侦察 POST 出 bulk_action=delete。现在默认值和改动前一致 ("Choose an action"), 绝不发 delete。
-// 同页的单选组 [delete, keep] 没人选中: 默认也和改动前一致 (取最后一个 keep), 不翻成 delete。
+// Reproduction (reviewer, select placeholder option): a bulk_action select whose action field name is not in the verb-field table, with the placeholder option value="" followed by delete.
+// Before the change (H1 skipped the placeholder option): recon POSTed bulk_action=delete. Now the default value is identical to before the change ("Choose an action"), and delete is never sent.
+// The radio group [delete, keep] on the same page has nothing selected: the default is identical to before the change here too (take the last one, keep), and is not flipped to delete.
 func TestReconNeverPostsDestructiveSelectOrRadioDefaults(t *testing.T) {
 	const index = `<html><body>
 <form method="post" action="/bulk">
@@ -77,7 +77,7 @@ func TestReconNeverPostsDestructiveSelectOrRadioDefaults(t *testing.T) {
 </form>
 </body></html>`
 	reqs := reconRequests(t, index)
-	// 被探测的那个字段会换成探针值, 只有"另一个字段被探测"的请求里它才带默认值: 至少要看到一次默认值原样发出
+	// the field being probed is swapped for the probe value, so it only carries its default value in the requests where "the other field is being probed": the default value must be seen sent verbatim at least once
 	bulk, pick := 0, 0
 	for _, r := range reqs {
 		parts := strings.SplitN(r, " ", 3)
@@ -85,42 +85,42 @@ func TestReconNeverPostsDestructiveSelectOrRadioDefaults(t *testing.T) {
 		for k, vs := range vals {
 			for _, v := range vs {
 				if strings.EqualFold(v, "delete") {
-					t.Errorf("侦察阶段发出了删除类默认值: %s (字段 %s)", r, k)
+					t.Errorf("the recon stage sent a destructive default value: %s (field %s)", r, k)
 				}
 			}
 		}
 		switch parts[1] {
 		case "/bulk":
 			if vals.Get("bulk_action") == "Choose an action" {
-				bulk++ // 与改动前一致 (占位项文字)
+				bulk++ // identical to before the change (the placeholder option's text)
 			}
 		case "/pick":
 			if vals.Get("choice") == "keep" {
-				pick++ // 与改动前一致 (没人选中取最后一个)
+				pick++ // identical to before the change (nothing selected, take the last one)
 			}
 		}
 	}
 	if bulk == 0 || pick == 0 {
-		t.Errorf("默认值应与改动前一致 (bulk_action=Choose an action 的请求 %d 个, choice=keep 的请求 %d 个), 实际请求 %v", bulk, pick, reqs)
+		t.Errorf("the default values should be identical to before the change (%d requests with bulk_action=Choose an action, %d requests with choice=keep), got requests %v", bulk, pick, reqs)
 	}
 }
 
-// 复现 (审查者, 序号错位): 表格里的 Delete 表单加上被寄养出去的 <ul><form>, 词法顺序和 DOM 顺序互换。
-// 改前: 良性的 /search 被当成删除表单丢掉, 删除表单 /posts/5/x 反而多出字段、被 POST 探测 (带着合法令牌的真实删除)。
-// 现在 /posts/5/x 一个 POST 都不发, /search 照旧被探测。
+// Reproduction (reviewer, index mismatch): the Delete form in a table plus a fostered-out <ul><form>, so lexical order and DOM order swap places.
+// Before the change: the benign /search was taken for a delete form and dropped, while the delete form /posts/5/x instead gained extra fields and was probed with POST (a real deletion carrying a valid token).
+// Now not a single POST goes to /posts/5/x, and /search is probed as before.
 func TestReconSwappedFormsNeverPostsDeleteEndpoint(t *testing.T) {
 	const index = `<html><body><table><form action="/posts/5/x" method="post"><input type="hidden" name="authenticity_token" value="tok"><button type="submit">Delete</button></form><input name="hdr"><ul><form action="/search" method="get"><input name="q"><button>Search</button></form></ul></table></body></html>`
 	reqs := reconRequests(t, index)
 	search := 0
 	for _, r := range reqs {
 		if strings.HasPrefix(r, "POST /posts/5/x") {
-			t.Errorf("Delete 表单不该被 POST 探测: %s", r)
+			t.Errorf("the Delete form should not be probed with POST: %s", r)
 		}
 		if strings.HasPrefix(r, "GET /search") {
 			search++
 		}
 	}
 	if search == 0 {
-		t.Errorf("良性的 /search 必须照旧被探测, 实际请求 %v", reqs)
+		t.Errorf("the benign /search must still be probed, got requests %v", reqs)
 	}
 }

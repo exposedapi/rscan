@@ -15,32 +15,40 @@ import (
 	"github.com/r1s1226/rscan/internal/model"
 )
 
-// 这一组测试守的是"会话令牌只参与去重、不改写任何要抓取或要登记的 URL"。
+// This group of tests guards "a session token takes part in deduplication only, it rewrites no
+// URL that is to be fetched or registered".
 //
-// 背景: 爬虫没有 Cookie 罐, Tomcat 对无 Cookie 的客户端把会话 ID 写进每条链接
-// (/list;jsessionid=8F3A...), 而且一旦会话建立, 之后每条链接带的都是同一个 ID。
-// 服务端的会话状态 (比如"先看过 /list 才允许进 /private") 就靠这个 ID 接续 ——
-// 令牌是爬虫唯一的会话连续性。上一版把令牌从要抓取的地址里剥掉, 后面的私有页面
-// 全部 403, 整片区域连同里面的查询参数都丢了。
+// Background: the crawler has no cookie jar, and Tomcat writes the session ID into every link for
+// a cookieless client (/list;jsessionid=8F3A...); moreover, once the session is established,
+// every link after that carries the same ID. The server-side session state (for instance "only a
+// session that has seen /list is allowed into /private") is carried on by that ID -- the token is
+// the crawler's only session continuity. The previous version stripped the token out of the URLs
+// to be fetched, every private page after that returned 403, and the whole area together with the
+// query parameters inside it was lost.
 //
-// 现在的做法: 令牌只用来算去重键。同一个页面换个令牌再出现, 只抓、只登记先到的那一个;
-// 抓取用的、登记进注入点的都是服务端原样给出的带令牌地址。
+// How it works now: the token is used only to compute the dedup key. When the same page turns up
+// again with a different token, only the first to arrive is fetched and registered; the URL used
+// for fetching and the URL registered as an injection point are both the tokenised URL the server
+// gave, verbatim.
 
 var (
 	c2SessRe = regexp.MustCompile(`;jsessionid=([^/?#;]*)`)
 	c2AspSes = regexp.MustCompile(`^/\(S\(([^)]*)\)\)`)
 )
 
-// c2TomcatSite 模拟"会话状态存在服务端、令牌稳定"的 Tomcat 式站点。
+// c2TomcatSite simulates a Tomcat-style site with "the session state on the server and a stable
+// token".
 //
-//	/                  新会话, 链到 /list
-//	/list              把会话标记为"看过 list", 链到 /private/report
-//	/private/report    没看过 list 的会话一律 403; 链到 /private/deep?x=1
-//	/private/deep      同上, 回显 x
+//	/                  a new session, links to /list
+//	/list              marks the session as "has seen list", links to /private/report
+//	/private/report    403 for every session that has not seen list; links to /private/deep?x=1
+//	/private/deep      same as above, reflects x
 //
-// 请求带的令牌不认识 (或没带) 就新开一个会话, 和真实容器一样。
+// A token on the request that is not recognised (or absent) opens a new session, just like a real
+// container.
 //
-// mode 为 "jsessionid" 时令牌写成 /list;jsessionid=<id>, 为 "aspnet" 时写成 /(S(<id>))/list。
+// When mode is "jsessionid" the token is written as /list;jsessionid=<id>, and when it is
+// "aspnet" as /(S(<id>))/list.
 type c2TomcatSite struct {
 	srv  *httptest.Server
 	mode string
@@ -126,10 +134,13 @@ func (s *c2TomcatSite) sortedPages(c *Crawler) []string {
 	return out
 }
 
-// 令牌稳定、状态在服务端的站点: 私有区域必须照样爬得到, 里面的查询参数必须登记成注入点,
-// 而且登记进去的基准地址要带着令牌 —— 扫描阶段用它发请求, 没有令牌就是 403, 等于没登记。
+// A site with a stable token and the state on the server: the private area must still be
+// crawlable, the query parameters inside it must be registered as injection points, and the base
+// URL that is registered has to carry the token -- the scanning stage sends its requests with it,
+// and without the token it is a 403, which amounts to not having registered it at all.
 //
-// 期望和"没有任何会话令牌处理"的原始实现完全一致 (原始实现在这个站点上抓到 4 个页面)。
+// The expectation is identical to the original implementation that had no session token handling
+// at all (the original implementation fetched 4 pages on this site).
 func TestStableSessionTokenKeepsPrivateAreaReachable(t *testing.T) {
 	for _, mode := range []string{"jsessionid", "aspnet"} {
 		t.Run(mode, func(t *testing.T) {
@@ -139,10 +150,10 @@ func TestStableSessionTokenKeepsPrivateAreaReachable(t *testing.T) {
 			want := []string{"/", "/list", "/private/deep?x=1", "/private/report"}
 			got := site.sortedPages(c)
 			if strings.Join(got, " ") != strings.Join(want, " ") {
-				t.Errorf("页面 %v, 期望 %v (私有区域丢了 = 会话令牌被剥掉了)", got, want)
+				t.Errorf("pages %v, want %v (the private area lost = the session token was stripped)", got, want)
 			}
 			if site.denied != 0 {
-				t.Errorf("服务端对爬虫回了 %d 次 403: 爬虫请求了没带令牌的私有页面", site.denied)
+				t.Errorf("the server returned 403 to the crawler %d times: the crawler requested a private page carrying no token", site.denied)
 			}
 
 			var x *model.InjectionPoint
@@ -152,17 +163,19 @@ func TestStableSessionTokenKeepsPrivateAreaReachable(t *testing.T) {
 				}
 			}
 			if x == nil {
-				t.Fatal("/private/deep 上的查询参数 x 没有登记成注入点")
+				t.Fatal("the query parameter x on /private/deep was not registered as an injection point")
 			}
 			if !strings.Contains(x.Base.URL, ";jsessionid=SID") && !strings.Contains(x.Base.URL, "/(S(SID") {
-				t.Errorf("注入点的基准地址必须原样带着令牌, 否则扫描时进不去这个页面: %s", x.Base.URL)
+				t.Errorf("the injection point's base URL must carry the token verbatim, otherwise the scan cannot get into this page: %s", x.Base.URL)
 			}
 		})
 	}
 }
 
-// 起始地址是使用者从浏览器里贴来的, 上面带着会话令牌: 必须原样抓取。
-// 服务端这里没有令牌就 403 —— 剥掉令牌的实现连起始页都进不去。
+// The start URL was pasted by the user out of a browser and carries a session token on it: it
+// must be fetched verbatim.
+// The server here returns 403 without a token -- an implementation that strips the token cannot
+// even get into the start page.
 func TestPastedStartURLKeepsItsSessionToken(t *testing.T) {
 	var mu sync.Mutex
 	var uris []string
@@ -190,15 +203,16 @@ func TestPastedStartURLKeepsItsSessionToken(t *testing.T) {
 		}
 	}
 	if !asked {
-		t.Fatalf("起始地址必须原样请求, 服务端见到: %v", uris)
+		t.Fatalf("the start URL must be requested verbatim, the server saw: %v", uris)
 	}
 	if len(c.Pages()) != 2 {
-		t.Errorf("应当抓到起始页和 /inner 共 2 页, 实际 %v", c.Pages())
+		t.Errorf("should fetch the start page and /inner, 2 pages in all, got %v", c.Pages())
 	}
 }
 
-// 表单的提交地址上带着令牌 (服务端改写过): 注入点的基准地址必须原样保留,
-// 提交地址本身也要用原样的写法去抓。
+// The form's action URL carries a token (the server rewrote it): the injection point's base URL
+// must be kept verbatim, and the action URL itself has to be fetched in the form it was given
+// too.
 func TestFormActionKeepsSessionToken(t *testing.T) {
 	var mu sync.Mutex
 	var uris []string
@@ -224,10 +238,10 @@ func TestFormActionKeepsSessionToken(t *testing.T) {
 		}
 	}
 	if q == nil {
-		t.Fatal("表单字段 q 没有登记成注入点")
+		t.Fatal("the form field q was not registered as an injection point")
 	}
 	if !strings.Contains(q.Base.URL, "/search;jsessionid=FORM1") {
-		t.Errorf("表单注入点的基准地址必须原样带着令牌: %s", q.Base.URL)
+		t.Errorf("the form injection point's base URL must carry the token verbatim: %s", q.Base.URL)
 	}
 	mu.Lock()
 	defer mu.Unlock()
@@ -238,12 +252,12 @@ func TestFormActionKeepsSessionToken(t *testing.T) {
 		}
 	}
 	if !seen {
-		t.Errorf("GET 表单的提交地址应当按原样抓取, 服务端见到: %v", uris)
+		t.Errorf("a GET form's action URL should be fetched verbatim, the server saw: %v", uris)
 	}
 }
 
-// 表单每个页面都带一个全新的令牌 (无 Cookie 客户端上的 Tomcat): 同一个 /search 的字段 q
-// 只该登记一次, 不能每个页面一个。
+// The form carries a brand-new token on every page (Tomcat with a cookieless client): the field q
+// of one and the same /search should be registered only once, not once per page.
 func TestFormActionFreshTokenPerPageRegistersOnce(t *testing.T) {
 	const n = 10
 	var ctr atomic.Int64
@@ -271,20 +285,23 @@ func TestFormActionFreshTokenPerPageRegistersOnce(t *testing.T) {
 		if p.Location == model.LocForm && p.Name == "q" {
 			forms++
 			if !strings.Contains(p.Base.URL, ";jsessionid=") {
-				t.Errorf("表单注入点要原样带令牌: %s", p.Base.URL)
+				t.Errorf("a form injection point has to carry the token verbatim: %s", p.Base.URL)
 			}
 		}
 	}
 	if forms != 1 {
-		t.Errorf("%d 个页面各带一个换了令牌的同一表单, 字段 q 应当只登记 1 次, 实际 %d 次", n+1, forms)
+		t.Errorf("%d pages each carry the same form with a changed token, the field q should be registered only 1 time, got %d times", n+1, forms)
 	}
 }
 
-// 令牌每条链接都换 (会话 ID 每次重发) 的站点: 抓取要有界, 而且不能靠"剥掉令牌"。
+// A site that changes the token on every link (the session ID is reissued every time): the crawl
+// must be bounded, and it must not rely on "stripping the token".
 //
-// 上一版靠剥令牌把它压到"页面数 x 1"; 这一版靠去重键: 同一个页面 (令牌之外的部分相同)
-// 最多抓一次带令牌的写法。服务端见到的请求不超过真实页面数的两倍, 页面数和对照站点一致,
-// 注入点是"每个真实页面几个", 而不是改前的两万多个。
+// The previous version relied on stripping the token to squeeze it down to "page count x 1"; this
+// version relies on the dedup key: the same page (identical apart from the token) is fetched at
+// most once in its tokenised form. The requests the server sees do not exceed twice the real page
+// count, the page count is identical to the control site, and the injection points are "a few per
+// real page" rather than the twenty thousand odd before the change.
 func TestFreshTokenPerLinkStaysBounded(t *testing.T) {
 	const n = 12
 	stripTok := func(s string) string {
@@ -296,7 +313,8 @@ func TestFreshTokenPerLinkStaysBounded(t *testing.T) {
 		{"aspnet", "plain-asp"},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
-			// 页数上限压小: 改前的放大是几何级的, 压小之后失败得又快又干净。
+			// squeeze the page cap down: the amplification before the change was geometric, and
+			// once it is squeezed down the failure is fast and clean.
 			tune := func(cfg *config.Config) { cfg.MaxPages = 300 }
 
 			srv, hits := c2SessionSite(t, tc.mode, n)
@@ -306,7 +324,7 @@ func TestFreshTokenPerLinkStaysBounded(t *testing.T) {
 
 			got := hits.list()
 			if max := 2 * (n + 1); len(got) > max {
-				t.Errorf("%s: 服务端见到 %d 个请求, 真实页面只有 %d 个 (上限 %d): 会话令牌被当成了新页面", tc.mode, len(got), n+1, max)
+				t.Errorf("%s: the server saw %d requests while there are only %d real pages (cap %d): the session token was taken for a new page", tc.mode, len(got), n+1, max)
 			}
 			perPage := map[string]int{}
 			for _, u := range got {
@@ -314,27 +332,33 @@ func TestFreshTokenPerLinkStaysBounded(t *testing.T) {
 			}
 			for u, k := range perPage {
 				if k > 2 {
-					t.Errorf("%s: 真实页面 %s 被请求了 %d 次, 同一个页面最多带令牌一次、不带令牌一次", tc.mode, u, k)
+					t.Errorf("%s: the real page %s was requested %d times, one and the same page may go at most once with a token and once without", tc.mode, u, k)
 				}
 			}
 			if a, b := len(c.Pages()), len(pc.Pages()); a != b {
-				t.Errorf("页面数 %d, 对照站点 %d", a, b)
+				t.Errorf("page count %d, control site %d", a, b)
 			}
-			// 注入点: 对照站点每个页面有一小撮; 这里允许多出令牌段本身带来的那几个 (ASP.NET 的
-			// /(S(..))/ 是一个真实的路径段), 但不能随链接数放大。改前是两万多个。
+			// injection points: the control site has a handful per page; here the few that the
+			// token segment itself brings are allowed (ASP.NET's /(S(..))/ is a real path
+			// segment), but they must not grow with the link count. Before the change it was
+			// twenty thousand odd.
 			if a, b := len(c.Points()), len(pc.Points()); a > b+4 {
-				t.Errorf("注入点 %d 个, 对照站点 %d 个: 令牌把注入点放大了", a, b)
+				t.Errorf("%d injection points, control site %d: the token amplified the injection points", a, b)
 			}
-			t.Logf("%s: 请求 %d 个, 页面 %d 个, 注入点 %d 个; 对照站点 请求 %d 个, 页面 %d 个, 注入点 %d 个",
+			t.Logf("%s: %d requests, %d pages, %d injection points; control site %d requests, %d pages, %d injection points",
 				tc.mode, len(got), len(c.Pages()), len(c.Points()), len(phits.list()), len(pc.Pages()), len(pc.Points()))
 		})
 	}
 }
 
-// 混合情形: 站点地图之类的来源给的是不带令牌的地址, 页面链接给的是带令牌的地址。
-// 不带令牌的请求没有会话, 私有页面对它一律 403 —— 它不能顶替带令牌的那次去重,
-// 否则真正带着会话的 /private/report 被当成"已经抓过"丢掉, 整片私有区域再也到不了。
-// 改前 (原始实现) 两种写法各抓一次, 私有区域可达。
+// Mixed case: a source such as the sitemap gives the URL without a token, while the page links
+// give it with a token.
+// A request with no token has no session and every private page returns 403 to it -- it must not
+// take the place of the tokenised one in the deduplication, or the /private/report that really
+// carries the session gets dropped as "already fetched" and the whole private area can never be
+// reached again.
+// Before the change (the original implementation) each of the two forms was fetched once and the
+// private area was reachable.
 func TestTokenlessSeedDoesNotShadowTokenisedLink(t *testing.T) {
 	for _, mode := range []string{"jsessionid", "aspnet"} {
 		t.Run(mode, func(t *testing.T) {
@@ -351,15 +375,17 @@ func TestTokenlessSeedDoesNotShadowTokenisedLink(t *testing.T) {
 				}
 			}
 			if !found {
-				t.Errorf("不带令牌的种子 /private/report 顶掉了带令牌的链接, 私有区域没到: 页面 %v", site.sortedPages(c))
+				t.Errorf("the tokenless seed /private/report shadowed the tokenised link and the private area was not reached: pages %v", site.sortedPages(c))
 			}
 		})
 	}
 }
 
-// 最坏情形: 每个页面同时被"不带令牌"和"带全新令牌"两种写法链到。
-// 这两种写法各占一个去重名额, 所以每个真实页面最多被抓两次 —— 这就是放大的上界,
-// 不随链接数增长。改前 (原始实现) 每条带新令牌的链接都是一次新抓取。
+// Worst case: every page is linked to in both forms at once, "without a token" and "with a
+// brand-new token".
+// The two forms take one dedup slot each, so every real page is fetched at most twice -- that is
+// the upper bound of the amplification, and it does not grow with the link count. Before the
+// change (the original implementation) every link with a new token was a fresh fetch.
 func TestTokenlessAndTokenisedVariantsBoundedToTwoPerPage(t *testing.T) {
 	const n = 8
 	var ctr atomic.Int64
@@ -394,20 +420,21 @@ func TestTokenlessAndTokenisedVariantsBoundedToTwoPerPage(t *testing.T) {
 		}
 	}
 	if len(perPage) != n {
-		t.Errorf("应当抓到 %d 个真实页面, 实际 %d 个: %v", n, len(perPage), perPage)
+		t.Errorf("should fetch %d real pages, got %d: %v", n, len(perPage), perPage)
 	}
 	for u, k := range perPage {
 		if k > 2 {
-			t.Errorf("页面 %s 被请求了 %d 次, 上界是 2 (不带令牌一次, 带令牌一次)", u, k)
+			t.Errorf("the page %s was requested %d times, the upper bound is 2 (once without a token, once with a token)", u, k)
 		}
 	}
 	if got := len(c.Pages()); got > 2*n+1 {
-		t.Errorf("页面 %d 个, 上界是 %d", got, 2*n+1)
+		t.Errorf("%d pages, the upper bound is %d", got, 2*n+1)
 	}
 }
 
-// 起始地址和喂入的种子 (使用者贴的 URL 列表、归档种子) 走的是另外两条判重路径:
-// 只差会话令牌的几条, 只抓先到的一条, 原样抓取。
+// The start URL and the fed seeds (the user's pasted URL list, archive seeds) go through two other
+// dedup paths: of several that differ only in the session token, only the first to arrive is
+// fetched, and it is fetched verbatim.
 func TestSeedsDifferingOnlyInTokenAreFetchedOnce(t *testing.T) {
 	c := c2NewCrawler(t, "https://a.example.com/")
 	got := c.admitSeeds([]string{
@@ -446,17 +473,18 @@ func TestSeedsDifferingOnlyInTokenAreFetchedOnce(t *testing.T) {
 		if strings.HasPrefix(u, "/start") {
 			starts++
 			if u != "/start;jsessionid=AAAA" {
-				t.Errorf("先到的起始地址应当原样抓取, 服务端见到 %s", u)
+				t.Errorf("the first start URL to arrive should be fetched verbatim, the server saw %s", u)
 			}
 		}
 	}
 	if starts != 1 {
-		t.Errorf("只差令牌的三个起始地址应当只抓 1 次, 实际 %d 次: %v", starts, uris)
+		t.Errorf("three start URLs differing only in the token should be fetched only 1 time, got %d times: %v", starts, uris)
 	}
 }
 
-// collect 层的去重: 同一个页面的多个令牌变体只放行先到的那个, 而且原样放行 (带着令牌);
-// 不带令牌的写法是另一个名额, 不被挤掉。
+// Deduplication at the collect layer: of the several token variants of one page only the first to
+// arrive is let through, and it is let through verbatim (carrying its token); the tokenless form
+// is another slot and is not squeezed out.
 func TestCollectAdmitsFirstTokenVariantVerbatim(t *testing.T) {
 	c := c2NewCrawler(t, "https://a.example.com/")
 	next := c.collect([]string{
@@ -465,7 +493,7 @@ func TestCollectAdmitsFirstTokenVariantVerbatim(t *testing.T) {
 		"https://a.example.com/(S(zzzz))/detail.aspx",
 		"https://a.example.com/(S(yyyy))/detail.aspx",
 		"https://a.example.com/detail.aspx",
-		"https://a.example.com/list;jsessionid=CCCC?p=1", // 查询串不同, 是另一个页面
+		"https://a.example.com/list;jsessionid=CCCC?p=1", // a different query string, so a different page
 	})
 	want := []string{
 		"https://a.example.com/list;jsessionid=AAAA",
@@ -474,46 +502,54 @@ func TestCollectAdmitsFirstTokenVariantVerbatim(t *testing.T) {
 		"https://a.example.com/list;jsessionid=CCCC?p=1",
 	}
 	if strings.Join(next, "\n") != strings.Join(want, "\n") {
-		t.Errorf("待抓地址\n got %v\nwant %v", next, want)
+		t.Errorf("URLs to fetch\n got %v\nwant %v", next, want)
 	}
-	// 第二批里同一页面的新令牌: 已经见过, 不再放行
+	// a new token for the same page in the second batch: already seen, not let through again
 	if again := c.collect([]string{"https://a.example.com/list;jsessionid=DDDD"}); len(again) != 0 {
-		t.Errorf("同一页面换令牌再来不该再放行: %v", again)
+		t.Errorf("the same page coming back with a different token should not be let through again: %v", again)
 	}
 }
 
-// pointsFromURL 是 resp.URL 登记注入点的入口: 同一路径换个令牌再来, 不该再产出新点;
-// 登记进去的是先到的那个带令牌的地址, 原样。
+// pointsFromURL is the entry through which resp.URL registers injection points: the same path
+// coming back with a different token should produce no new point; what is registered is the first
+// tokenised URL to arrive, verbatim.
 func TestPointsFromURLRegistersFirstTokenVariantOnly(t *testing.T) {
 	c := c2NewCrawler(t, "https://a.example.com/")
 	c.pointsFromURL("https://a.example.com/login;jsessionid=AAAA1111?next=1")
 	before := c.Points()
 	if len(before) == 0 {
-		t.Fatal("第一次应当产出注入点")
+		t.Fatal("the first time should produce injection points")
 	}
 	for _, tok := range []string{"BBBB2222", "CCCC3333", "DDDD4444"} {
 		c.pointsFromURL("https://a.example.com/login;jsessionid=" + tok + "?next=1")
 	}
 	after := c.Points()
 	if len(after) != len(before) {
-		t.Errorf("换令牌不该产出新注入点: %d -> %d", len(before), len(after))
+		t.Errorf("a changed token should produce no new injection point: %d -> %d", len(before), len(after))
 	}
 	for _, p := range after {
 		if !strings.Contains(p.Base.URL, "jsessionid=AAAA1111") {
-			t.Errorf("登记的应当是先到的那个带令牌的地址: %s", p.Base.URL)
+			t.Errorf("what is registered should be the first tokenised URL to arrive: %s", p.Base.URL)
 		}
 	}
 }
 
-// 服务端把每个页面都跳到 /login;jsessionid=<新令牌> (Tomcat 对无 Cookie 客户端的做法):
-// 落点上的路径注入点只登记一次, 不是每个页面一个。
+// The server redirects every page to /login;jsessionid=<new token> (what Tomcat does for a
+// cookieless client): the path injection points on the landing are registered only once, not once
+// per page.
 //
-// 数的是"登记了几个注入点、每个位置几次", 而不是"基准地址有几个": /login 有两个注入位置 (末尾追加、
-// 第 0 段), pathPointsFor 对它们逐个占位 (takePathShape 各自加锁), 两个位置之间没有把整条地址锁成一个
-// 原子动作。抓取是并发的, 两个落点 (令牌不同) 交错时, 一个抢到"末尾追加"、另一个抢到"第 0 段" ——
-// 每个位置仍然只登记一次, 覆盖不变, 只是两个点各自挂着哪一个落点的令牌取决于调度。
-// 原来断言"基准地址只有一个"把这种无害的交错也判成失败, 压力下每几百次跑就出现一次 (改动之前的
-// 版本同样), 是测试写得比产品保证的更严, 见 TestLandingPointsFromFreshTokensNeverDuplicate。
+// What is counted is "how many injection points were registered, and how many times each
+// position", not "how many base URLs there are": /login has two injection positions (appended at
+// the end, and segment 0), and pathPointsFor claims them one at a time (takePathShape takes a lock
+// of its own for each), so the whole URL is not locked into one atomic action across the two
+// positions. The crawl is concurrent, so when two landings (with different tokens) interleave, one
+// grabs "appended at the end" and the other grabs "segment 0" -- each position is still registered
+// only once, coverage is unchanged, and all that depends on scheduling is which landing's token
+// each of the two points carries.
+// The old assertion that "there is only one base URL" judged this harmless interleaving a failure
+// too, and under load it turned up about once every few hundred runs (the version before the
+// change just the same); that is a test written stricter than the product guarantees, see
+// TestLandingPointsFromFreshTokensNeverDuplicate.
 func TestRedirectLandingWithFreshTokenRegistersOnce(t *testing.T) {
 	const n = 12
 	var ctr atomic.Int64
@@ -539,7 +575,8 @@ func TestRedirectLandingWithFreshTokenRegistersOnce(t *testing.T) {
 
 	c := c2Crawl(t, []string{srv.URL + "/"}, nil)
 
-	// 一个落点地址能产出几个路径注入点, 就是"只登记一次"该有的总数 (不管来自哪个落点)。
+	// how many path injection points one landing URL can produce is the total that "registered
+	// only once" should come to (no matter which landing they came from).
 	perLanding := model.PathPoints(newRequest(http.MethodGet, srv.URL+"/login;jsessionid=1F0"))
 	perName := map[string]int{}
 	total := 0
@@ -548,35 +585,41 @@ func TestRedirectLandingWithFreshTokenRegistersOnce(t *testing.T) {
 			perName[p.Name]++
 			total++
 			if !strings.Contains(p.Base.URL, ";jsessionid=") {
-				t.Errorf("登记的应当是服务端原样给的带令牌落点: %s", p.Base.URL)
+				t.Errorf("what is registered should be the tokenised landing the server gave verbatim: %s", p.Base.URL)
 			}
 		}
 	}
 	if total != len(perLanding) {
-		t.Errorf("/login 落点上的路径注入点应当共 %d 个 (每个位置一次), 实际 %d 个: %v", len(perLanding), total, perName)
+		t.Errorf("the path injection points on the /login landing should come to %d in all (one per position), got %d: %v", len(perLanding), total, perName)
 	}
 	for name, n := range perName {
 		if n != 1 {
-			t.Errorf("落点上的路径注入点 %s 应当只登记 1 次, 实际 %d 次", name, n)
+			t.Errorf("the path injection point %s on the landing should be registered only 1 time, got %d times", name, n)
 		}
 	}
 }
 
-// 落点令牌每页一换时, 路径注入点不重复登记: 按登记的个数守 (每个位置至多一个), 不按基准地址守。
+// When the landing token changes once per page, path injection points are not registered twice:
+// it is guarded by the number registered (at most one per position), not by the base URL.
 //
-// 分两半:
-//   - 顺序到达 (一个落点接一个落点): 结果是确定的, 先到的落点包办全部位置, 基准地址只有一个。
-//   - 并发到达: 各个位置各自占位, 落点交错时基准地址可以是两个 (见上一条测试的说明), 但每个位置
-//     仍然只登记一次 —— 重复登记才是坏的 (改动之前令牌进了去重键, 十几个落点会登记出十几份)。
+// Two halves:
+//   - sequential arrival (one landing after another): the result is deterministic, the landing
+//     that arrives first takes care of every position, and there is only one base URL.
+//   - concurrent arrival: each position claims its own slot, and when the landings interleave
+//     there can be two base URLs (see the note on the previous test), but each position is still
+//     registered only once -- registering twice is what is bad (before the change the token went
+//     into the dedup key, and a dozen or so landings would register a dozen or so copies).
 //
-// 并发这一半是为了把"基准地址可以不止一个"这件事本身钉住: 它不是缺陷, 也不该被谁悄悄"修"成要求单一落点
-// (那样要把 pathPointsFor 的整个占位过程放进一把锁, 换来的只是同一批点挂同一个令牌, 覆盖不变)。
+// The concurrent half is there to pin down the fact that "there can be more than one base URL" in
+// itself: it is not a defect, and nobody should quietly "fix" it into a requirement for a single
+// landing (that would mean putting the whole claiming process of pathPointsFor inside one lock,
+// buying nothing but the same batch of points carrying the same token, with coverage unchanged).
 func TestLandingPointsFromFreshTokensNeverDuplicate(t *testing.T) {
 	const landings = 16
 	token := func(i int) string { return fmt.Sprintf("https://a.example.com/login;jsessionid=%04X", (i+1)*7919) }
 	want := len(model.PathPoints(newRequest(http.MethodGet, token(0))))
 	if want < 2 {
-		t.Fatalf("测试前提不成立: /login 应当至少有两个路径注入位置, 实际 %d", want)
+		t.Fatalf("test precondition not met: /login should have at least two path injection positions, got %d", want)
 	}
 	landingPoints := func(c *Crawler) (perName map[string]int, bases map[string]bool, total int) {
 		perName, bases = map[string]int{}, map[string]bool{}
@@ -597,10 +640,10 @@ func TestLandingPointsFromFreshTokensNeverDuplicate(t *testing.T) {
 		}
 		perName, bases, total := landingPoints(c)
 		if total != want {
-			t.Errorf("顺序到达 %d 个落点: 路径注入点应共 %d 个, 实际 %d 个: %v", landings, want, total, perName)
+			t.Errorf("%d landings arriving sequentially: the path injection points should come to %d in all, got %d: %v", landings, want, total, perName)
 		}
 		if len(bases) != 1 || !bases[token(0)] {
-			t.Errorf("顺序到达时先到的落点包办全部位置, 基准地址应只有 %s, 实际 %v", token(0), bases)
+			t.Errorf("on sequential arrival the landing that arrives first takes care of every position, the base URL should be only %s, got %v", token(0), bases)
 		}
 	})
 
@@ -623,23 +666,24 @@ func TestLandingPointsFromFreshTokensNeverDuplicate(t *testing.T) {
 			wg.Wait()
 			perName, bases, total := landingPoints(c)
 			if total != want {
-				t.Fatalf("第 %d 轮: 并发到达 %d 个落点, 路径注入点应共 %d 个, 实际 %d 个: %v", r, landings, want, total, perName)
+				t.Fatalf("round %d: %d landings arriving concurrently, the path injection points should come to %d in all, got %d: %v", r, landings, want, total, perName)
 			}
 			for name, n := range perName {
 				if n != 1 {
-					t.Fatalf("第 %d 轮: 路径注入点 %s 应只登记 1 次, 实际 %d 次", r, name, n)
+					t.Fatalf("round %d: the path injection point %s should be registered only 1 time, got %d times", r, name, n)
 				}
 			}
 			if len(bases) > 1 {
 				split++
 			}
 		}
-		t.Logf("并发到达: %d 轮里有 %d 轮两个位置挂在不同落点上 (无害, 各位置仍只登记一次)", rounds, split)
+		t.Logf("concurrent arrival: in %d rounds there were %d in which the two positions hung on different landings (harmless, each position still registered only once)", rounds, split)
 	})
 }
 
-// normalizeURL 一个字节都不改令牌: 抓取、登记用的地址是服务端原样给的。
-// 令牌只在 normalizePassive (归档地址, 令牌早已失效) 里剥掉。
+// normalizeURL does not change one byte of the token: the URLs used for fetching and for
+// registering are the ones the server gave verbatim.
+// The token is stripped only in normalizePassive (archive URLs, where the token expired long ago).
 func TestNormalizeURLKeepsSessionTokensVerbatim(t *testing.T) {
 	for _, tc := range []struct{ in, want string }{
 		{"https://a.com/list;jsessionid=AAA?q=1", "https://a.com/list;jsessionid=AAA?q=1"},
@@ -648,17 +692,18 @@ func TestNormalizeURLKeepsSessionTokensVerbatim(t *testing.T) {
 		{"https://a.com/a;PHPSESSID=abc/b", "https://a.com/a;PHPSESSID=abc/b"},
 	} {
 		if got := normalizeURL(tc.in); got != tc.want {
-			t.Errorf("normalizeURL(%q) = %q, 期望原样保留令牌 %q", tc.in, got, tc.want)
+			t.Errorf("normalizeURL(%q) = %q, want the token kept verbatim %q", tc.in, got, tc.want)
 		}
 	}
-	// 归档里的令牌是过期的, 留着只会让同一页面按会话 ID 裂成几十份: 这里照旧剥掉
+	// a token in the archives is expired, and keeping it only splits one page into dozens by
+	// session ID: here it is stripped as before
 	for _, tc := range []struct{ in, want string }{
 		{"http://a.com/list;jsessionid=AAA?q=1", "https://a.com/list?q=1"},
 		{"http://a.com:80/(S(abc123))/list.aspx", "https://a.com/list.aspx"},
 		{"//a.com/x;PHPSESSID=abc", "https://a.com/x"},
 	} {
 		if got := normalizePassive(tc.in); got != tc.want {
-			t.Errorf("normalizePassive(%q) = %q, 期望 %q", tc.in, got, tc.want)
+			t.Errorf("normalizePassive(%q) = %q, want %q", tc.in, got, tc.want)
 		}
 	}
 }

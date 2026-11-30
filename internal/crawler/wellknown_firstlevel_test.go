@@ -10,12 +10,15 @@ import (
 	"github.com/r1s1226/rscan/internal/config"
 )
 
-// 对照用例: 已发现主机的 robots.txt / sitemap 挪到第 0 层之后读, 老代码 (先读、再抓第 0 层) 拿到的
-// 覆盖面一个都不能少。这个文件里的测试只用 Run 和公共的构造函数, 能原样放到改动之前的代码上跑
-// (那时它们也通过 —— 是"没有变差"的证据, 不是"改前失败"的证据)。
+// control cases: now that the robots.txt / sitemap of discovered hosts is read after level 0, not
+// one bit of the coverage the old code (read first, then fetch level 0) obtained may be lost. The
+// tests in this file use only Run and the public constructors, so they can be dropped unchanged
+// onto the code from before the change (they passed there too -- they are evidence of "nothing
+// got worse", not evidence of "failing before the change").
 
-// 存活的已发现主机: robots.txt 声明的目录和只出现在 sitemap 里的页面, 都要被 Run 抓到;
-// 同一批种子里有连不上的主机 (拨号被拒) 也不影响它们。
+// A live discovered host: the directories declared in robots.txt and the pages that appear only
+// in the sitemap must both be fetched by Run; a host that cannot connect (dial refused) in the
+// same batch of seeds does not affect them.
 func TestLiveDiscoveredHostSeedsAreCrawledThroughRun(t *testing.T) {
 	apex := newWktSite(t, func(w http.ResponseWriter, r *http.Request, o string) {
 		if r.URL.Path == "/" {
@@ -37,7 +40,7 @@ func TestLiveDiscoveredHostSeedsAreCrawledThroughRun(t *testing.T) {
 	})
 	gone := wktHostSite(t, nil, nil)
 	goneURL := gone.origin() + "/"
-	gone.srv.Close() // 拨号被拒
+	gone.srv.Close() // dial refused
 
 	c := wktCrawler(t, wktRoots(apex), []string{goneURL, live.origin() + "/"}, func(cfg *config.Config, _ *Crawler) {
 		cfg.MaxDepth = 1
@@ -49,22 +52,26 @@ func TestLiveDiscoveredHostSeedsAreCrawledThroughRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	if live.count("/admin-area/") == 0 {
-		t.Errorf("robots.txt 里声明的目录没有被抓: %v", live.requests())
+		t.Errorf("the directory declared in robots.txt was not fetched: %v", live.requests())
 	}
 	if live.count("/only-in-sitemap") == 0 {
-		t.Errorf("只在 sitemap 里的页面没有被抓: %v", live.requests())
+		t.Errorf("the page that is only in the sitemap was not fetched: %v", live.requests())
 	}
 	if st := c.WellKnownStats(); st.HostSeeds != 2 {
-		t.Errorf("应采纳 2 个入口 (robots 目录 + sitemap 页面), 账目 %+v", st)
+		t.Errorf("2 entries should be adopted (the robots directory + the sitemap page), ledger %+v", st)
 	}
 }
 
-// 途中到达的种子 (引擎里归档 / 子域侦察并行跑, 结果从 AddSeeds 送进来) 仍然并进第 0 层,
-// 与已发现主机的入口一起抓, 后代拿到完整的深度: --depth 1 时种子的链接 (第 1 层) 要被抓到。
+// The seeds that arrived along the way (the archive / subdomain reconnaissance run in parallel in
+// the engine and their results come in through AddSeeds) are still merged into level 0 and
+// fetched together with the entries of the discovered hosts, so their descendants get the full
+// depth: with --depth 1 the seeds' links (level 1) must be fetched.
 //
-// 读取挪到第 0 层之后, 最省事的写法是不管途中到达的种子、留给下一层去并 —— 那样它们的深度多一层,
-// 链接就抓不到了。应有的顺序 (与老代码一样) 是: 起始目标、喂入的 URL、目标源入口、已发现主机入口、
-// 途中到达的种子, 全在第 0 层。
+// Now that the reading moved after level 0, the easiest thing to write is to ignore the seeds
+// that arrived along the way and leave them to be merged into the next level -- that gives them
+// one more level of depth and their links are then not fetched. The order it should be (the same
+// as the old code) is: the starting targets, the fed URLs, the target origin entries, the
+// discovered host entries, the seeds that arrived along the way, all at level 0.
 func TestPendingSeedsStillJoinTheFirstLevelAlongsideDiscoveredSeeds(t *testing.T) {
 	apex := newWktSite(t, func(w http.ResponseWriter, r *http.Request, o string) {
 		switch r.URL.Path {
@@ -95,14 +102,15 @@ func TestPendingSeedsStillJoinTheFirstLevelAlongsideDiscoveredSeeds(t *testing.T
 		t.Fatal(err)
 	}
 	if h.count("/robots-child/") == 0 {
-		t.Errorf("已发现主机的入口是第 0 层, --depth 1 该走到它的链接: %v", h.requests())
+		t.Errorf("the entries of a discovered host are level 0, --depth 1 should reach their links: %v", h.requests())
 	}
 	if apex.count("/late-child/") == 0 {
-		t.Errorf("途中到达的种子并进第 0 层, --depth 1 该走到它的链接: %v", apex.requests())
+		t.Errorf("the seeds that arrived along the way merge into level 0, --depth 1 should reach their links: %v", apex.requests())
 	}
 }
 
-// 没有任何已发现主机 (单目标扫描) 时 Run 完全走原来的路径: 第 0 层只抓一批, 请求数与读取阶段无关。
+// With no discovered host at all (a single-target scan) Run takes exactly the old path: level 0
+// fetches one batch only, and the request count has nothing to do with the reading phase.
 func TestSingleTargetScanIsUnaffectedByTheDiscoveredPhase(t *testing.T) {
 	apex := newWktSite(t, func(w http.ResponseWriter, r *http.Request, o string) {
 		switch r.URL.Path {
@@ -120,8 +128,8 @@ func TestSingleTargetScanIsUnaffectedByTheDiscoveredPhase(t *testing.T) {
 	if err := c.Run(ctx); err != nil {
 		t.Fatal(err)
 	}
-	// 目标源: robots.txt + sitemap.xml + sitemap_index.xml, 页面: / 和 /a
+	// target origin: robots.txt + sitemap.xml + sitemap_index.xml, pages: / and /a
 	if got := len(apex.requests()); got != 5 {
-		t.Errorf("单目标扫描应恰好 5 个请求, 实际 %d: %v", got, apex.requests())
+		t.Errorf("a single-target scan should be exactly 5 requests, got %d: %v", got, apex.requests())
 	}
 }

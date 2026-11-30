@@ -9,18 +9,24 @@ import (
 	"github.com/r1s1226/rscan/internal/config"
 )
 
-// 审查 RL3 时发现的三处问题 (调大上限反而让默认能采纳 / 能取回的东西丢了, 以及建议值不成套):
+// Three problems found while reviewing RL3 (raising a cap actually lost things the default was able
+// to adopt / able to fetch back, and the suggested values do not come as a set):
 //
-//  1. 调大 --host-entries 后, 候选数落在 (默认名额, 新名额] 之间的主机从"按形状轮转"变成"文档顺序";
-//     合计上限再卡的时候, 默认采纳的不同形状的入口被同一个模板的前几条挤掉。
-//  2. 深挖全局配额刚好用满、只有每主机份额挡了人时, 建议只让调每主机份额 —— 单调它会吃全局名额,
-//     排在后面的主机反而取不到。
-//  3. 主机入口的两条建议 (每主机 / 合计) 不成套: 合计是按当前每主机上限算的, 每主机一调大又不够了,
-//     而且每主机建议没有按「每主机页数的一半」夹住。
+//  1. After raising --host-entries, hosts whose candidate count falls between (default slots, new
+//     slots] switch from "round-robin by shape" to "document order"; when the total cap binds after
+//     that, the entries of differing shapes that the default adopted are squeezed out by the first
+//     few entries of one and the same template.
+//  2. When the deep-mining global quota happens to be exactly full and only the per-host share is
+//     holding anyone back, the advice is to raise the per-host share alone -- raising only that
+//     eats into the global slots, and the hosts queued behind end up fetching nothing.
+//  3. The two pieces of advice for host entries (per-host / total) do not come as a set: the total
+//     is computed against the current per-host cap, so as soon as the per-host is raised it is not
+//     enough any more, and the per-host advice was not clamped by half of "Pages per host".
 //
-// 下面的测试用回环站点搭出这几种形状, 并且照着建议值执行, 验证"照办之后不比默认差、也不再撞顶"。
+// The tests below build these shapes out of loopback sites and then run with the suggested values,
+// verifying "after following the advice it is no worse than the default and no longer hits a cap".
 
-// capShapeHosts 起 n 个已发现主机, 每个 sitemap 里是 locs(origin) 给的地址。
+// capShapeHosts starts n discovered hosts, each sitemap holding the URLs that locs(origin) gives.
 func capShapeHosts(t *testing.T, n int, locs func(origin string) []string) (apex *wktSite, hosts []*wktSite) {
 	t.Helper()
 	apex = wktHostSite(t, nil, nil)
@@ -30,7 +36,7 @@ func capShapeHosts(t *testing.T, n int, locs func(origin string) []string) (apex
 	return apex, hosts
 }
 
-// capNewsAndAreas 是"一个模板 + 若干互不相同的入口"的 sitemap: 文档顺序里模板排在最前 (现实里很常见)。
+// capNewsAndAreas is a sitemap of "one template + a number of entries that all differ": in document order the template comes first (very common in the real world).
 func capNewsAndAreas(news, areas int) func(origin string) []string {
 	return func(o string) []string {
 		var locs []string
@@ -44,8 +50,9 @@ func capNewsAndAreas(news, areas int) func(origin string) []string {
 	}
 }
 
-// capRun 在同一批站点上用给定的上限各跑一遍, 返回入口身份 (主机下标 + 路径) 的有序列表和爬虫。
-// 身份里不带端口, 两次运行才能互相比较。
+// capRun runs once over the same batch of sites with each of the given caps and returns an ordered
+// list of entry identities (host index + path) along with the crawler.
+// The identity carries no port, so that the two runs can be compared with each other.
 func capRun(t *testing.T, apex *wktSite, hosts []*wktSite, caps *CapOptions, pagesPerHost int) (ids []string, c *Crawler) {
 	t.Helper()
 	index := map[string]int{}
@@ -86,9 +93,11 @@ func capAreas(ids []string) int {
 	return n
 }
 
-// 只调大每主机上限 (面板上单独能看到的那一条建议) 时, 默认采纳的入口一个都不能丢。
-// 形状 A: 30 个主机, 每家 12 条 /news/N 加 8 条互不相同的 /areaN, 合计上限 300 卡着。
-// 形状 B: 10 个主机, 每家 25 条 /news/N 加 15 条 /areaN, 默认没被合计挡过 (150 条), 照建议调到 40 后 400 条才撞合计。
+// When only the per-host cap is raised (the one piece of advice that is visible on its own in the
+// panel), not one of the entries the default adopted may be lost.
+// Shape A: 30 hosts, 12 /news/N each plus 8 /areaN that all differ, with the total cap of 300 binding.
+// Shape B: 10 hosts, 25 /news/N each plus 15 /areaN, the default was never held back by the total
+// (150 entries), and only after raising it to 40 as advised do the 400 entries hit the total.
 func TestHostEntriesRaisedKeepsDefaultEntries(t *testing.T) {
 	cases := []struct {
 		name         string
@@ -112,43 +121,46 @@ func TestHostEntriesRaisedKeepsDefaultEntries(t *testing.T) {
 				}
 			}
 			if lost > 0 {
-				t.Errorf("默认采纳 %d 条 (其中 /areaN %d), 只调 --host-entries %d 后采纳 %d 条 (其中 /areaN %d), 默认有而调大后没有的 %d 条",
+				t.Errorf("the default adopted %d entries (/areaN among them %d), after raising only --host-entries %d it adopted %d entries (/areaN among them %d), %d entries present in the default and absent after raising",
 					len(def), capAreas(def), tc.raisedPerHos, len(raised), capAreas(raised), lost)
 			}
 			if len(raised) < len(def) {
-				t.Errorf("调大一个上限不该让采纳数变少: %d -> %d", len(def), len(raised))
+				t.Errorf("raising a cap must not make the number adopted smaller: %d -> %d", len(def), len(raised))
 			}
 		})
 	}
 }
 
-// 照着面板的两条建议 (每主机 + 合计) 一起调, 默认采纳的入口也一个都不能丢, 而且不再撞顶。
+// Following both pieces of advice from the panel (per-host + total) together, not one of the entries
+// the default adopted may be lost either, and no cap is hit any more.
 func TestHostAdviceFollowedKeepsDefaultsAndStopsTruncating(t *testing.T) {
 	apex, hosts := capShapeHosts(t, 30, capNewsAndAreas(12, 8))
 	def, dc := capRun(t, apex, hosts, nil, 100)
 	adv := dc.CapAdvice()
 	if adv == nil || adv.HostEntries == nil || adv.HostEntries.NeedPerHost == 0 || adv.HostEntries.NeedTotal == 0 {
-		t.Fatalf("默认运行应当给出成套的主机入口建议: %+v", adv)
+		t.Fatalf("the default run should give the host-entry advice as a set: %+v", adv)
 	}
 	h := adv.HostEntries
 	raised, rc := capRun(t, apex, hosts, &CapOptions{HostEntries: h.NeedPerHost, HostEntriesTotal: h.NeedTotal}, 100)
 	rs := capSet(raised)
 	for _, id := range def {
 		if !rs[id] {
-			t.Errorf("照建议调整后默认采纳的 %s 丢了 (默认 /areaN %d, 调整后 %d)", id, capAreas(def), capAreas(raised))
+			t.Errorf("after adjusting as advised, %s that the default adopted was lost (default /areaN %d, after adjusting %d)", id, capAreas(def), capAreas(raised))
 			break
 		}
 	}
 	if len(raised) != 30*20 {
-		t.Errorf("30 个主机各 20 个候选, 照建议调整应全部采纳 600 条, 实际 %d (建议 %+v)", len(raised), *h)
+		t.Errorf("30 hosts with 20 candidates each, adjusting as advised should adopt all 600 entries, got %d (advice %+v)", len(raised), *h)
 	}
 	if a := rc.CapAdvice(); a != nil && a.HostEntries != nil {
-		t.Errorf("照建议调整之后不该再撞顶: %+v", *a.HostEntries)
+		t.Errorf("after adjusting as advised no cap should be hit any more: %+v", *a.HostEntries)
 	}
 }
 
-// 两条建议必须成套: 合计要按"每主机调到建议值之后"算, 不能按当前的每主机上限算。
-// 30 个主机各 25 个互不相同的候选: 默认每主机 15 -> 450 条被合计 300 压到 300; 每主机调到 25 后需要 750。
+// The two pieces of advice must come as a set: the total has to be computed for "after each host is
+// raised to the suggested value", not against the current per-host cap.
+// 30 hosts with 25 candidates each that all differ: the default per-host 15 -> 450 entries pressed
+// down to 300 by the total of 300; after the per-host is raised to 25, 750 are needed.
 func TestHostAdviceIsJointlySufficient(t *testing.T) {
 	apex, hosts := capShapeHosts(t, 30, func(o string) []string {
 		var locs []string
@@ -160,41 +172,46 @@ func TestHostAdviceIsJointlySufficient(t *testing.T) {
 	_, dc := capRun(t, apex, hosts, nil, 0)
 	adv := dc.CapAdvice()
 	if adv == nil || adv.HostEntries == nil {
-		t.Fatalf("默认应撞顶: %+v", adv)
+		t.Fatalf("the default should hit a cap: %+v", adv)
 	}
 	h := adv.HostEntries
 	if h.NeedPerHost != 25 || h.NeedTotal != 750 {
-		t.Errorf("建议要成套: 每主机 25、合计 30 x 25 = 750, 实际 %+v", *h)
+		t.Errorf("the advice must come as a set: per-host 25, total 30 x 25 = 750, got %+v", *h)
 	}
 	ids, rc := capRun(t, apex, hosts, &CapOptions{HostEntries: h.NeedPerHost, HostEntriesTotal: h.NeedTotal}, 0)
 	if len(ids) != 750 {
-		t.Errorf("两条建议都照办应全部采纳 750 条, 实际 %d", len(ids))
+		t.Errorf("following both pieces of advice should adopt all 750 entries, got %d", len(ids))
 	}
 	if a := rc.CapAdvice(); a != nil && a.HostEntries != nil {
-		t.Errorf("照办之后不该再要求调整: %+v", *a.HostEntries)
+		t.Errorf("after following the advice no further adjustment should be asked for: %+v", *a.HostEntries)
 	}
 }
 
-// 调大每主机上限会让合计撞顶、而默认并没有被合计挡过时, 也要给出合计的建议 (否则照办第一条之后马上又被挡)。
-// 20 个主机各 40 个候选: 默认 20 x 15 = 300 恰好装满合计, 没有被挡在门外的; 每主机调到 40 需要 800。
+// When raising the per-host cap would make the total hit its cap although the default was never held
+// back by the total, the advice for the total must be given as well (otherwise following the first
+// piece runs straight into it again).
+// 20 hosts with 40 candidates each: the default 20 x 15 = 300 fills the total exactly, with nothing
+// held outside the door; raising the per-host to 40 needs 800.
 func TestHostAdviceWarnsTotalBeforeItBinds(t *testing.T) {
 	apex, hosts := capShapeHosts(t, 20, capNewsAndAreas(25, 15))
 	_, dc := capRun(t, apex, hosts, nil, 0)
 	adv := dc.CapAdvice()
 	if adv == nil || adv.HostEntries == nil {
-		t.Fatalf("默认应撞每主机上限: %+v", adv)
+		t.Fatalf("the default should hit the per-host cap: %+v", adv)
 	}
 	h := adv.HostEntries
 	if h.TotalDropped != 0 {
-		t.Fatalf("夹具要求默认没有入口被合计挡在门外, 实际 %d", h.TotalDropped)
+		t.Fatalf("the fixture requires that by default no entry is held outside the door by the total, got %d", h.TotalDropped)
 	}
 	if h.NeedPerHost != 40 || h.NeedTotal != 800 {
-		t.Errorf("每主机调到 40 之后合计需要 800, 建议要一并给出: %+v", *h)
+		t.Errorf("after the per-host is raised to 40 the total needs 800, the advice must give both together: %+v", *h)
 	}
 }
 
-// 每主机建议不能超过「每主机页数」的一半, 合计也按夹住之后的每主机算。
-// 20 个主机各 60 个候选, 每主机页数 50 (一半 25): 默认 20 x 15 = 300; 调到 25 后 500。
+// The per-host advice must not exceed half of "Pages per host", and the total is computed against
+// the per-host after the clamping too.
+// 20 hosts with 60 candidates each, Pages per host 50 (half of it 25): the default 20 x 15 = 300;
+// after raising it to 25, 500.
 func TestHostAdviceIsClampedByPagesPerHost(t *testing.T) {
 	apex, hosts := capShapeHosts(t, 20, func(o string) []string {
 		var locs []string
@@ -205,33 +222,35 @@ func TestHostAdviceIsClampedByPagesPerHost(t *testing.T) {
 	})
 	def, dc := capRun(t, apex, hosts, nil, 50)
 	if len(def) != 300 {
-		t.Fatalf("夹具: 默认应采纳 300 条, 实际 %d", len(def))
+		t.Fatalf("fixture: the default should adopt 300 entries, got %d", len(def))
 	}
 	h := dc.CapAdvice().HostEntries
 	if h.NeedPerHost != 60 || h.MaxEffectivePerHost != 25 || h.PerHostBoundByPages {
-		t.Errorf("想要 60 但页数一半只允许 25: 要同时说出两个数, 默认 15 还没顶到页数一半: %+v", *h)
+		t.Errorf("it wants 60 but half the page count allows only 25: both numbers must be stated, and the default 15 has not yet reached half the page count: %+v", *h)
 	}
 	if h.NeedTotal != 500 {
-		t.Errorf("合计要按夹住之后的每主机 25 算 = 500 (不是 20 x 60 = 1200): %+v", *h)
+		t.Errorf("the total must be computed against the clamped per-host 25 = 500 (not 20 x 60 = 1200): %+v", *h)
 	}
 	ids, rc := capRun(t, apex, hosts, &CapOptions{HostEntries: 25, HostEntriesTotal: h.NeedTotal}, 50)
 	if len(ids) != 500 {
-		t.Errorf("每主机 25、合计 500 应采纳 500 条, 实际 %d", len(ids))
+		t.Errorf("per-host 25 and total 500 should adopt 500 entries, got %d", len(ids))
 	}
 	if a := rc.CapAdvice(); a == nil || a.HostEntries == nil || !a.HostEntries.PerHostBoundByPages || a.HostEntries.NeedTotal != 0 {
-		t.Errorf("照办之后只剩页数一半压着的每主机上限, 合计不该再撞顶: %+v", a)
+		t.Errorf("after following the advice all that is left is the per-host cap held down by half the page count, the total should not hit a cap any more: %+v", a)
 	}
 }
 
-// 控制: 不调任何上限时, 两种候选形状 (超过 / 不超过默认名额) 的交出顺序与写明默认值的设置一字不差,
-// 候选不超过默认名额的主机仍按文档顺序 (没有被新逻辑改成轮转)。
+// Control: with no cap raised at all, the order in which the two candidate shapes (over / not over
+// the default slots) are handed out is identical, character for character, to the setting that
+// writes the default values out explicitly, and a host whose candidates do not exceed the default
+// slots still keeps document order (the new logic did not switch it to round-robin).
 func TestHostEntriesDefaultOrderUnchanged(t *testing.T) {
 	apex := wktHostSite(t, nil, nil)
 	var hosts []*wktSite
 	for i := 0; i < 6; i++ {
-		shape := capNewsAndAreas(14, 6) // 20 条, 超过 15: 轮转
+		shape := capNewsAndAreas(14, 6) // 20 entries, over 15: round-robin
 		if i%2 == 0 {
-			shape = capNewsAndAreas(10, 3) // 13 条, 不超过 15: 文档顺序
+			shape = capNewsAndAreas(10, 3) // 13 entries, not over 15: document order
 		}
 		hosts = append(hosts, wktHostSite(t, nil, func(o string) string { return wktURLSet(shape(o)...) }))
 	}
@@ -239,7 +258,7 @@ func TestHostEntriesDefaultOrderUnchanged(t *testing.T) {
 	b, _ := capRun(t, apex, hosts, &CapOptions{HostEntries: 15, HostEntriesTotal: 300}, 100)
 	c, _ := capRun(t, apex, hosts, &CapOptions{}, 100)
 	if strings.Join(a, "|") != strings.Join(b, "|") || strings.Join(a, "|") != strings.Join(c, "|") {
-		t.Errorf("缺省 / 写明默认值 / 全 0 交出的入口与顺序应当一字不差")
+		t.Errorf("default / default values written out explicitly / all 0 should hand out the same entries in the same order, character for character")
 	}
 	of := func(host int) (out []string) {
 		for _, id := range a {
@@ -249,19 +268,19 @@ func TestHostEntriesDefaultOrderUnchanged(t *testing.T) {
 		}
 		return out
 	}
-	docOrder := of(0) // 13 条: 文档顺序 = 10 条 /news 在前, 3 条 /areaN 在后
+	docOrder := of(0) // 13 entries: document order = the 10 /news first, the 3 /areaN after
 	if len(docOrder) != 13 || docOrder[0] != "/news/100" || docOrder[9] != "/news/109" || docOrder[10] != "/area1/index" {
-		t.Errorf("候选不超过默认名额的主机应保持文档顺序: %v", docOrder)
+		t.Errorf("a host whose candidates do not exceed the default slots should keep document order: %v", docOrder)
 	}
-	rotated := of(1) // 20 条挑 15 条: 按第一段路径轮转, 第一轮 news + 6 个 area
+	rotated := of(1) // 15 picked out of 20: round-robin by the first path segment, the first round being news + 6 areas
 	if len(rotated) != 15 || rotated[0] != "/news/100" || rotated[1] != "/area1/index" || rotated[6] != "/area6/index" || rotated[7] != "/news/101" {
-		t.Errorf("候选超过默认名额的主机应按形状轮转: %v", rotated)
+		t.Errorf("a host whose candidates exceed the default slots should go round-robin by shape: %v", rotated)
 	}
 }
 
-// ---- 深挖: 全局配额刚好用满、只有每主机份额挡了人 ----
+// ---- deep-mining: the global quota happens to be exactly full and only the per-host share is holding anyone back ----
 
-// a 主机 60 个分包 (先爬), b / c / d 各 30 个, 全局 120。
+// host a has 60 chunks (crawled first), b / c / d have 30 each, global 120.
 func capDeepRun(t *testing.T, caps *CapOptions) (granted map[string]int, c *Crawler) {
 	t.Helper()
 	c = newDeepUnitCrawler(t, 0)
@@ -285,52 +304,53 @@ func capDeepRun(t *testing.T, caps *CapOptions) (granted map[string]int, c *Craw
 func TestDeepAdviceNamesGlobalWhenItIsExactlyFull(t *testing.T) {
 	def, c := capDeepRun(t, nil)
 	if def["a"] != 30 || def["b"] != 30 || def["c"] != 30 || def["d"] != 30 {
-		t.Fatalf("夹具: 默认每家 30 个, 实际 %v", def)
+		t.Fatalf("fixture: the default is 30 for each, got %v", def)
 	}
 	d := c.CapAdvice().Deep
 	if d == nil || d.OverGlobal != 0 || d.OverHost != 30 || d.NeedHost != 60 {
-		t.Fatalf("夹具: 只有每主机份额挡了人: %+v", d)
+		t.Fatalf("fixture: only the per-host share is holding anyone back: %+v", d)
 	}
 	if d.NeedGlobal != 150 {
-		t.Errorf("全局配额刚好用满 (120/120), 调大每主机会去吃它: 建议要同时给 --deep-fetches 150, 实际 %+v", *d)
+		t.Errorf("the global quota happens to be exactly full (120/120), so raising the per-host will eat into it: the advice must give --deep-fetches 150 at the same time, got %+v", *d)
 	}
 	if d.MaxEffectiveGlobal == 0 {
-		t.Errorf("给了全局建议就要说明最多能生效到多少: %+v", *d)
+		t.Errorf("once global advice is given it must state how far it can take effect at most: %+v", *d)
 	}
 
-	// 只照办每主机那一条: 排在后面的 d 主机被挤掉 (这就是必须成套建议的原因)。
+	// following the per-host piece alone: host d, queued behind, is squeezed out (this is exactly why the advice must come as a set).
 	only, _ := capDeepRun(t, &CapOptions{DeepPerHost: d.NeedHost})
 	if only["d"] >= def["d"] {
-		t.Logf("提示: 单调每主机份额没有挤掉 d (%v), 夹具失去意义", only)
+		t.Logf("Hint: raising the per-host share alone did not squeeze out d (%v), the fixture has lost its meaning", only)
 	}
-	// 两条一起照办: 每家都不比默认少, 而且全部取回。
+	// following both pieces together: no host gets less than the default, and everything is fetched back.
 	both, bc := capDeepRun(t, &CapOptions{DeepPerHost: d.NeedHost, DeepFetches: d.NeedGlobal})
 	for h, n := range def {
 		if both[h] < n {
-			t.Errorf("主机 %s: 默认 %d 个, 两条建议都照办后只有 %d 个", h, n, both[h])
+			t.Errorf("host %s: the default is %d, after following both pieces of advice there are only %d", h, n, both[h])
 		}
 	}
 	if both["a"] != 60 {
-		t.Errorf("a 的 60 个分包应全部取回: %v", both)
+		t.Errorf("all 60 chunks of a should be fetched back: %v", both)
 	}
 	if bc.CapAdvice() != nil {
-		t.Errorf("两条都照办之后不该再撞顶: %+v", bc.CapAdvice().Deep)
+		t.Errorf("after following both no cap should be hit any more: %+v", bc.CapAdvice().Deep)
 	}
 }
 
-// 控制: 全局配额还有余量时, 调大每主机份额不会去吃全局名额, 不必多给全局建议。
+// Control: while the global quota still has room to spare, raising the per-host share will not eat
+// into the global slots, so there is no need to give global advice as well.
 func TestDeepAdviceSkipsGlobalWhenThereIsRoom(t *testing.T) {
 	c := newDeepUnitCrawler(t, 0)
-	for i := 0; i < 40; i++ { // 只有一个主机: 已放行 30 + 没轮到 10 = 40 < 120
+	for i := 0; i < 40; i++ { // only one host: already allowed 30 + never got its turn 10 = 40 < 120
 		c.takeDeep(fmt.Sprintf("https://a.example.net/c%02d.js", i))
 	}
 	d := c.CapAdvice().Deep
 	if d.NeedGlobal != 0 || d.MaxEffectiveGlobal != 0 {
-		t.Errorf("全局还有余量时不该建议调全局: %+v", *d)
+		t.Errorf("while the global still has room to spare it should not advise raising the global: %+v", *d)
 	}
 }
 
-// ---- 建议值夹在选项最大值以内 ----
+// ---- the suggested values stay within the option's own max value ----
 
 func TestCapAdviceNeedsAreClampedToOptionMaxima(t *testing.T) {
 	c := newDeepUnitCrawler(t, 0)
@@ -338,20 +358,22 @@ func TestCapAdviceNeedsAreClampedToOptionMaxima(t *testing.T) {
 		used: 4800, overGlobal: 1, overUnion: 900, over: map[string]bool{"x": true},
 	}
 	if d := c.CapAdvice().Deep; d == nil || d.NeedGlobal != MaxDeepFetchesOpt {
-		t.Errorf("全局建议 4800+900 应夹在最大值 %d: %+v", MaxDeepFetchesOpt, d)
+		t.Errorf("the global advice 4800+900 should be clamped to the max value %d: %+v", MaxDeepFetchesOpt, d)
 	}
 
 	w := newDeepUnitCrawler(t, 0)
 	w.wk = WellKnownStats{HostQuota: 15, HostTotalCap: 300, HostQuotaDropped: 1, HostQuotaNeed: 900, HostNeedPerHost: 900, HostNeedTotal: 9000}
 	h := w.CapAdvice().HostEntries
 	if h == nil || h.NeedPerHost != MaxHostEntriesOpt || h.NeedTotal != MaxHostEntriesTotalOpt {
-		t.Errorf("主机入口建议应夹在 %d / %d: %+v", MaxHostEntriesOpt, MaxHostEntriesTotalOpt, h)
+		t.Errorf("the host-entry advice should be clamped to %d / %d: %+v", MaxHostEntriesOpt, MaxHostEntriesTotalOpt, h)
 	}
 }
 
-// ---- 选取函数本身 ----
+// ---- the picking function itself ----
 
-// 调大名额不能改变前 keep 个: 轮转的输出与 max 无关, 只是截断位置不同。默认采纳的因此一定还排在最前面。
+// Raising the slots must not change the first keep entries: the round-robin output has nothing to do
+// with max, only the truncation position differs. What the default adopted therefore certainly still
+// comes first.
 func TestPickRoundRobinKeepKeepsTheDefaultPrefix(t *testing.T) {
 	var urls []string
 	for i := 0; i < 12; i++ {
@@ -364,50 +386,52 @@ func TestPickRoundRobinKeepKeepsTheDefaultPrefix(t *testing.T) {
 	for _, max := range []int{16, 18, 20, 25, 100} {
 		got := pickRoundRobinKeep(urls, max, 15, firstSegmentKey)
 		if len(got) != min(max, len(urls)) {
-			t.Errorf("max=%d 应交出 %d 个, 实际 %d", max, min(max, len(urls)), len(got))
+			t.Errorf("max=%d should hand out %d, got %d", max, min(max, len(urls)), len(got))
 		}
 		if strings.Join(got[:15], "|") != strings.Join(def, "|") {
-			t.Errorf("max=%d: 默认挑出的前 15 个应原样排在最前: %v / %v", max, def, got[:15])
+			t.Errorf("max=%d: the first 15 the default picked should come first unchanged: %v / %v", max, def, got[:15])
 		}
 	}
-	// keep == max 就是 pickRoundRobin 本身 (默认路径一字不差); 候选不超过 keep 时原样交出。
+	// keep == max is pickRoundRobin itself (the default path, character for character); when the candidates do not exceed keep they are handed out unchanged.
 	for _, max := range []int{3, 15, 20, 30} {
 		if a, b := pickRoundRobin(urls, max, firstSegmentKey), pickRoundRobinKeep(urls, max, max, firstSegmentKey); strings.Join(a, "|") != strings.Join(b, "|") {
-			t.Errorf("keep == max 时应与 pickRoundRobin 一致 (max=%d)", max)
+			t.Errorf("when keep == max it should be identical to pickRoundRobin (max=%d)", max)
 		}
 	}
 	if got := pickRoundRobinKeep(urls, 40, 20, firstSegmentKey); strings.Join(got, "|") != strings.Join(urls, "|") {
-		t.Errorf("候选 20 个不超过 keep=20: 应原样交出")
+		t.Errorf("20 candidates do not exceed keep=20: they should be handed out unchanged")
 	}
 	if got := pickRoundRobinKeep(urls, 0, 0, firstSegmentKey); got != nil {
-		t.Errorf("max <= 0 交出 nil")
+		t.Errorf("max <= 0 hands out nil")
 	}
 }
 
 func TestHostKeepOrder(t *testing.T) {
 	for _, tc := range []struct{ quota, pph, want int }{
-		{15, 0, 15},   // 默认, 没有每主机页数限制
-		{15, 100, 15}, // 页数一半 50 没压住
-		{10, 20, 10},  // 页数一半 10 压住了: quota 本来就是 10, 与默认一致
-		{22, 100, 15}, // 调大: keep 仍停在默认的 15
-		{22, 20, 10},  // 调大但被页数一半压成 10: 调大没有生效 (quota 在调用处已被压成 10), 这里也只是 10
-		{5, 100, 5},   // 调小: 不高于 quota
+		{15, 0, 15},   // default, no Pages per host limit
+		{15, 100, 15}, // half the page count, 50, did not hold it down
+		{10, 20, 10},  // half the page count, 10, did hold it down: quota was 10 anyway, identical to the default
+		{22, 100, 15}, // raised: keep still stops at the default 15
+		{22, 20, 10},  // raised but held down to 10 by half the page count: the raise did not take effect (quota was already held down to 10 at the call site), so here it is only 10 too
+		{5, 100, 5},   // lowered: never above quota
 	} {
 		quota := tc.quota
 		if tc.pph > 0 && tc.pph/2 < quota {
-			quota = tc.pph / 2 // 与 seedDiscovered 的压制一致
+			quota = tc.pph / 2 // identical to the holding-down in seedDiscovered
 		}
 		if got := hostKeepOrder(quota, tc.pph); got != tc.want {
-			t.Errorf("hostKeepOrder(quota=%d, pph=%d) = %d, 想要 %d", quota, tc.pph, got, tc.want)
+			t.Errorf("hostKeepOrder(quota=%d, pph=%d) = %d, want %d", quota, tc.pph, got, tc.want)
 		}
 	}
 }
 
-// ---- 合计建议在小预算下也必须能生效 ----
+// ---- the total advice must be able to take effect under a small budget too ----
 
-// 请求预算低于六万时, 默认合计 = 预算 / 200 (< 300)。面板建议的合计值如果不超过 300,
-// 就会被当成"缺省"或再被老规则压回去, 照办等于没调。审查里的形状: 18 个主机各 15 条, 预算三万 ->
-// 默认只采纳 150 条, 建议 270, 填 270 仍然只有 150。
+// When the request budget is below sixty thousand, the default total = budget / 200 (< 300). If the
+// total value the panel advises is not above 300, it is taken for the "default" or held back down by
+// the old rule, so following the advice amounts to no adjustment at all. The shape from the review:
+// 18 hosts with 15 entries each and a budget of thirty thousand -> the default adopts only 150
+// entries, the advice is 270, and filling in 270 still yields only 150.
 func TestHostTotalAdviceWorksUnderSmallBudget(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
@@ -416,8 +440,8 @@ func TestHostTotalAdviceWorksUnderSmallBudget(t *testing.T) {
 		wantNeed     int
 		wantAdoptNew int
 	}{
-		{"建议值低于 300", 18, 150, 270, 270},
-		{"建议值正好是 300", 20, 150, 301, 300}, // 300 是"缺省"的标记, 建议要给 301
+		{"suggested value below 300", 18, 150, 270, 270},
+		{"suggested value is exactly 300", 20, 150, 301, 300}, // 300 is the marker for "default", so the advice has to give 301
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			apex, hosts := capHostFixture(t, tc.hosts, 15)
@@ -427,41 +451,43 @@ func TestHostTotalAdviceWorksUnderSmallBudget(t *testing.T) {
 			}
 			def := wktCrawler(t, wktRoots(apex), wktRoots(hosts...), tune)
 			if n := len(wktSeeds(t, def)); n != tc.wantDefault {
-				t.Fatalf("夹具: 预算三万下默认应采纳 %d 条, 实际 %d", tc.wantDefault, n)
+				t.Fatalf("fixture: under a budget of thirty thousand the default should adopt %d entries, got %d", tc.wantDefault, n)
 			}
 			h := def.CapAdvice().HostEntries
 			if h == nil || h.NeedTotal != tc.wantNeed {
-				t.Fatalf("建议的合计应为 %d: %+v", tc.wantNeed, h)
+				t.Fatalf("the advised total should be %d: %+v", tc.wantNeed, h)
 			}
 			raised := wktCrawler(t, wktRoots(apex), wktRoots(hosts...), tune)
 			raised.SetCaps(CapOptions{HostEntriesTotal: h.NeedTotal})
 			if n := len(wktSeeds(t, raised)); n != tc.wantAdoptNew {
-				t.Errorf("照建议填 --host-entries-total %d 应采纳 %d 条, 实际 %d", h.NeedTotal, tc.wantAdoptNew, n)
+				t.Errorf("filling in --host-entries-total %d as advised should adopt %d entries, got %d", h.NeedTotal, tc.wantAdoptNew, n)
 			}
 			if a := raised.CapAdvice(); a != nil && a.HostEntries != nil && a.HostEntries.NeedTotal > 0 {
-				t.Errorf("照办之后不该再要求调合计: %+v", *a.HostEntries)
+				t.Errorf("after following the advice no further adjustment of the total should be asked for: %+v", *a.HostEntries)
 			}
 		})
 	}
 }
 
-// ---- 累计体积那道闸门的账 ----
+// ---- the ledger for the cumulative-size gate ----
 
-// 256 MB 累计体积到顶后, 被它挡的地址记在 OverBytes 名下, 建议里据实说明 "这一道没有选项";
-// 名额调得再大也放不过它, 所以也不会为它建议调 --deep-fetches / --deep-per-host。
+// Once the 256 MB cumulative size is reached, the URLs it holds back are recorded under OverBytes
+// and the advice states truthfully that "this one has no option"; however large the slots are set,
+// they will not let anything past it, so no advice to raise --deep-fetches / --deep-per-host is
+// given for it either.
 func TestDeepAdviceBooksTheByteCap(t *testing.T) {
 	c := newDeepUnitCrawler(t, 0)
 	c.noteDeepBytes(maxDeepBytes)
 	for i := 0; i < 5; i++ {
 		if c.takeDeep(fmt.Sprintf("https://a.example.net/c%d.js", i)) {
-			t.Fatalf("体积到顶后不该放行")
+			t.Fatalf("nothing should be let through once the size is at the cap")
 		}
 	}
 	d := c.CapAdvice().Deep
 	if d == nil || d.OverBytes != 5 || d.BytesCapMB != maxDeepBytes>>20 {
-		t.Fatalf("5 个被体积挡的地址应记在 OverBytes 名下, 且写明封顶 %d MB: %+v", maxDeepBytes>>20, d)
+		t.Fatalf("the 5 URLs held back by size should be recorded under OverBytes, with the %d MB ceiling stated: %+v", maxDeepBytes>>20, d)
 	}
 	if d.OverGlobal != 0 || d.OverHost != 0 || d.NeedGlobal != 0 || d.NeedHost != 0 {
-		t.Errorf("只被体积挡时不该建议调名额 (调了也放不过): %+v", *d)
+		t.Errorf("when only size is holding things back there should be no advice to raise the slots (raising them still would not let them past): %+v", *d)
 	}
 }

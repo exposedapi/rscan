@@ -1,11 +1,15 @@
 package engine
 
-// 仿某物流站的限速夹具 (RL1L): 前 200 个请求全部正常, 随后一大段 (到第 700 个) 全是 429, 之后恢复。
-// 站点是合成的 (一个首页、40 个栏目、400 个带查询参数的详情页、少量真有漏洞的页面),
-// 请求量够大, 429 窗口能同时落在抓取阶段和侦察阶段。
+// A rate-limit fixture modelled on a certain logistics site (RL1L): the first 200 requests are all
+// normal, then a long stretch (up to the 700th) is all 429, after which it recovers.
+// The site is synthetic (one home page, 40 sections, 400 detail pages with a query parameter, and a
+// few pages that really are vulnerable), and the request volume is large enough for the 429 window
+// to fall across both the crawl stage and the reconnaissance stage.
 //
-// 只用基线树里就有的接口, 所以这份文件也能在 base_v10a 里跑, 两边的数字并排比较:
-// 请求数必须相等、页面数和抓到的垃圾页数必须相等, 变的只有「无回显」和「无法判断 (被限速)」的记账。
+// It uses only the APIs that already exist in the baseline tree, so this file can also be run in
+// base_v10a and the numbers from both sides compared side by side: the request counts must be
+// equal, the page count and the number of junk pages fetched must be equal, and the only thing that
+// changes is the bookkeeping of "no reflection" and "inconclusive (rate limited)".
 
 import (
 	"fmt"
@@ -19,15 +23,17 @@ import (
 	"github.com/r1s1226/rscan/internal/config"
 )
 
-// rlLalaItems 是详情页个数。路径只用字母区分 (数字会被端点签名折叠成同一个形状, 只抓前几个)。
+// rlLalaItems is the number of detail pages. The paths differ only by letters (digits would be
+// folded into one shape by the endpoint signature and only the first few would be fetched).
 const rlLalaItems = 400
 
 func rlLalaWord(prefix string, i int) string {
 	return prefix + string(rune('a'+i/676%26)) + string(rune('a'+i/26%26)) + string(rune('a'+i%26))
 }
 
-// rlLalaSite 返回合成站点的处理器: 首页链到 400 个互不同形的详情页 (/pXXX?ref=top, 参数不回显)
-// 和 4 个真有漏洞的页面 (/vXXX?q=hello, q 原样回显在 HTML 文本里)。
+// rlLalaSite returns the handler of the synthetic site: the home page links to 400 detail pages of
+// mutually different shapes (/pXXX?ref=top, the parameter is not reflected) and to 4 pages that
+// really are vulnerable (/vXXX?q=hello, where q is reflected verbatim in the HTML text).
 func rlLalaSite() http.Handler {
 	mux := http.NewServeMux()
 	page := func(title, body string) string {
@@ -59,11 +65,11 @@ func rlLalaSite() http.Handler {
 type rlLalaNumbers struct {
 	Requests   int
 	Pages      int
-	Junk       int // 登记在册、但服务端答的是 429 的页面
-	NoEcho     int // 进度里结论是「无回显」的探测
-	Inconcl    int // 进度里结论是「无法判断 (被限速)」的探测
+	Junk       int // pages on the books, but ones the server answered 429 to
+	NoEcho     int // probes whose verdict in the progress log is "no reflection"
+	Inconcl    int // probes whose verdict in the progress log is "inconclusive (rate limited)"
 	Findings   int
-	Limited    int // 服务端实际答 429 的请求数
+	Limited    int // the number of requests the server actually answered 429 to
 	Result     *Result
 	PagesList  []string
 	LimitedSet map[string]bool
@@ -112,16 +118,18 @@ func rlLalaRun(t *testing.T, window rlDecider, kind string) rlLalaNumbers {
 	}
 	for _, res := range r.Results {
 		switch {
-		case res == "无回显":
+		case res == "no reflection":
 			out.NoEcho++
-		case strings.HasPrefix(res, "无法判断"):
+		case strings.HasPrefix(res, "inconclusive"):
 			out.Inconcl++
 		}
 	}
 	return out
 }
 
-// TestRateLimitSustainedShape 在仿该物流站的夹具上记下数字 (RL_SHAPE_OUT=<文件> 时追加写出, 两棵树各跑一次并排比较)。
+// TestRateLimitSustainedShape records the numbers on the fixture modelled on that logistics site
+// (with RL_SHAPE_OUT=<file> they are appended to that file instead, so the two trees can each be
+// run once and compared side by side).
 func TestRateLimitSustainedShape(t *testing.T) {
 	kinds := []string{rlHTML, rlShort, rlJSON}
 	for _, kind := range kinds {

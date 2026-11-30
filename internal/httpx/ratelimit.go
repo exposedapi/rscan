@@ -7,30 +7,37 @@ import (
 	"time"
 )
 
-// 限速只读计数 (RL1L)。
+// Read-only rate limit counting (RL1L).
 //
-// 这一层只"看见": 数每个主机收到了多少应答、其中多少是限速 (HTTP 429, 或带 Retry-After 的 503)。
-// 它不参与任何决定 —— 不等待、不重试、不改速率、不改预算、不改 Blocked 的判定。
-// 发出去的请求序列与没有这层计数时逐字节相同。
+// This layer only "sees": it counts how many answers each host returned, and how many of those were
+// rate limited (HTTP 429, or a 503 carrying Retry-After).
+// It takes part in no decision -- it does not wait, does not retry, does not change the rate, does not
+// change the budget, does not change the Blocked verdict.
+// The sequence of requests sent out is byte-for-byte the same as it is without this counting layer.
 
-// maxRateHosts 是最多逐个跟踪几个主机的计数。
+// maxRateHosts is how many hosts are counted individually at most.
 //
-// 通配符扫描的主机数由 --max-hosts 限定 (默认 40), 几百个已绰绰有余; 1024 只为给 map 一个确定的上界,
-// 防止异常输入 (无穷多个主机名, 例如重定向链上的随机子域) 让它无界增长。
-// 超出的主机合并到同一个"其余主机"桶 (键 RateOverflowHost), 合计仍然准确。
+// The number of hosts in a wildcard scan is limited by --max-hosts (default 40), so a few hundred is
+// already more than enough; 1024 is only there to give the map a definite upper bound, so that
+// abnormal input (infinitely many hostnames, random subdomains on a redirect chain for instance)
+// cannot make it grow without bound.
+// Hosts beyond that are merged into the one "the other hosts" bucket (key RateOverflowHost), and the
+// totals are still accurate.
 const maxRateHosts = 1024
 
-// RateOverflowHost 是"其余主机"桶的名字。它不是合法的主机名, 不会和真实主机撞上。
+// RateOverflowHost is the name of the "the other hosts" bucket. It is not a valid hostname, so it
+// cannot collide with a real host.
 const RateOverflowHost = "*"
 
-// hostRate 是一个主机 (或其余主机桶) 的计数。
+// hostRate is the count for one host (or for the other-hosts bucket).
 type hostRate struct {
-	requests int64         // 拿到应答的请求数 (含限速的)
-	limited  int64         // 其中限速的应答数
-	retryMax time.Duration // 目标要求等待的最长时间 (Retry-After, 已夹在 10 分钟内)
+	requests int64         // requests that got an answer (rate limited ones included)
+	limited  int64         // how many of those answers were rate limited
+	retryMax time.Duration // the longest wait the target asked for (Retry-After, already clamped to 10 minutes)
 }
 
-// rateCounters 是逐主机计数。零值可用; 只有一把叶子锁, 持锁期间不调用任何别的东西。
+// rateCounters is the per-host counting. The zero value is usable; there is only one leaf lock, and
+// nothing else at all is called while it is held.
 type rateCounters struct {
 	mu       sync.Mutex
 	hosts    map[string]*hostRate
@@ -39,7 +46,7 @@ type rateCounters struct {
 	limited  int64
 }
 
-// note 记一次应答。host 须已转成小写、不含端口。
+// note records one answer. host must already be lowercased and carry no port.
 func (r *rateCounters) note(host string, limited bool, retry time.Duration) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -55,8 +62,9 @@ func (r *rateCounters) note(host string, limited bool, retry time.Duration) {
 	}
 }
 
-// slot 找出 host 对应的桶; 调用方须持有 r.mu。
-// 留一格给"其余主机"桶, 这样整张表 (含它) 不会超过 maxRateHosts。
+// slot finds the bucket host belongs to; the caller must hold r.mu.
+// One place is kept for the "the other hosts" bucket, so the whole table (it included) never exceeds
+// maxRateHosts.
 func (r *rateCounters) slot(host string) *hostRate {
 	if h, ok := r.hosts[host]; ok {
 		return h
@@ -72,28 +80,32 @@ func (r *rateCounters) slot(host string) *hostRate {
 	return h
 }
 
-// HostRate 是一个主机的限速汇总。
+// HostRate is the rate limit summary for one host.
 type HostRate struct {
 	Host string
-	// Requests 是发往它并拿到应答的请求数 (含被限速的); RateLimited 是其中被限速的。
+	// Requests is how many requests were sent to it and got an answer (rate limited ones included);
+	// RateLimited is how many of those were rate limited.
 	Requests    int64
 	RateLimited int64
-	// RetryAfterMax 是目标在限速响应里要求等待的最长时间 (只是信息, 扫描器不会因此等待)。
+	// RetryAfterMax is the longest wait the target asked for in its rate limited responses (information
+	// only, the scanner never waits because of it).
 	RetryAfterMax time.Duration
 }
 
-// RateSnapshot 是限速计数的一份快照。
+// RateSnapshot is one snapshot of the rate limit counters.
 type RateSnapshot struct {
-	// Requests 是拿到应答的请求总数, RateLimited 是其中被限速的总数 (含其余主机桶)。
+	// Requests is the total number of requests that got an answer, RateLimited is how many of those
+	// were rate limited in total (the other-hosts bucket included).
 	Requests    int64
 	RateLimited int64
-	// Hosts 是有过限速应答的主机, 被拒最多的在前 (同数按主机名)。其余主机桶若有限速, 以 RateOverflowHost 列在其中。
+	// Hosts are the hosts that had rate limited answers, the most refused first (ties by hostname). If
+	// the other-hosts bucket had any rate limiting, it is listed among them as RateOverflowHost.
 	Hosts []HostRate
-	// Tracked 是正在逐个跟踪的主机数 (不含其余主机桶)。
+	// Tracked is how many hosts are being counted individually (the other-hosts bucket not included).
 	Tracked int
 }
 
-// snapshot 取一份快照。
+// snapshot takes one snapshot.
 func (r *rateCounters) snapshot() RateSnapshot {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -116,6 +128,7 @@ func (r *rateCounters) snapshot() RateSnapshot {
 	return s
 }
 
-// RateStats 返回限速计数的快照: 每个主机收到多少应答、其中多少被限速 (HTTP 429, 或带 Retry-After 的 503)。
-// 只读, 不发请求, 不影响任何后续请求。
+// RateStats returns a snapshot of the rate limit counters: how many answers each host returned, and
+// how many of those were rate limited (HTTP 429, or a 503 carrying Retry-After).
+// Read-only: it sends no request and affects no later request.
 func (c *Client) RateStats() RateSnapshot { return c.rate.snapshot() }

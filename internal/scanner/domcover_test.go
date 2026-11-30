@@ -15,15 +15,15 @@ import (
 	"github.com/r1s1226/rscan/internal/verify"
 )
 
-// TestDOMCoverage 是 DOM 检测能力的验收用例。
+// TestDOMCoverage is the acceptance case for the DOM detection capability.
 //
-// 靶场里每一条 DOM 用例都对应一种真实存在的写法: 不同的数据来源
-// (片段、查询串、window.name、referrer、postMessage、storage)
-// 配上不同的危险接收点 (innerHTML、document.write、eval、Function、
-// setAttribute、srcdoc、DOMParser 等)。全找出来才谈得上"覆盖全面"。
+// Every DOM case in the practice target corresponds to a way of writing code that really exists: different data sources
+// (fragment, query string, window.name, referrer, postMessage, storage)
+// paired with different dangerous sinks (innerHTML, document.write, eval, Function,
+// setAttribute, srcdoc, DOMParser and so on). Only finding all of them earns the words "full coverage".
 func TestDOMCoverage(t *testing.T) {
 	if testing.Short() {
-		t.Skip("需要启动 Chrome, 跳过短模式")
+		t.Skip("requires starting Chrome, skipping in short mode")
 	}
 
 	app := testapp.New()
@@ -51,7 +51,7 @@ func TestDOMCoverage(t *testing.T) {
 
 	br, err := verify.NewBrowser(ctx, cfg)
 	if err != nil {
-		t.Skipf("无头浏览器不可用: %v", err)
+		t.Skipf("headless browser unavailable: %v", err)
 	}
 	t.Cleanup(br.Close)
 
@@ -74,7 +74,7 @@ func TestDOMCoverage(t *testing.T) {
 			if !strings.HasPrefix(key, c.Path+"|") {
 				continue
 			}
-			// sink 名字允许带前缀, 例如 setAttribute:onerror
+			// the sink name may carry a prefix, for example setAttribute:onerror
 			if f.DOMSink == c.Sink || strings.HasPrefix(f.DOMSink, strings.Split(c.Sink, ":")[0]) {
 				hit = true
 			}
@@ -84,12 +84,12 @@ func TestDOMCoverage(t *testing.T) {
 		}
 	}
 
-	t.Logf("DOM 用例 %d 条, 检出 %d 条", len(testapp.DOMCases()), len(testapp.DOMCases())-len(missed))
+	t.Logf("%d DOM cases, %d detected", len(testapp.DOMCases()), len(testapp.DOMCases())-len(missed))
 	for key, f := range found {
-		t.Logf("  命中 %-46s 源=%s 置信度=%s", key, f.DOMSource, f.Confidence)
+		t.Logf("  match %-46s source=%s confidence=%s", key, f.DOMSource, f.Confidence)
 	}
 	for _, m := range missed {
-		t.Errorf("漏报 DOM 用例: %s", m)
+		t.Errorf("missed DOM case: %s", m)
 	}
 }
 
@@ -110,14 +110,14 @@ func pathOf(raw string) string {
 	return p
 }
 
-// TestTemplateInjection 验证客户端模板注入能被检出。
+// TestTemplateInjection verifies that client-side template injection can be detected.
 //
-// 模板注入不需要尖括号也不需要引号, 只要一对花括号。
-// 普通的字符存活检查完全看不出来 —— 所有特殊字符都可能被转义,
-// 而 {{7*7}} 照样会被模板引擎求值。
+// Template injection needs neither angle brackets nor quotes, only a pair of curly braces.
+// The ordinary chars-kept check sees nothing at all -- every special character may be encoded,
+// and {{7*7}} is still evaluated by the template engine.
 func TestTemplateInjection(t *testing.T) {
 	if testing.Short() {
-		t.Skip("需要启动 Chrome, 跳过短模式")
+		t.Skip("requires starting Chrome, skipping in short mode")
 	}
 
 	app := testapp.New()
@@ -143,7 +143,7 @@ func TestTemplateInjection(t *testing.T) {
 	}
 	br, err := verify.NewBrowser(ctx, cfg)
 	if err != nil {
-		t.Skipf("无头浏览器不可用: %v", err)
+		t.Skipf("headless browser unavailable: %v", err)
 	}
 	t.Cleanup(br.Close)
 
@@ -152,7 +152,7 @@ func TestTemplateInjection(t *testing.T) {
 
 	var hit *model.Finding
 	for _, f := range sc.Findings() {
-		if strings.Contains(f.DOMSink, "模板求值") {
+		if strings.Contains(f.DOMSink, "template evaluation") {
 			hit = f
 		}
 	}
@@ -161,12 +161,12 @@ func TestTemplateInjection(t *testing.T) {
 		for _, f := range sc.Findings() {
 			got = append(got, f.DOMSink)
 		}
-		t.Fatalf("应当检出客户端模板注入, 实际结果: %v", got)
+		t.Fatalf("should detect client-side template injection, got: %v", got)
 	}
 	if hit.Confidence != model.ConfConfirmed {
-		t.Errorf("模板求值出结果就是确凿证据, 置信度应为 confirmed, 实际 %s", hit.Confidence)
+		t.Errorf("template evaluation producing a result is conclusive evidence, confidence should be confirmed, got %s", hit.Confidence)
 	}
 	if !strings.Contains(hit.Payload, "{{") {
-		t.Errorf("载荷应当是模板表达式, 实际 %q", hit.Payload)
+		t.Errorf("the payload should be a template expression, got %q", hit.Payload)
 	}
 }

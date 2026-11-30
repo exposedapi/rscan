@@ -9,44 +9,59 @@ import (
 	"github.com/r1s1226/rscan/internal/model"
 )
 
-// domTopN 是全站参数名排名里真正会被用到的名次数: 每页最多取 maxDOMParamsPerPage 个名字,
-// 页面自己的名字 (URL 查询串、注入点、脚本挖出的) 排在全站名字前面, 所以全站排名里
-// 前 domTopN 名之外的名字一个都轮不到 (推导见 domTargetParamKeep)。
+// domTopN is the number of ranks in the site-wide parameter-name ranking that actually get used:
+// at most maxDOMParamsPerPage names are taken per page, and the page's own names (URL query
+// string, injection points, mined from scripts) come before the site-wide names, so not one name
+// beyond the top domTopN of the site-wide ranking ever gets its turn (for the derivation see
+// domTargetParamKeep).
 const domTopN = maxDOMParamsPerPage
 
-// domKeepN 是索引实际保留的排名名次数。只留 12 名在"名字首尾带空白"这种极端情况下不够:
-// 排名里 "q" 和 " q " 是两个名字, 合并时被当成同一个 (mergeDOMNames 先去空白), 占掉的名次
-// 不产出名字, 真正补满 12 个槽位要往后多看几名。BuildDOMTargets 看的是前 domTargetParamKeep 名,
-// 这里取同样多, 名字就与它逐个一致; 常规情况下深度仍然只有 12 以内。
+// domKeepN is the number of ranks the index actually keeps. Keeping only 12 is not enough in the
+// extreme case of "a name with leading or trailing whitespace": in the ranking "q" and " q " are
+// two names, but when they are merged they are treated as the same one (mergeDOMNames trims the
+// whitespace first), so the rank they occupy yields no name, and genuinely filling all 12 slots
+// means looking a few ranks further down. BuildDOMTargets looks at the top domTargetParamKeep
+// ranks, and taking the same number here makes the names match it one for one; in the normal case
+// the depth is still no more than 12.
 const domKeepN = domTargetParamKeep
 
-// domIndex 是 BuildDOMTargets 里"全站参数名排名"那一半的增量版, 只给并行 DOM 模式的
-// 结算闸门用: 边爬边维护每个名字的全站出现页数, 以及排名的前 domKeepN 名。
+// domIndex is the incremental version of the "site-wide parameter-name ranking" half of
+// BuildDOMTargets, used only by the settlement gate of parallel DOM mode: while the crawl runs it
+// maintains, for every name, the number of pages it appears on site-wide, plus the top domKeepN
+// of the ranking.
 //
-// 它只是临时快照: 最终要测哪些名字仍然由抓取结束后的 BuildDOMTargets 现算, 这里的排名
-// 只决定"提前测哪一批"。所以它和最终排名有出入是允许的 (出入只会变成收尾阶段的补测),
-// 不允许的是因为它而少测 —— 少测由收尾阶段按最终名字逐项补齐兜住, 见 domresume.go。
+// It is only a temporary snapshot: which names will finally be tested is still computed on the
+// spot by BuildDOMTargets after the crawl ends, and the ranking here only decides "which batch to
+// test early". So it is allowed to diverge from the final ranking (a divergence only turns into a
+// re-check in the wrap-up stage); what is not allowed is testing less because of it -- testing
+// less is caught by the wrap-up stage, which tops up item by item against the final names, see
+// domresume.go.
 //
-// 计数口径与 BuildDOMTargets 逐条一致: 一个名字的出现页数 = 自带它的目标个数
-// + 页面脚本里挖到它、且该页面自己没有这个名字的页面个数。计数只增不减 (重复页面键覆盖时例外,
-// 见 AddPage), 所以前 domKeepN 名只可能被"发生过变动的名字"挤进来, 不必每次全量重排。
+// The counting basis is identical to BuildDOMTargets item for item: the number of pages a name
+// appears on = the number of targets that carry it themselves
+// + the number of pages whose scripts mined it and which do not carry the name themselves. The
+// counts only go up, never down (with the exception of a duplicate page key being overwritten,
+// see AddPage), so the top domKeepN can only be squeezed into by "names whose count has changed",
+// and a full re-rank is not needed every time.
 //
-// 内存: 只存名字计数和各页面脚本名字的切片头 (与爬虫共用同一份底层数组), 不为任何目标
-// 复制全站名字清单。
+// Memory: it stores only the name counts and the slice headers of each page's script names
+// (sharing the same underlying array with the crawler); it does not copy the site-wide name list
+// for any target.
 type domIndex struct {
-	own      map[string]map[string]struct{} // 目标键 -> 该目标自带的名字 (来自注入点)
-	minedOf  map[string][]string            // 页面键 -> 该页面脚本挖出的名字 (只存切片头)
-	minedSeq map[string]uint64              // 页面键 -> 上述名字的写入流水号
+	own      map[string]map[string]struct{} // target key -> the names the target carries itself (from injection points)
+	minedOf  map[string][]string            // page key -> the names mined from that page's scripts (slice headers only)
+	minedSeq map[string]uint64              // page key -> the write sequence number of those names
 	ownCnt   map[string]int
 	minCnt   map[string]int
-	tier     map[string]int // 名字 -> 档位分 (认得出的高价值名字才有, 其余为 0)
+	tier     map[string]int // name -> tier score (only recognised high-value names have one, the rest are 0)
 
-	top     []string            // 当前全站排名的前 domKeepN 名
-	changed map[string]struct{} // 上次排名之后计数变过的名字
-	full    bool                // 有计数减少过: 下次排名要全量重算 (只在重复页面键被覆盖时发生)
+	top     []string            // the top domKeepN of the current site-wide ranking
+	changed map[string]struct{} // names whose count changed since the last ranking
+	full    bool                // a count has decreased: the next ranking must be recomputed in full (happens only when a duplicate page key is overwritten)
 
-	pages int // 已消化的完成页面数 ("时间"的刻度)
-	// lastChange[d] 是 top[:d] 这个前缀的"成员集合"最后一次变动时的 pages 值 (d = 1..domKeepN)。
+	pages int // the number of completed pages absorbed so far (the unit of "time")
+	// lastChange[d] is the pages value at the moment the "member set" of the prefix top[:d] last
+	// changed (d = 1..domKeepN).
 	lastChange [domKeepN + 1]int
 }
 
@@ -76,7 +91,8 @@ func (ix *domIndex) tierOf(n string) int {
 	return t
 }
 
-// AddPoint 消化一个新注入点。口径同 BuildDOMTargets: 请求头和 Cookie 类的点不算。
+// AddPoint absorbs a new injection point. Same basis as BuildDOMTargets: request header and
+// Cookie points do not count.
 func (ix *domIndex) AddPoint(pt *model.InjectionPoint) {
 	if pt == nil || pt.Base == nil || pt.Location == model.LocHeader || pt.Location == model.LocCookie {
 		return
@@ -87,15 +103,19 @@ func (ix *domIndex) AddPoint(pt *model.InjectionPoint) {
 		m = map[string]struct{}{}
 		ix.own[key] = m
 	}
-	// 伪名过滤必须和 BuildDOMTargets (domsource.go) 逐字同一个口径, 否则提前阶段和
-	// 收尾阶段的名字集合不一致: 路径点的 append / seg0..segN 会白占每页 12 个名额,
-	// 还会因为"出现在几乎每个路径形状上"挤进全站排名, 把真正挖到的名字顶掉 ——
-	// 于是本该"提前测完直接跳过"的页面全部变成补测, 浏览器访问凭空多出几个百分点。
+	// The pseudo-name filter must use word for word the same basis as BuildDOMTargets
+	// (domsource.go), otherwise the name sets of the early stage and of the wrap-up stage disagree:
+	// the append / seg0..segN of path points would waste the 12 slots each page has, and would also
+	// squeeze into the site-wide ranking because they "appear on almost every path shape", pushing
+	// out the names that were genuinely mined -- so the pages that should have been "tested early
+	// and then simply skipped" all turn into re-checks, and browser visits rise by several
+	// percentage points out of nowhere.
 	//
-	// 位置同样要对齐: BuildDOMTargets 是 touch(key) 之后才 continue, 键照样算 DOM 目标。
-	// 所以这里也必须先把 ix.own[key] 建出来再返回 —— 提前返回会让"只有路径点、没有
-	// 页面事件"的键 (addPathPoints 吃的是去掉查询串的地址, 这种键很常见) 从提前队列里
-	// 整个消失, 那是另一种负优化。
+	// The position must line up too: BuildDOMTargets only continues after touch(key), so the key
+	// still counts as a DOM target. So here too ix.own[key] must be created before returning --
+	// returning early would make the keys that have "only path points and no page event"
+	// (addPathPoints is fed URLs with the query string removed, and such keys are very common)
+	// vanish entirely from the early queue, which is another kind of negative optimisation.
 	if isPseudoNameLocation(pt.Location) {
 		return
 	}
@@ -104,7 +124,8 @@ func (ix *domIndex) AddPoint(pt *model.InjectionPoint) {
 	}
 	m[pt.Name] = struct{}{}
 	ix.ownCnt[pt.Name]++
-	// 该页面脚本先挖到过同名参数、已经记过一次: 现在改记为"自带", 总数不变。
+	// This page's scripts mined a parameter of the same name earlier and it was already counted
+	// once: it is now recorded as "its own" instead, and the total does not change.
 	if minedHas(ix.minedOf[key], pt.Name) {
 		ix.minCnt[pt.Name]--
 		return
@@ -121,11 +142,14 @@ func minedHas(list []string, n string) bool {
 	return false
 }
 
-// AddPage 消化一个抓取完毕的页面: 记下脚本挖出的名字, 并让"时间"前进一格。
+// AddPage absorbs a page whose fetch has completed: it records the names mined from the scripts
+// and advances "time" by one notch.
 //
-// 同一个落点地址可能被多个入口抓到。BuildDOMTargets 看到的是 jsParams 里"最后写入"的那一份,
-// 而本事件是在 fetchOne 末尾才登记的, 先后顺序可能和写入顺序不一致 —— 所以凭 Seq 比较:
-// 只有 Seq 不小于已记的才替换 (替换时先扣掉旧的计数, 排名要全量重算一次)。
+// The same landing URL may be fetched from several entries. What BuildDOMTargets sees is the copy
+// "written last" in jsParams, whereas this event is only registered at the very end of fetchOne,
+// so the order of the events may disagree with the order of the writes -- hence the comparison by
+// Seq: only a Seq not smaller than the one already recorded replaces it (on replacement the old
+// counts are deducted first, and the ranking must be recomputed in full once).
 func (ix *domIndex) AddPage(p crawler.DonePage) {
 	ix.pages++
 	if len(p.Mined) == 0 {
@@ -134,7 +158,7 @@ func (ix *domIndex) AddPage(p crawler.DonePage) {
 	key := stripFragment(p.URL)
 	prev, hasPrev := ix.minedOf[key]
 	if hasPrev && p.Seq < ix.minedSeq[key] {
-		return // 更晚写入的那份已经在了
+		return // the copy written later is already in place
 	}
 	own := ix.own[key]
 	if hasPrev {
@@ -185,8 +209,11 @@ func (ix *domIndex) less(a, b string) bool {
 	return a < b
 }
 
-// Rerank 把上次以来变过的名字并进排名, 并登记哪些有序前缀的成员集合发生了变动。
-// 复杂度只与变动的名字个数有关, 与全站名字总数无关 (重复页面键覆盖后的那一次全量重算除外)。
+// Rerank merges the names that have changed since last time into the ranking, and registers
+// which ordered prefixes had their member set change.
+// The complexity depends only on the number of changed names, not on the total number of
+// site-wide names (except for the one full recomputation after a duplicate page key is
+// overwritten).
 func (ix *domIndex) Rerank() {
 	if len(ix.changed) == 0 && !ix.full {
 		return
@@ -222,8 +249,10 @@ func (ix *domIndex) Rerank() {
 			break
 		}
 	}
-	// 逐个前缀比较"成员集合"是否变了。结算看的是集合而不是顺序: 一个页面取的是
-	// "前 d 名里不属于它自带的那些", 前缀里名字的先后不影响它取到谁 (见 Plan)。
+	// Compare prefix by prefix whether the "member set" has changed. Settlement looks at the set
+	// and not at the order: a page takes "those of the top d ranks that are not among its own
+	// names", and the order of the names inside the prefix does not affect which ones it takes
+	// (see Plan).
 	old := ix.top
 	ix.top = out
 	for d := 1; d <= domKeepN; d++ {
@@ -233,7 +262,8 @@ func (ix *domIndex) Rerank() {
 	}
 }
 
-// samePrefixSet 比较 a[:d] 与 b[:d] 的成员集合 (不足 d 的部分按空位算, 所以名单变长也算变动)。
+// samePrefixSet compares the member sets of a[:d] and b[:d] (the part short of d counts as an
+// empty slot, so a longer list also counts as a change).
 func samePrefixSet(a, b []string, d int) bool {
 	var x, y [domKeepN]string
 	for i := 0; i < d; i++ {
@@ -255,22 +285,28 @@ func samePrefixSet(a, b []string, d int) bool {
 	return true
 }
 
-// Top 返回当前全站排名的前 domKeepN 名 (只读, 重排时整体换新切片, 旧的不会被改)。
+// Top returns the top domKeepN of the current site-wide ranking (read-only; a re-rank swaps in a
+// whole new slice, the old one is never modified).
 func (ix *domIndex) Top() []string { return ix.top }
 
-// GateParams 是结算闸门的两个参数。
+// GateParams holds the two parameters of the settlement gate.
 type GateParams struct {
-	// Warmup 是至少要消化多少个完成页面之后, 才放行"依赖全站排名"的页面。
+	// Warmup is how many completed pages must be absorbed at the least before pages that "depend
+	// on the site-wide ranking" are released.
 	Warmup int
-	// Stable 是某个排名前缀连续多少个完成页面没有变动才算"结算"。
+	// Stable is for how many consecutive completed pages a given ranking prefix must stay
+	// unchanged before it counts as "settled".
 	Stable int
 }
 
-// DefaultGate 是默认闸门参数, 依据是对两份真实抓取事件流的重放 (见 domstream_sim_test.go)。
+// DefaultGate holds the default gate parameters; the basis for them is a replay of two real
+// crawl event streams (see domstream_sim_test.go).
 var DefaultGate = GateParams{Warmup: 60, Stable: 150}
 
-// Settled 报告依赖深度为 d 的页面现在能不能放行: d = 0 (完全不依赖全站排名) 永远可以;
-// 否则要求已经消化了至少 Warmup 个完成页面, 而且 top[:d] 的成员集合连续 Stable 个完成页面没有变过。
+// Settled reports whether a page with dependency depth d can be released now: d = 0 (no
+// dependency on the site-wide ranking at all) always can; otherwise it requires that at least
+// Warmup completed pages have been absorbed and that the member set of top[:d] has not changed
+// for Stable consecutive completed pages.
 func (ix *domIndex) Settled(g GateParams, d int) bool {
 	if d <= 0 {
 		return true
@@ -281,13 +317,15 @@ func (ix *domIndex) Settled(g GateParams, d int) bool {
 	return ix.pages >= g.Warmup && ix.pages-ix.lastChange[d] >= g.Stable
 }
 
-// Pages 是已消化的完成页面数。
+// Pages is the number of completed pages absorbed so far.
 func (ix *domIndex) Pages() int { return ix.pages }
 
-// MinedOf 返回页面当前登记的脚本名字 (与 BuildDOMTargets 取 jsParams[key] 一致)。
+// MinedOf returns the script names currently registered for the page (identical to
+// BuildDOMTargets taking jsParams[key]).
 func (ix *domIndex) MinedOf(key string) []string { return ix.minedOf[key] }
 
-// OwnNames 返回目标自带的名字 (已排序, 与 BuildDOMTargets 里 own 的取法一致)。
+// OwnNames returns the names the target carries itself (sorted, identical to how own is taken in
+// BuildDOMTargets).
 func (ix *domIndex) OwnNames(key string) []string {
 	m := ix.own[key]
 	if len(m) == 0 {
@@ -301,15 +339,20 @@ func (ix *domIndex) OwnNames(key string) []string {
 	return out
 }
 
-// Plan 按当前排名算出一个目标现在要测的名字, 以及它依赖全站排名的深度。
+// Plan computes, from the current ranking, the names a target is to be tested with now, together
+// with the depth to which it depends on the site-wide ranking.
 //
-// 名字直接调用 BuildDOMTargets 用的同一批函数 (mergeDOMNames + dedupeNames), 所以
-// "如果全站排名此刻就是最终排名, 得到的就是最终名字" 是构造出来的, 不是巧合。
+// The names come from calling the very same set of functions BuildDOMTargets uses (mergeDOMNames
+// + dedupeNames), so "if the site-wide ranking were the final ranking right now, what you get
+// would be the final names" is built in by construction, not a coincidence.
 //
-// 深度 d: 该目标的名字只取决于全站排名的前 d 名 (按成员集合)。d = 0 表示 URL 自带 + 目标自带 +
-// 脚本挖出的名字已经凑满 12 个, 全站排名一个都用不上 —— 这样的目标不受排名变动影响, 无需等待。
-// 深度最大到 domKeepN。注意 d = 0 只说明"不依赖全站排名": 目标自带的名字之后还可能增加 (后面的页面里才发现的表单),
-// 那种情况仍会在收尾阶段变成一次补测。
+// Depth d: the names of this target depend only on the top d of the site-wide ranking (as a
+// member set). d = 0 means that the names carried by the URL + carried by the target + mined from
+// the scripts already fill all 12, so not one entry of the site-wide ranking is used -- such a
+// target is unaffected by changes in the ranking and does not need to wait. The depth goes up to
+// domKeepN at most. Note that d = 0 only says "it does not depend on the site-wide ranking": the
+// names the target carries itself may still grow later (a form discovered only on a later page),
+// and that case will still turn into one re-check in the wrap-up stage.
 func (ix *domIndex) Plan(key string, mined []string) (names []string, depth int) {
 	own := ix.OwnNames(key)
 	top := ix.top
@@ -319,8 +362,9 @@ func (ix *domIndex) Plan(key string, mined []string) (names []string, depth int)
 	if len(base) >= maxDOMParamsPerPage {
 		return names, 0
 	}
-	// 在 base 之后依次数全站名字, 数法和 mergeDOMNames / dedupeNames 一致: 先去首尾空白,
-	// 空的、已出现过的 (包括排名里自己重复的) 不占槽位。
+	// After base, count off the site-wide names one by one, counting the same way as mergeDOMNames
+	// / dedupeNames: trim leading and trailing whitespace first, and names that are empty or have
+	// already appeared (including ones repeated within the ranking itself) take up no slot.
 	seen := make(map[string]struct{}, len(base)+maxDOMParamsPerPage)
 	for _, n := range base {
 		seen[n] = struct{}{}
@@ -340,12 +384,15 @@ func (ix *domIndex) Plan(key string, mined []string) (names []string, depth int)
 			return names, i + 1
 		}
 	}
-	// 排名里的名字不够补满: 之后任何一个新名字都会改变结果, 依赖整份排名。
+	// The names in the ranking are not enough to fill up: from now on any new name would change
+	// the result, so it depends on the whole ranking.
 	return names, domKeepN
 }
 
-// uniqueBase 是 dedupeNames 在"全站名字之前"的那一段: URL 自带查询名 (排序) + 目标自带 + 脚本挖出的,
-// 去首尾空白、去重、去空。
+// uniqueBase is the stretch of dedupeNames that comes "before the site-wide names": the query
+// names the URL carries itself (sorted) + the ones the target carries itself + the ones mined
+// from the scripts, with leading and trailing whitespace trimmed, duplicates removed and empties
+// dropped.
 func uniqueBase(rawURL string, own, mined []string) []string {
 	seen := map[string]struct{}{}
 	var out []string

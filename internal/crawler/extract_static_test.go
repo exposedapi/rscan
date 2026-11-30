@@ -13,20 +13,27 @@ import (
 	"github.com/r1s1226/rscan/internal/httpx"
 )
 
-// 静态资源不该被当成页面收进来。
+// Static assets should not be taken in as pages.
 //
-// 实测 24 个真实页面: 提取出的 2567 条链接里 171 条是 .css/.png/.ico/.woff2/.pdf 这类
-// 后缀, 另有 25 条是 <img data-src> 指向的图片代理地址。它们被抓回来什么也读不出,
-// 却和页面一样占请求预算、占浏览器渲染名额, ?v=3 这种缓存戳还会被登记成注入点。
-// 这里按标签和 rel 认, 不做内容类型过滤 —— 没有参数的 JSON 接口必须继续留在 Pages() 里。
+// Measured on 24 real pages: of the 2567 links extracted, 171 carried a suffix such as
+// .css/.png/.ico/.woff2/.pdf, and another 25 were image-proxy URLs pointed at by <img data-src>.
+// Fetching them back reads out nothing at all, yet they take up the request budget and a browser
+// render slot just like a page, and a cache buster like ?v=3 even gets registered as an injection
+// point. This recognises them by tag and by rel, with no content-type filtering -- a JSON endpoint
+// without parameters must stay in Pages().
 
-// 样式表、图标、字体预加载、懒加载图片、pdf/zip/mp4、内联脚本里的静态路径: 一条都不该出来。
+// Stylesheets, icons, font preloads, lazy-loaded images, pdf/zip/mp4, static paths inside inline
+// scripts: not one of them should come out.
 //
-// 第四轮改动: 原来这里还有几条"路径没有静态后缀"的 (/s/css2?family=、/s/favicon、/s/apple-pre、
-// /s/preload-style?x=1、/s/hero?w=800、/s/clip?id=1) 和一条带真参数的 (/s/pic.PNG?x=1), 也断言不收 ——
-// 但它们是动态端点 / 带真参数的地址, 改动之前 (BEFORE) 抓、参数也测, 丢掉就是覆盖面变小
-// (第三轮复审 S6 证明)。它们挪到 extract_staticquery_test.go 断言"必须收"。
-// 这里只留"静态后缀且没有真参数 (无查询串, 或查询串里全是缓存戳)"的, 仍然一条都不该出来。
+// Fourth-round change: this used to carry a few more "the path has no static suffix" cases
+// (/s/css2?family=, /s/favicon, /s/apple-pre, /s/preload-style?x=1, /s/hero?w=800, /s/clip?id=1)
+// and one with a real parameter (/s/pic.PNG?x=1), asserted as not taken in as well --
+// but those are dynamic endpoints / URLs with real parameters, before the change (BEFORE) they were
+// fetched and their parameters tested too, so dropping them means less coverage
+// (proved by the third-round review S6). They moved to extract_staticquery_test.go, asserted there
+// as "must be taken in".
+// Only the "static suffix and no real parameter (no query string, or a query string that is all
+// cache busters)" cases stay here, and still not one of them should come out.
 func TestStaticAssetLinksAreNotExtracted(t *testing.T) {
 	body := `<html><head>
 <link rel="stylesheet" href="/s/site.css?v=3">
@@ -57,29 +64,32 @@ func TestStaticAssetLinksAreNotExtracted(t *testing.T) {
 	} {
 		for _, l := range links {
 			if strings.Contains(l, bad) {
-				t.Errorf("静态资源 %q 不该被当成页面, 却出现了 %s", bad, l)
+				t.Errorf("the static asset %q should not be treated as a page, yet %s appeared", bad, l)
 			}
 		}
 	}
-	// 动态的媒体端点 (缩略图代理、带参数的视频地址) 改动之前抓、参数也测, 这里必须照旧收:
-	// 复审在一个真实门户首页上量出 25 个 img.example.com/?url=...&thumbnail=... 图片代理地址,
-	// 整类丢掉就是覆盖面变小。静态后缀的 (lazy.jpg) 才在上面被挡。
+	// before the change dynamic media endpoints (thumbnail proxies, video URLs with parameters) were
+	// fetched and their parameters tested too, so they must still be taken in here:
+	// the review measured 25 img.example.com/?url=...&thumbnail=... image-proxy URLs on one real
+	// portal home page, and dropping the whole class means less coverage. Only the ones with a static
+	// suffix (lazy.jpg) are blocked above.
 	for _, want := range []string{
 		"https://a.com/s/img-proxy?url=abc&w=100", "https://a.com/s/movie?id=9", "https://a.com/s/src-tag?id=9",
 	} {
 		if !hasLink(links, want) {
-			t.Errorf("动态的媒体端点 %s 改动之前会抓, 不能丢: %v", want, links)
+			t.Errorf("the dynamic media endpoint %s would be fetched before the change, it must not be dropped: %v", want, links)
 		}
 	}
-	// 同一段内联脚本里的真接口不受影响
+	// a real endpoint in the same inline script is unaffected
 	if !hasLink(links, "https://a.com/s/real?page=1") {
-		t.Errorf("内联脚本里的真实接口丢了: %v", links)
+		t.Errorf("the real endpoint inside the inline script was lost: %v", links)
 	}
 }
 
-// 后缀在 staticSuffixes 里, 但抓回来有用的三种必须留着:
-// .js 会被当文本挖, .svg 可以是动态生成的 (直接访问时浏览器会执行里面的脚本),
-// .map 里是未压缩的源码。另外没有静态后缀的 JSON/XML 接口也不能动。
+// Three kinds whose suffix is in staticSuffixes but which are useful once fetched back must be
+// kept: .js is mined as text, .svg can be generated dynamically (visited directly, the browser
+// executes the script inside it), and a .map holds uncompressed source. JSON/XML endpoints without
+// a static suffix must not be touched either.
 func TestLiveResourcesKeptDespiteStaticSuffix(t *testing.T) {
 	body := `<html><head>
 <link rel="modulepreload" href="/s/chunk-abc.js">
@@ -103,21 +113,23 @@ func TestLiveResourcesKeptDespiteStaticSuffix(t *testing.T) {
 		"https://a.com/s/inline-app.js", "https://a.com/s/dyn.svg?t=1",
 	} {
 		if !hasLink(info.Links, want) {
-			t.Errorf("不该丢的地址 %s 没了, 实际 %v", want, info.Links)
+			t.Errorf("the URL %s should not have been dropped but is gone, got %v", want, info.Links)
 		}
 	}
-	// <script src> 走的是另一条通路, 不受影响
+	// <script src> travels another route and is unaffected
 	if len(info.Scripts.External) != 1 || info.Scripts.External[0] != "https://a.com/s/app.js" {
-		t.Errorf("外链脚本被动到了: %v", info.Scripts.External)
+		t.Errorf("external scripts were touched: %v", info.Scripts.External)
 	}
 }
 
-// <link> 里真正有价值的那些 rel 一个都不能少。
+// Not one of the genuinely valuable rel values in a <link> may be missing.
 //
-// hreflang 指向区域子域 (每个都是一整套应用), canonical/next/prev 是分页与规范地址,
-// amphtml 是另一份渲染, manifest/search 是描述文件, shortlink 是短链。
-// dns-prefetch/preconnect 也留着: href 是主机根地址而不是资源文件,
-// 单主机扫描里指向别的主机的会被作用域拦掉, 同一通配范围内的却可能是一台独立主机。
+// hreflang points at a regional subdomain (each one a whole application), canonical/next/prev are
+// pagination and canonical URLs, amphtml is another rendering, manifest/search are description
+// files, shortlink is a short link.
+// dns-prefetch/preconnect are kept too: their href is a host root URL rather than a resource file,
+// in a single-host scan the ones pointing at another host are stopped by the scope, while one
+// inside the same wildcard range may well be a separate host.
 func TestLinkRelsWorthFollowingAreKept(t *testing.T) {
 	body := `<html><head>
 <link rel="alternate" hreflang="de" href="https://de.a.com/">
@@ -146,12 +158,12 @@ func TestLinkRelsWorthFollowingAreKept(t *testing.T) {
 		"https://a.com/s/norel",
 	} {
 		if !hasLink(links, want) {
-			t.Errorf("rel 值得跟的 %s 丢了, 实际 %v", want, links)
+			t.Errorf("the rel worth following %s was lost, got %v", want, links)
 		}
 	}
 }
 
-// rel 是空格分隔的多值, 大小写不敏感; as 也一样。
+// rel is a space-separated multi-value and case-insensitive; the same goes for as.
 func TestLinkRelIsParsedAsTokens(t *testing.T) {
 	body := `<html><head>
 <link rel="SHORTCUT ICON" href="/s/t1.ico">
@@ -166,19 +178,21 @@ func TestLinkRelIsParsedAsTokens(t *testing.T) {
 	for _, bad := range []string{"/s/t1.ico", "/s/t2.css", "/s/t3.css", "/s/t4.woff2", "/s/t5.png"} {
 		for _, l := range links {
 			if strings.HasSuffix(l, bad) {
-				t.Errorf("rel/as 多值或大小写没认出来, %s 不该出现", l)
+				t.Errorf("the rel/as multi-value or its case was not recognised, %s should not appear", l)
 			}
 		}
 	}
 	for _, want := range []string{"https://a.com/s/keep-fr", "https://a.com/s/keep-both"} {
 		if !hasLink(links, want) {
-			t.Errorf("该留的 %s 被误伤了: %v", want, links)
+			t.Errorf("%s should have been kept but was caught by mistake: %v", want, links)
 		}
 	}
 }
 
-// 媒体标签上: 老的那九个名字 (data-src、data-url、data-href ……) 照旧收 (动态的有参数的就是真端点;
-// 静态图片由静态后缀过滤挡掉), 新加的"名字后缀"来源 (data-image-url 之类) 才排除媒体标签。
+// On media tags: the nine old names (data-src, data-url, data-href ...) are still taken in (a
+// dynamic one with parameters is a real endpoint; static images are blocked by the static-suffix
+// filter), and only the newly added "name suffix" sources (data-image-url and the like) exclude
+// media tags.
 func TestMediaTagDataAttrsKeepPreRoundBehaviour(t *testing.T) {
 	body := `<html><body>
 <img data-src="/s/m1?id=1" data-url="/s/m2?id=1" data-href="/s/m3" data-image-url="/s/m4?id=1">
@@ -191,10 +205,10 @@ func TestMediaTagDataAttrsKeepPreRoundBehaviour(t *testing.T) {
 </body></html>`
 	links := linksOf(t, "https://a.com/", body)
 	for _, l := range links {
-		// 新来源 (名字后缀) 在媒体标签上不收; data-original 不在老名单里也不收
+		// the new sources (name suffix) are not taken in on media tags; data-original is not in the old list, so it is not taken in either
 		for _, bad := range []string{"/s/m4", "/s/m6"} {
 			if strings.Contains(l, bad) {
-				t.Errorf("媒体标签上的 %s 不在老名单里, 不该被收: %s", bad, l)
+				t.Errorf("%s on a media tag is not in the old list and should not be taken in: %s", bad, l)
 			}
 		}
 	}
@@ -205,13 +219,14 @@ func TestMediaTagDataAttrsKeepPreRoundBehaviour(t *testing.T) {
 		"https://a.com/s/keep-div-search?id=1", "https://a.com/s/keep-a?id=1", "https://a.com/s/plain",
 	} {
 		if !hasLink(links, want) {
-			t.Errorf("非媒体标签上的 %s 丢了: %v", want, links)
+			t.Errorf("%s on a non-media tag was lost: %v", want, links)
 		}
 	}
 }
 
-// 对照: 拦静态资源不能误伤其他来源。这一页覆盖 Extract 全部的链接来源,
-// 输出 (含顺序) 必须和改动前逐字一致。
+// control: blocking static assets must not catch the other sources by mistake. This one page
+// covers every link source of Extract, and the output (including the order) must be identical word
+// for word to before the change.
 func TestExtractOtherSourcesUnchangedByStaticFilter(t *testing.T) {
 	body := `<html><head>
 <base href="/app/">
@@ -252,22 +267,23 @@ func TestExtractOtherSourcesUnchangedByStaticFilter(t *testing.T) {
 		"https://a.com/s/inline?i=1",
 	}
 	if strings.Join(info.Links, "\n") != strings.Join(want, "\n") {
-		t.Errorf("链接来源的输出变了\n实际: %q\n期望: %q", info.Links, want)
+		t.Errorf("link source output changed\ngot: %q\nwant: %q", info.Links, want)
 	}
 	if len(info.Forms) != 1 || info.Forms[0].Action != "https://a.com/s/form-get" {
-		t.Errorf("表单被动到了: %v", formActions(info))
+		t.Errorf("forms were touched: %v", formActions(info))
 	}
 }
 
-// inertAssetPath 的边界: 只看路径, 大小写不敏感, 查询串里的后缀不算,
-// 留下的三种 (.js/.svg/.map) 无论怎么拼都不算死资源。
+// Boundaries of inertAssetPath: it looks only at the path, is case-insensitive, a suffix inside the
+// query string does not count, and the three kinds that are kept (.js/.svg/.map) never count as an
+// inert asset however they are spelled.
 func TestInertAssetPathBoundaries(t *testing.T) {
 	for _, p := range []string{
 		"/a.css", "/a.CSS?v=3", "https://a.com/x/y.png", "/f.woff2", "/d.pdf", "/z.zip",
 		"/v.mp4", "/i.ico", "/i.jpeg", "/a.webp",
 	} {
 		if !inertAssetPath(p) {
-			t.Errorf("%s 应当算静态资源", p)
+			t.Errorf("%s should count as a static asset", p)
 		}
 	}
 	for _, p := range []string{
@@ -275,14 +291,14 @@ func TestInertAssetPathBoundaries(t *testing.T) {
 		"/search?q=/x.png", "/x.png/", "/noext", "https://a.com", "/png", "/a.png.js",
 	} {
 		if inertAssetPath(p) {
-			t.Errorf("%s 不该算静态资源", p)
+			t.Errorf("%s should not count as a static asset", p)
 		}
 	}
 }
 
-// ---------- 端到端: 真实爬虫跑一遍 ----------
+// ---------- end-to-end: a real crawler run ----------
 
-// staticFarm 是一个页面里挂满静态资源的靶站, 记录每一个到达的请求。
+// staticFarm is a practice target whose one page is hung with static assets, recording every request that arrives.
 type staticFarm struct {
 	srv  *httptest.Server
 	mu   sync.Mutex
@@ -345,7 +361,7 @@ func newStaticFarm(t *testing.T) *staticFarm {
 	ct("/dl.zip", "application/zip", "PK")
 	ct("/static/logo.png", "image/png", "p")
 	ct("/static/x.css", "text/css", "a{}")
-	// 模块预加载的分块要留着: 抓回来会被当文本挖, 里面有一个只在这里出现的接口
+	// the module-preload chunk must be kept: fetched back it is mined as text, and it holds an endpoint that appears only here
 	ct("/chunk.js", "application/javascript", `fetch("/api/from-chunk?cq=1")`)
 	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
@@ -366,20 +382,21 @@ func crawlStaticFarm(t *testing.T, srv *httptest.Server) *Crawler {
 	cfg.Concurrency = 4
 	cfg.Retries = 0
 	if err := cfg.Compile(); err != nil {
-		t.Fatalf("配置编译失败: %v", err)
+		t.Fatalf("config compile failed: %v", err)
 	}
 	c := New(cfg, httpx.New(cfg))
 	c.NoFingerprint = true
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	t.Cleanup(cancel)
 	if err := c.Run(ctx); err != nil {
-		t.Fatalf("抓取失败: %v", err)
+		t.Fatalf("crawl failed: %v", err)
 	}
 	return c
 }
 
-// 爬虫真跑一遍: 静态资源一个请求都不该发, 也不该出现在 Pages() 和注入点里;
-// 该跟的 (hreflang/canonical/next/amphtml/模块预加载的分块/真实接口) 一个都不能少。
+// A real crawler run: not one request should be sent for a static asset, and none should appear in
+// Pages() or in the injection points; not one of the ones worth following
+// (hreflang/canonical/next/amphtml/the module-preload chunk/real endpoints) may be missing.
 func TestCrawlerSkipsStaticAssets(t *testing.T) {
 	f := newStaticFarm(t)
 	c := crawlStaticFarm(t, f.srv)
@@ -389,20 +406,20 @@ func TestCrawlerSkipsStaticAssets(t *testing.T) {
 		"/doc.pdf", "/dl.zip", "/static/logo.png", "/static/x.css",
 	} {
 		if f.hit(p) {
-			t.Errorf("静态资源 %s 不该被当成页面去抓", p)
+			t.Errorf("the static asset %s should not be fetched as a page", p)
 		}
 	}
 	for _, pg := range c.Pages() {
 		path := strings.SplitN(pg, "?", 2)[0]
 		for _, sfx := range []string{".css", ".ico", ".png", ".woff2", ".jpg", ".pdf", ".zip"} {
 			if strings.HasSuffix(path, sfx) {
-				t.Errorf("Pages() 里不该有静态资源: %s", pg)
+				t.Errorf("Pages() should hold no static asset: %s", pg)
 			}
 		}
 	}
 	for _, pt := range c.Points() {
 		if strings.Contains(pt.Base.URL, "/assets/site.css") {
-			t.Errorf("?v=3 这类缓存戳不该被登记成注入点: %s %s", pt.Name, pt.Base.URL)
+			t.Errorf("a cache buster like ?v=3 should not be registered as an injection point: %s %s", pt.Name, pt.Base.URL)
 		}
 	}
 
@@ -411,10 +428,10 @@ func TestCrawlerSkipsStaticAssets(t *testing.T) {
 		"/chunk.js", "/api/from-chunk",
 	} {
 		if !f.hit(p) {
-			t.Errorf("该抓的 %s 没抓到, 命中: %v", p, f.hits)
+			t.Errorf("%s should have been fetched but was not, matches: %v", p, f.hits)
 		}
 	}
-	// 分块里那个接口的参数也得登记成注入点 —— 这是保留 .js 的全部意义
+	// the parameter of that endpoint inside the chunk must be registered as an injection point too -- this is the whole point of keeping .js
 	found := false
 	for _, pt := range c.Points() {
 		if pt.Name == "cq" && strings.Contains(pt.Base.URL, "/api/from-chunk") {
@@ -422,6 +439,6 @@ func TestCrawlerSkipsStaticAssets(t *testing.T) {
 		}
 	}
 	if !found {
-		t.Error("模块预加载分块里读出的接口参数 cq 没有登记成注入点")
+		t.Error("the endpoint parameter cq read out of the module-preload chunk was not registered as an injection point")
 	}
 }

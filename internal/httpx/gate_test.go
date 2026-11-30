@@ -13,11 +13,13 @@ import (
 	"github.com/r1s1226/rscan/internal/model"
 )
 
-// 同时在途的请求数不能超过 --concurrency, 不管有几个阶段在并行发请求。
+// The number of requests in flight at once must not exceed --concurrency, no matter how many stages
+// are sending requests in parallel.
 //
-// 这条守的是"抓取和侦察并行"这个改动: 两个阶段各自还有自己的工作协程池,
-// 没有这道全局闸门的话, 目标侧看到的并发就是两者之和 —— 用户设的并发数
-// 被悄悄翻倍, 属于典型的负优化。
+// This one guards the "crawl and reconnaissance in parallel" change: each of the two stages still has
+// a worker goroutine pool of its own, and without this global gate the concurrency the target sees is
+// the sum of the two -- the concurrency the user set is quietly doubled, a textbook negative
+// optimisation.
 func TestClientCapsInFlightRequests(t *testing.T) {
 	const limit = 4
 
@@ -30,7 +32,7 @@ func TestClientCapsInFlightRequests(t *testing.T) {
 				break
 			}
 		}
-		// 停一会儿, 让并发真的有机会叠起来
+		// pause a moment, so concurrency really gets a chance to stack up
 		time.Sleep(20 * time.Millisecond)
 		inFlight.Add(-1)
 		w.Header().Set("Content-Type", "text/html")
@@ -41,13 +43,13 @@ func TestClientCapsInFlightRequests(t *testing.T) {
 	cfg := config.Default()
 	cfg.Targets = []string{srv.URL + "/"}
 	cfg.Concurrency = limit
-	cfg.RateLimit = 0 // 限速关掉, 这样上限只可能来自闸门
+	cfg.RateLimit = 0 // rate limit off, so the cap can only come from the gate
 	if err := cfg.Compile(); err != nil {
 		t.Fatal(err)
 	}
 	c := New(cfg)
 
-	// 模拟两个阶段同时发请求, 每个阶段自己就放了 limit 个协程
+	// simulate two stages sending requests at the same time, each stage with limit goroutines of its own
 	var wg sync.WaitGroup
 	for phase := 0; phase < 2; phase++ {
 		for i := 0; i < limit*3; i++ {
@@ -63,14 +65,14 @@ func TestClientCapsInFlightRequests(t *testing.T) {
 	wg.Wait()
 
 	if got := peak.Load(); got > limit {
-		t.Errorf("同时在途请求峰值 %d, 超过了设定的并发上限 %d", got, limit)
+		t.Errorf("peak requests in flight at once %d, over the configured concurrency cap %d", got, limit)
 	}
 	if peak.Load() < 2 {
-		t.Skip("这台机器上请求跑得太快, 没能叠出并发, 这条断言说明不了问题")
+		t.Skip("requests run too fast on this machine to stack any concurrency up, so this assertion proves nothing")
 	}
 }
 
-// 没设并发上限时不该卡住。
+// With no concurrency cap set it must not block.
 func TestClientWithoutGateStillWorks(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
@@ -88,6 +90,6 @@ func TestClientWithoutGateStillWorks(t *testing.T) {
 	if _, err := c.Do(context.Background(), &model.Request{
 		Method: http.MethodGet, URL: srv.URL + "/",
 	}); err != nil {
-		t.Fatalf("并发上限为 0 时请求失败: %v", err)
+		t.Fatalf("with a concurrency cap of 0 the request failed: %v", err)
 	}
 }

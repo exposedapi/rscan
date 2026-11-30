@@ -23,12 +23,14 @@ func rlTextOf(r *Report) string {
 	return b.String()
 }
 
-// Coverage 的 JSON: 新字段固定键名、全零时一个都不出现 (历史文件和命令行 JSON 不变样); 老记录能读回来。
+// Coverage's JSON: the new fields have fixed key names and not one of them appears when everything
+// is zero (the history files and the CLI JSON do not look any different); and an old record can be
+// read back.
 func TestRateLimitCoverageJSON(t *testing.T) {
 	b, _ := json.Marshal(Coverage{PagesCapped: 3})
 	for _, key := range []string{"rate_limit", "probes_inconclusive", "aux_inconclusive", "passive_rate_limited"} {
 		if strings.Contains(string(b), key) {
-			t.Errorf("没有限速时不该出现 %q: %s", key, b)
+			t.Errorf("with no rate limiting %q should not appear: %s", key, b)
 		}
 	}
 	full := Coverage{
@@ -41,21 +43,23 @@ func TestRateLimitCoverageJSON(t *testing.T) {
 		`"passive_rate_limited":35`, `"rate_limit_sustained":true`, `"host":"www.example.com"`, `"count":366`, `"requests":516`,
 		`"pages":366`, `"inconclusive":30`, `"retry_after_s":60`} {
 		if !strings.Contains(string(b), key) {
-			t.Errorf("JSON 里应有 %s: %s", key, b)
+			t.Errorf("the JSON should carry %s: %s", key, b)
 		}
 	}
 	var back Coverage
 	if err := json.Unmarshal(b, &back); err != nil || back.RateLimitedRequests != 400 || len(back.RateLimitedHosts) != 1 {
-		t.Errorf("往返失败: %v %+v", err, back)
+		t.Errorf("the round trip failed: %v %+v", err, back)
 	}
-	// 老记录 (没有这些键) 读得进来, 全零。
+	// An old record (without these keys) loads, all zero.
 	var old Coverage
 	if err := json.Unmarshal([]byte(`{"pages_capped":5,"budget_exhausted":true}`), &old); err != nil || old.RateLimitNotable() || old.RateLimitedRequests != 0 {
-		t.Errorf("老记录读取失败: %v %+v", err, old)
+		t.Errorf("reading the old record failed: %v %+v", err, old)
 	}
 }
 
-// Any(): 有探测因限速无法判断、辅助探测无法判断、或持续限速时为真; 偶发的限速计数 (不写进留档) 不算。
+// Any(): true when a probe is inconclusive because of rate limiting, when an auxiliary probe is
+// inconclusive, or when the rate limiting is sustained; a sporadic rate-limit count (not written
+// into the ledger) does not count.
 func TestCoverageAnyKnowsRateLimit(t *testing.T) {
 	for name, c := range map[string]Coverage{
 		"probes":    {ProbesInconclusive: 1},
@@ -64,18 +68,18 @@ func TestCoverageAnyKnowsRateLimit(t *testing.T) {
 	} {
 		c := c
 		if !c.Any() {
-			t.Errorf("%s: Any() 应为真", name)
+			t.Errorf("%s: Any() should be true", name)
 		}
 	}
 	for name, c := range map[string]Coverage{
-		"空":         {},
-		"只有被拒页面数":   {RateLimitedPages: 3},
-		"只有归档限速":    {PassiveRateLimited: 40},
-		"只有主机明细和总数": {RateLimitedRequests: 4, RateLimitedHosts: []RateLimitHost{{Host: "a", Count: 4}}},
+		"empty":                      {},
+		"refused page count only":    {RateLimitedPages: 3},
+		"archive rate limiting only": {PassiveRateLimited: 40},
+		"host detail and total only": {RateLimitedRequests: 4, RateLimitedHosts: []RateLimitHost{{Host: "a", Count: 4}}},
 	} {
 		c := c
 		if c.Any() {
-			t.Errorf("%s: Any() 不该为真 (本身不构成覆盖缺口)", name)
+			t.Errorf("%s: Any() should not be true (it is not a coverage gap in itself)", name)
 		}
 	}
 }
@@ -94,13 +98,15 @@ func TestRateLimitHostSustained(t *testing.T) {
 	}
 	for _, c := range cases {
 		if got := c.h.Sustained(); got != c.want {
-			t.Errorf("%+v: Sustained = %v, 应为 %v", c.h, got, c.want)
+			t.Errorf("%+v: Sustained = %v, should be %v", c.h, got, c.want)
 		}
 	}
 }
 
-// 缺口大 (无法判断的点 >= 注入点的 20%, 或被拒的页面 >= 页面的 20%): Trustworthy 为假, Warning 点明限速,
-// 文本报告不能印「未发现 XSS 漏洞。」。缺口小: 结论可信, 但说明单独成段, 结尾那句带上前提。
+// A large gap (inconclusive points >= 20% of the injection points, or refused pages >= 20% of the
+// pages): Trustworthy is false, Warning spells out the rate limiting, and the text report may not
+// print "No XSS vulnerabilities found.". A small gap: the conclusion is trustworthy, but the
+// explanation becomes a paragraph of its own and the closing sentence carries the precondition.
 func TestRateLimitLargeGapIsNotTrustworthy(t *testing.T) {
 	mk := func(points, inconclusive, pages, limitedPages int) *Report {
 		return rlReport(Summary{
@@ -110,84 +116,86 @@ func TestRateLimitLargeGapIsNotTrustworthy(t *testing.T) {
 		})
 	}
 
-	large := mk(100, 20, 100, 0) // 20% 无法判断
+	large := mk(100, 20, 100, 0) // 20% inconclusive
 	if large.Trustworthy() {
-		t.Error("20% 的注入点无法判断: 不可信")
+		t.Error("20% of the injection points are inconclusive: not trustworthy")
 	}
 	w := large.Warning()
-	for _, want := range []string{"目标在限速 (HTTP 429)", "400 个请求被拒 (占 www.example.com 请求的 40%)", "20 个探测点因此无法判断 (不是「没有回显」)",
-		"目标在响应里要求最长等待 30 秒", "<= 3", "并发降到 2~4", "放行扫描来源 IP"} {
+	for _, want := range []string{"the target is rate limiting (HTTP 429)", "400 requests were refused (www.example.com, 40% of its requests)", "20 probe points are inconclusive because of it (this is not \"no reflection\")",
+		"the target asked for waits of up to 30 s", "<= 3", "lower concurrency to 2-4", "allow-list the scan source IP"} {
 		if !strings.Contains(w, want) {
-			t.Errorf("警告里应有 %q:\n%s", want, w)
+			t.Errorf("the warning should carry %q:\n%s", want, w)
 		}
 	}
 	out := rlTextOf(large)
-	if strings.Contains(out, "未发现 XSS 漏洞") || !strings.Contains(out, "没有得到有效结果") {
-		t.Errorf("缺口大时不能印「未发现」:\n%s", out)
+	if strings.Contains(out, "No XSS vulnerabilities found") || !strings.Contains(out, "no usable result") {
+		t.Errorf("with a large gap it must not print \"No XSS vulnerabilities found\":\n%s", out)
 	}
-	if strings.Count(out, "目标在限速 (HTTP 429)") != 1 {
-		t.Errorf("同一段说明不该印两遍:\n%s", out)
-	}
-
-	pagesGap := mk(100, 0, 100, 25) // 25% 的页面抓取被拒
-	if pagesGap.Trustworthy() || !strings.Contains(pagesGap.Warning(), "25 个页面抓取被拒") {
-		t.Errorf("被拒页面占 25%%: 应不可信并写出页数\n%s", pagesGap.Warning())
+	if strings.Count(out, "the target is rate limiting (HTTP 429)") != 1 {
+		t.Errorf("the same passage should not be printed twice:\n%s", out)
 	}
 
-	small := mk(1000, 5, 100, 3) // 0.5% 无法判断、3% 页面被拒: 可信, 但要交代
+	pagesGap := mk(100, 0, 100, 25) // 25% of the page fetches were refused
+	if pagesGap.Trustworthy() || !strings.Contains(pagesGap.Warning(), "25 page fetches were refused") {
+		t.Errorf("refused pages are 25%%: it should be untrustworthy and write out the page count\n%s", pagesGap.Warning())
+	}
+
+	small := mk(1000, 5, 100, 3) // 0.5% inconclusive, 3% of pages refused: trustworthy, but it must be stated
 	if !small.Trustworthy() {
-		t.Error("缺口很小: 结论仍可信")
+		t.Error("the gap is very small: the conclusion is still trustworthy")
 	}
 	if small.Warning() != "" {
-		t.Errorf("缺口小时 Warning 保持空 (可信 => 没有告警): %q", small.Warning())
+		t.Errorf("with a small gap Warning stays empty (trustworthy => no warning): %q", small.Warning())
 	}
 	out = rlTextOf(small)
-	if !strings.Contains(out, "目标在限速 (HTTP 429)") || !strings.Contains(out, "未发现 XSS 漏洞 (被限速、没能判断的部分除外") {
-		t.Errorf("缺口小时说明单独成段, 结尾带上前提:\n%s", out)
+	if !strings.Contains(out, "the target is rate limiting (HTTP 429)") || !strings.Contains(out, "No XSS vulnerabilities found (except the rate limited and inconclusive parts") {
+		t.Errorf("with a small gap the explanation becomes a paragraph of its own and the closing sentence carries the precondition:\n%s", out)
 	}
-	if strings.Contains(out, "未发现 XSS 漏洞。") {
-		t.Errorf("不能印干巴巴的「未发现 XSS 漏洞。」:\n%s", out)
+	if strings.Contains(out, "No XSS vulnerabilities found.") {
+		t.Errorf("it must not print a bare \"No XSS vulnerabilities found.\":\n%s", out)
 	}
 }
 
-// 一个页面都没取到而目标在限速: 说限速, 不说「目标不可达」; 被拦占主导时仍说被拦。
+// Not a single page was fetched while the target is rate limiting: it says rate limiting, not "the
+// target is unreachable"; when blocking dominates it still says blocked.
 func TestZeroPagesWithRateLimitWarning(t *testing.T) {
 	cov := &Coverage{RateLimitedRequests: 4, RateLimitSustained: true, RateLimitedHosts: []RateLimitHost{{Host: "t.example", Count: 4, Requests: 4}}}
-	r := rlReport(Summary{Requests: 4, Coverage: cov, Blocked: 4}) // 又短又没标题的 429 也被数进了「被拦」
+	r := rlReport(Summary{Requests: 4, Coverage: cov, Blocked: 4}) // a 429 that is short and has no title is counted into "blocked" too
 	w := r.Warning()
-	if !strings.Contains(w, "扫描未能进行: 一个页面都没取到, 目标在限速 (HTTP 429), 不是目标不可达") || strings.Contains(w, "请确认目标可达") ||
-		strings.Contains(w, "防护设备拦截") {
-		t.Errorf("0 页 + 限速:\n%s", w)
+	if !strings.Contains(w, "the scan could not proceed: not a single page was fetched, the target is rate limiting (HTTP 429), the target is not unreachable") || strings.Contains(w, "Check that the target is reachable") ||
+		strings.Contains(w, "blocked by the WAF") {
+		t.Errorf("0 pages + rate limiting:\n%s", w)
 	}
-	r = rlReport(Summary{Requests: 40, Coverage: cov, Blocked: 40}) // 被拦远多于限速: 仍是被拦
-	if w := r.Warning(); !strings.Contains(w, "被目标的防护设备拦截") || strings.Contains(w, "目标在限速") {
-		t.Errorf("被拦占主导时仍说被拦:\n%s", w)
+	r = rlReport(Summary{Requests: 40, Coverage: cov, Blocked: 40}) // far more blocked than rate limited: still blocked
+	if w := r.Warning(); !strings.Contains(w, "blocked by the WAF") || strings.Contains(w, "the target is rate limiting") {
+		t.Errorf("when blocking dominates it still says blocked:\n%s", w)
 	}
-	r = rlReport(Summary{Requests: 4}) // 没有留档: 老话
-	if w := r.Warning(); !strings.Contains(w, "请确认目标可达") {
-		t.Errorf("没有限速痕迹时保持原话:\n%s", w)
+	r = rlReport(Summary{Requests: 4}) // no ledger: the old wording
+	if w := r.Warning(); !strings.Contains(w, "Check that the target is reachable") {
+		t.Errorf("with no trace of rate limiting it keeps the original wording:\n%s", w)
 	}
 	if rlReport(Summary{Requests: 4, Coverage: cov}).Trustworthy() {
-		t.Error("0 页不可信")
+		t.Error("0 pages is not trustworthy")
 	}
 }
 
-// 没有限速: 文本报告、Warning、Trustworthy 与以前完全一样。
+// No rate limiting: the text report, Warning and Trustworthy are exactly as they were before.
 func TestNoRateLimitReportUnchanged(t *testing.T) {
 	r := rlReport(Summary{Requests: 100, Pages: 10, Endpoints: 5, InjectionPoints: 20, Coverage: &Coverage{PagesCapped: 3}})
 	if r.RateLimitNote() != "" || !r.Trustworthy() || r.Warning() != "" {
-		t.Errorf("没有限速时应保持原样: note=%q trust=%v warn=%q", r.RateLimitNote(), r.Trustworthy(), r.Warning())
+		t.Errorf("with no rate limiting it should stay as it was: note=%q trust=%v warn=%q", r.RateLimitNote(), r.Trustworthy(), r.Warning())
 	}
-	if out := rlTextOf(r); !strings.Contains(out, "\n未发现 XSS 漏洞。\n") || strings.Contains(out, "限速") {
-		t.Errorf("文本报告应保持原样:\n%s", out)
+	if out := rlTextOf(r); !strings.Contains(out, "\nNo XSS vulnerabilities found.\n") || strings.Contains(out, "rate limit") {
+		t.Errorf("the text report should stay as it was:\n%s", out)
 	}
 	var nilCov *Coverage
 	if nilCov.RateLimitText() != "" || nilCov.RateLimitNotable() {
-		t.Error("nil 的 Coverage 不该有限速说明")
+		t.Error("a nil Coverage should have no rate-limit explanation")
 	}
 }
 
-// 主机名来自目标: 终端文本里控制字符换成空格; HTML 报告里被转义。
+// The hostname comes from the target: in the terminal text control characters are replaced with
+// spaces; in the HTML report it is escaped.
 func TestRateLimitHostNamesAreSanitized(t *testing.T) {
 	evil := "<img src=x onerror=alert(1)>\x1b[31m.example.com"
 	r := rlReport(Summary{
@@ -196,7 +204,7 @@ func TestRateLimitHostNamesAreSanitized(t *testing.T) {
 			RateLimitedHosts: []RateLimitHost{{Host: evil, Count: 300, Requests: 500}}},
 	})
 	if strings.ContainsRune(rlTextOf(r), 0x1b) {
-		t.Error("终端文本里不该带控制字符")
+		t.Error("the terminal text should not carry control characters")
 	}
 	path := filepath.Join(t.TempDir(), "r.html")
 	if err := r.WriteHTML(path); err != nil {
@@ -205,26 +213,31 @@ func TestRateLimitHostNamesAreSanitized(t *testing.T) {
 	b, _ := os.ReadFile(path)
 	html := string(b)
 	if strings.Contains(html, "<img src=x") || !strings.Contains(html, "&lt;img src=x") {
-		t.Errorf("HTML 报告里主机名必须转义")
+		t.Errorf("the hostname in the HTML report must be escaped")
 	}
-	if !strings.Contains(html, "目标在限速 (HTTP 429)") {
-		t.Errorf("HTML 报告应有限速说明")
+	if !strings.Contains(html, "the target is rate limiting (HTTP 429)") {
+		t.Errorf("the HTML report should carry the rate-limit explanation")
 	}
 }
 
-// HTML 模板: 没有限速时输出与改动前的模板逐字节相同 (不多一行空白); 有限速时多出一个 warn 块。
+// The HTML template: with no rate limiting the output is byte for byte identical to the template
+// from before the change (not one extra blank line); with rate limiting there is one extra warn
+// block.
 func TestHTMLReportByteIdenticalWithoutRateLimit(t *testing.T) {
-	// 改动前的模板 = 把新增的两处还原。第一处必须紧贴在原有 Warning 块的末尾 (同一行, 中间没有任何空白),
-	// 否则没有限速说明时也会多出一行空白; 还原之后必须正好是改动前的那一段 (Warning 行、一个空行、下一块)。
+	// The template from before the change = the two additions reverted. The first one must sit
+	// flush against the end of the existing Warning block (on the same line, with no whitespace in
+	// between), otherwise an extra blank line would appear even with no rate-limit explanation;
+	// once reverted it must be exactly the passage from before the change (the Warning line, one
+	// blank line, the next block).
 	const warnLine = "  {{with .Warning}}<div class=\"warn\">{{.}}</div>{{end}}"
 	const noteBlock = "{{with .RateLimitNote}}\n  <div class=\"warn\">{{.}}</div>{{end}}"
 	if !strings.Contains(htmlTemplate, warnLine+noteBlock+"\n\n  {{if not .Findings}}") {
-		t.Fatalf("限速说明块必须紧贴在 Warning 块之后 (同一行, 不带任何空白)")
+		t.Fatalf("the rate-limit explanation block must sit flush after the Warning block (on the same line, with no whitespace)")
 	}
 	base := strings.Replace(htmlTemplate, noteBlock, "", 1)
-	base = strings.Replace(base, "XSS 漏洞{{if .RateLimitNote}} (被限速、没能判断的部分除外, 见上方说明){{end}}。", "XSS 漏洞。", 1)
+	base = strings.Replace(base, "XSS vulnerabilities found{{if .RateLimitNote}} (except the rate limited and inconclusive parts, see the notes above){{end}}.", "XSS vulnerabilities found.", 1)
 	if base == htmlTemplate || strings.Contains(base, "RateLimitNote") || !strings.Contains(base, warnLine+"\n\n  {{if not .Findings}}") {
-		t.Fatalf("没能还原出改动前的模板, 测试失效")
+		t.Fatalf("could not reconstruct the template from before the change, so the test is void")
 	}
 	render := func(src string, r *Report) string {
 		tmpl, err := template.New("report").Funcs(template.FuncMap{
@@ -243,26 +256,27 @@ func TestHTMLReportByteIdenticalWithoutRateLimit(t *testing.T) {
 	f := &model.Finding{Kind: model.KindReflected, Severity: model.SevHigh, Confidence: model.ConfInjectable, URL: "https://t.example/x?q=1",
 		Method: "GET", Param: "q", Context: model.CtxHTMLText, Remediation: "fix"}
 	reports := map[string]*Report{
-		"无发现可信":   rlReport(Summary{Requests: 100, Pages: 10, Endpoints: 5, InjectionPoints: 20}),
-		"无发现有告警":  rlReport(Summary{Requests: 100, Pages: 0}),
-		"有发现":     Build([]string{"https://t.example/"}, time.Now(), []*model.Finding{f}, Summary{Requests: 100, Pages: 10, Endpoints: 5, InjectionPoints: 20}),
-		"有别的截断留档": rlReport(Summary{Requests: 100, Pages: 10, Endpoints: 5, InjectionPoints: 20, Coverage: &Coverage{PagesCapped: 3}}),
+		"no findings, trustworthy":             rlReport(Summary{Requests: 100, Pages: 10, Endpoints: 5, InjectionPoints: 20}),
+		"no findings, with a warning":          rlReport(Summary{Requests: 100, Pages: 0}),
+		"has findings":                         Build([]string{"https://t.example/"}, time.Now(), []*model.Finding{f}, Summary{Requests: 100, Pages: 10, Endpoints: 5, InjectionPoints: 20}),
+		"has another truncation in the ledger": rlReport(Summary{Requests: 100, Pages: 10, Endpoints: 5, InjectionPoints: 20, Coverage: &Coverage{PagesCapped: 3}}),
 	}
 	for name, r := range reports {
 		r.StartedAt = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 		r.Duration = "1s"
 		if got, want := render(htmlTemplate, r), render(base, r); got != want {
-			t.Errorf("%s: 没有限速时 HTML 必须与改动前逐字节相同", name)
+			t.Errorf("%s: with no rate limiting the HTML must be byte for byte identical to before the change", name)
 		}
 	}
-	// 有限速: 多出一个 warn 块, 且「无发现」的结尾句带上前提。
+	// With rate limiting: one extra warn block, and the "no findings" closing sentence carries the
+	// precondition.
 	lim := rlReport(Summary{Requests: 100, Pages: 10, Endpoints: 5, InjectionPoints: 1000,
 		Coverage: &Coverage{RateLimitedRequests: 6, ProbesInconclusive: 2, RateLimitSustained: true,
 			RateLimitedHosts: []RateLimitHost{{Host: "t.example", Count: 6, Requests: 100}}}})
-	lim.StartedAt = reports["无发现可信"].StartedAt
+	lim.StartedAt = reports["no findings, trustworthy"].StartedAt
 	lim.Duration = "1s"
 	got := render(htmlTemplate, lim)
-	if strings.Count(got, `<div class="warn">`) != 1 || !strings.Contains(got, "未发现 XSS 漏洞 (被限速、没能判断的部分除外, 见上方说明)。") {
-		t.Errorf("有限速的 HTML 应有一个限速说明块和带前提的结尾句")
+	if strings.Count(got, `<div class="warn">`) != 1 || !strings.Contains(got, "No XSS vulnerabilities found (except the rate limited and inconclusive parts, see the notes above).") {
+		t.Errorf("the HTML with rate limiting should have one rate-limit explanation block and a closing sentence that carries the precondition")
 	}
 }

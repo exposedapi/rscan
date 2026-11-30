@@ -12,20 +12,21 @@ import (
 	"github.com/r1s1226/rscan/internal/verify"
 )
 
-// 单个页面最多测试的参数名数量。浏览器访问是整轮扫描里最贵的操作,
-// 但由于所有污点是一次性放进同一个 URL 的, 这个上限影响的是 URL 长度而非访问次数。
+// The maximum number of parameter names tested on a single page. A browser visit is the most
+// expensive operation in a whole scan round, but since all the taints go into one and the same URL
+// at once, what this cap affects is URL length, not the number of visits.
 const maxDOMParamsPerPage = 12
 
-// sinkPayloads 按 sink 类型给出对应的 payload。
+// sinkPayloads gives the payload matching each sink type.
 //
-// 不同 sink 需要的形态完全不同: innerHTML 收的是 HTML 片段,
-// eval 收的是 JS 代码, location 收的是 URL。用同一条 payload 打所有 sink
-// 只会到处打不中。
+// Different sinks need completely different shapes: innerHTML takes an HTML fragment,
+// eval takes JS code, location takes a URL. Firing one and the same payload at every sink
+// only misses everywhere.
 func sinkPayloads(sink, token string) []string {
 	switch sink {
 	case "innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "document.writeln":
-		// innerHTML 不会执行 script 标签, 必须用带事件处理器的标签。
-		// 末尾带闭合标签的写法对 jQuery 的 .html() 更稳。
+		// innerHTML does not execute a script tag, a tag with an event handler is required.
+		// The form with a closing tag at the end is more reliable with jQuery's .html().
 		return []string{
 			"<svg onload=alert(" + token + ")></svg>",
 			"<img src=x onerror=alert(" + token + ")>",
@@ -33,8 +34,8 @@ func sinkPayloads(sink, token string) []string {
 		}
 	case "eval", "setTimeout", "setInterval", "Function",
 		"jQuery.globalEval", "setAttribute:onerror":
-		// 这几个接收的是 JS 代码。数据往往被拼进一个字符串字面量里,
-		// 所以既要试裸代码, 也要试先闭合引号再执行。
+		// These few take JS code. The data is often concatenated into a string literal,
+		// so try both bare code and closing the quote first and then executing.
 		return []string{
 			"alert(" + token + ")",
 			";alert(" + token + ");//",
@@ -45,7 +46,7 @@ func sinkPayloads(sink, token string) []string {
 		"window.open", "a.href", "script.src", "iframe.src",
 		"form.action", "object.data", "setAttribute:href", "setAttribute:src",
 		"setAttribute:action", "setAttribute:formaction":
-		// 这几个接收的是 URL。伪协议是唯一的出路, 普通 HTML 片段在这里没有意义。
+		// These few take a URL. A pseudo-protocol is the only way out, an ordinary HTML fragment means nothing here.
 		return []string{
 			"javascript:alert(" + token + ")",
 			"data:text/html,<svg onload=alert(" + token + ")>",
@@ -58,7 +59,7 @@ func sinkPayloads(sink, token string) []string {
 	}
 }
 
-// locationForSource 把前端输入源映射到参数位置。
+// locationForSource maps a front-end input source to a parameter location.
 func locationForSource(name string) model.ParamLocation {
 	switch {
 	case strings.HasPrefix(name, "location.search"):
@@ -69,35 +70,37 @@ func locationForSource(name string) model.ParamLocation {
 		return model.LocCookie
 	}
 	// window.name / document.referrer / postMessage / localStorage:
-	// 都不在 URL 上, 标成 fragment 是错的。
+	// none of them is on the URL, marking them as fragment would be wrong.
 	return model.LocBrowser
 }
 
-// domRemediation 按 sink 类型给出修复建议。
+// domRemediation gives the remediation advice for each sink type.
 func domRemediation(sink string) string {
 	switch sink {
 	case "innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "document.writeln":
-		return "改用 textContent 赋值。确实需要插入 HTML 时, 先用 DOMPurify 这类成熟的净化库处理, 不要自己写过滤规则。"
+		return "Assign through textContent instead. When HTML really does have to be inserted, run it through a mature sanitiser such as DOMPurify first, and do not write your own filtering rules."
 	case "eval", "setTimeout", "setInterval":
-		return "不要把用户可控的数据当作代码执行。setTimeout 和 setInterval 请传函数而不是字符串, eval 应当直接去掉。"
+		return "Do not execute user-controllable data as code. Pass setTimeout and setInterval a function rather than a string, and eval should simply be taken out."
 	case "location.assign", "location.replace":
-		return "跳转前校验目标地址的协议, 只允许 http 和 https, 并优先使用站内相对路径白名单。"
+		return "Validate the protocol of the destination URL before redirecting, allow only http and https, and prefer an allow-list of site-relative paths."
 	case "img.src", "object.data":
-		// 措辞必须说清楚它不是 XSS。按 XSS 写会让人拿去提报告, 然后被驳回,
-		// 还会连累后面真发现的可信度。
-		return "注意: 这条不是 XSS —— javascript: 和 data:text/html 在这个接收点上" +
-			"都不会执行, 而且这里是属性赋值不是 HTML 解析, 没有可以突破的语法位置。" +
-			"真实影响是攻击者能让受害者的浏览器去加载任意地址: 探测内网、泄露 Referer、" +
-			"当作追踪像素。修法是校验地址的协议与主机, 只允许自己的图片域名。"
+		// The wording must make clear that it is not XSS. Written up as XSS someone will take it
+		// and file a report, which then gets rejected, and it drags down the credibility of the
+		// genuine findings that follow.
+		return "Caution: this one is not XSS -- javascript: and data:text/html on this sink " +
+			"do not execute either, and this is an attribute assignment rather than HTML parsing, so there is no syntactic position to break out of. " +
+			"The real impact is that an attacker can make the victim's browser load an arbitrary URL: probing the internal network, leaking the Referer, " +
+			"using it as a tracking pixel. The fix is to validate the protocol and host of the URL, and allow only your own image domain."
 	}
-	return "避免把用户可控数据直接交给会解析 HTML 或执行代码的接口。"
+	return "Avoid handing user-controllable data straight to an interface that parses HTML or executes code."
 }
 
-// ScanDOM 用运行时污点追踪检测 DOM 型 XSS。
+// ScanDOM detects DOM XSS with runtime taint tracking.
 //
-// 这类漏洞完全发生在浏览器里: 服务端返回的 HTML 是干净的, 是页面自己的脚本
-// 把 location.hash 这类可控数据塞进了 innerHTML。只看服务端响应永远发现不了,
-// 而 URL 片段根本不会发给服务端, 连抓包都看不到, 必须真的把页面跑起来。
+// This class of vulnerability happens entirely inside the browser: the HTML the server returns is
+// clean, it is the page's own script that stuffs controllable data such as location.hash into
+// innerHTML. Looking at the server response alone will never find it, and a URL fragment is never
+// sent to the server at all, so not even a packet capture shows it -- the page really has to be run.
 func (s *Scanner) ScanDOM(ctx context.Context, targets []DOMTarget) {
 	if s.ver == nil {
 		return
@@ -124,29 +127,30 @@ func (s *Scanner) scanDOMTarget(ctx context.Context, t DOMTarget) {
 	if ctx.Err() != nil {
 		return
 	}
-	// 前缀既要够随机以免撞上页面自身内容, 又要作为整体传给浏览器钩子做匹配
+	// the prefix has to be random enough not to collide with the page's own content, and is also passed as a whole to the browser hook for matching
 	prefix := "xq" + detect.RandToken(8)
 	slots := buildSlots(t, prefix, maxDOMParamsPerPage)
 	if len(slots) == 0 {
 		return
 	}
 	done := map[string]bool{}
-	// 开关按页面所在主机分别记: 别的主机被拦不该让这台主机丢掉查询串那一轮。
+	// the switch is tracked per host the page sits on: another host being blocked should not cost this host its query string round.
 	pageHost := hostOf(t.URL)
 
-	// 第一轮: 片段探测, 同时布置非 URL 的输入源。
+	// round one: fragment probing, and at the same time setting up the non-URL input sources.
 	//
-	// 这两类东西放在一次访问里是有道理的: 片段不参与 HTTP 请求,
-	// window.name、referrer、postMessage、storage、cookie 也都不经过服务端。
-	// 它们对目标侧完全不可见, 不触发防护, 所以可以一次全测了。
+	// Putting these two classes into one visit makes sense: a fragment takes no part in the HTTP
+	// request, and window.name, referrer, postMessage, storage and cookie do not go through the
+	// server either. They are completely invisible on the target side and trigger no protection,
+	// so they can all be tested in one go.
 	fragSlots := FragmentSlots(slots)
 	nonURL := NonURLSlots(slots)
 	if len(fragSlots) > 0 || len(nonURL) > 0 {
 		s.Stats.BrowserChecks.Add(1)
 		src := SourceTaintsFor(nonURL)
-		// 照着页面自己的处理器拼的消息, 用本次探测的污点填进去。
+		// messages built to match the page's own handlers, filled in with this probe's taint.
 		//
-		// 通用探针进不了"先校验结构再干活"那类处理器, 这几条才进得去。
+		// A generic probe cannot get into the "validate the structure first, then do the work" class of handler; these few are the ones that can.
 		for _, sl := range nonURL {
 			if sl.kind == slotPostMessage {
 				src.MessageShapes = fillMessageShapes(t.MsgShapes, sl.probeValue())
@@ -158,39 +162,41 @@ func (s *Scanner) scanDOMTarget(ctx context.Context, t DOMTarget) {
 		if err == nil {
 			if res.Blocked {
 				s.noteBlocked(t.URL)
-				// 片段访问就被拦, 这一页直接返回, 查询串那轮也就没做 (与以前一致)。
-				// 若这次拦截让主机刚好停用, 如实记下它确实丢了一轮, 覆盖留档才有据可依。
+				// the fragment visit itself was blocked, so return for this page right away and the query string round goes undone as well (identical to before).
+				// If this block happens to disable the host, record truthfully that it really did lose a round, so the coverage record has something to stand on.
 				if len(QueryProbeURL(t.URL, QuerySlots(slots))) > 0 {
 					s.queryRoundSkipped(pageHost)
 				}
 				return
 			}
-			// 顺手记下页面实际加载的库和版本。
+			// while we are here, note the libraries and versions the page actually loaded.
 			//
-			// 这是"已知可利用构造"判断的前提 —— 认出用了 jQuery 没什么用,
-			// 认出用的是 3.2.1 才有用, 已知打法都是绑在版本区间上的。
+			// This is the precondition for judging a "known exploitable gadget" -- recognising that jQuery is in use is of little help,
+			// recognising that it is 3.2.1 is what helps, since the known techniques are all tied to version ranges.
 			s.noteLibs(t.URL, res.Libs)
 			s.processSinks(ctx, t.URL, slots, res, done)
 
-			// 原型链污染: 另一类完全不同的原语, 和字符回显无关。
+			// prototype pollution: a completely different class of primitive, unrelated to character reflection.
 			//
-			// 只在片段上试 —— 发进查询串可能污染服务端的 Object.prototype,
-			// 那是全站共用的, 会影响这个站点的其他用户。
+			// Tried on the fragment only -- sending it into the query string could pollute the
+			// server-side Object.prototype, which is shared site-wide and would affect the other
+			// users of this site.
 			s.probePrototypePollution(ctx, t.URL)
 
-			// 页面用了前端模板框架时, 额外试一次模板注入。
-			// 这类问题不需要尖括号也不需要引号, 普通的字符存活检查看不出来。
+			// when the page uses a front-end template framework, try template injection once as well.
+			// This class of problem needs neither angle brackets nor quotes, and an ordinary character-survival check does not show it.
 			if res.Framework != "" {
 				s.probeTemplateInjection(ctx, t.URL, slots, res.Framework)
 			}
 		}
 	}
 
-	// 第二轮: 查询串探测。这一轮会真的发给服务端, 可能被防护拦下,
-	// 所以分成小批, 而且一旦确认被拦就整体停掉, 不再反复撞墙。
+	// round two: query string probing. This round really does go to the server and may be blocked
+	// by the protection, so it is split into small batches, and once a block is confirmed the whole
+	// thing stops rather than hitting the wall over and over.
 	//
-	// 因停用而整轮跳过、或做到一半被截断时, 记入"被省掉了查询串轮"的名单 (覆盖留档只报这些主机):
-	// 开关关了但根本没有页面受影响, 或者 DOM 阶段压根没跑, 都不算覆盖缺口。
+	// When the round is skipped entirely because the host was disabled, or is cut off half way, it goes on the list of "the query string round was skipped" (the coverage record only reports these hosts):
+	// a switch that is off with no page affected at all, or a DOM stage that never ran, is not a coverage gap either way.
 	queryURLs := QueryProbeURL(t.URL, QuerySlots(slots))
 	if len(queryURLs) == 0 {
 		return
@@ -220,7 +226,7 @@ func (s *Scanner) scanDOMTarget(ctx context.Context, t DOMTarget) {
 	}
 }
 
-// urlSinks 是接收 URL 的 sink。它们对污点的位置有额外要求。
+// urlSinks are the sinks that take a URL. They put an extra requirement on where the taint lands.
 var urlSinks = map[string]bool{
 	"a.href": true, "script.src": true, "iframe.src": true, "img.src": true,
 	"form.action": true, "object.data": true, "location.href": true,
@@ -229,23 +235,24 @@ var urlSinks = map[string]bool{
 	"setAttribute:action": true, "setAttribute:formaction": true,
 }
 
-// controlsURLStart 判断污点是否占据了这个 URL 的开头。
+// controlsURLStart decides whether the taint occupies the start of this URL.
 //
-// 这是 URL 类 sink 的成败分界。javascript: 伪协议必须占满整个 URL 才生效,
-// 落在 /page?x=<污点> 中间就只是一段普通文本, 浏览器会把它当相对路径。
+// This is the make-or-break line for the URL class of sink. The javascript: pseudo-protocol only
+// takes effect when it fills the whole URL; landing in the middle of /page?x=<taint> it is just a
+// piece of ordinary text, and the browser treats it as a relative path.
 //
-// 不做这个判断的后果实测过: 很多站点会把当前页面的 URL 拼回到某个链接里
-// (语言切换、分享按钮、canonical), 于是往地址里加任何一个参数,
-// 它都会出现在某个 a.href 里。扫描器会因此在几十个页面上报出成百条
-// "任意参数流入 a.href", 全是噪声。
+// The consequence of not making this check has been measured: plenty of sites concatenate the
+// current page URL back into some link (language switcher, share button, canonical), so adding any
+// one parameter at all to the URL makes it appear in some a.href. The scanner would then report
+// hundreds of "any parameter flows into a.href" across dozens of pages, all of it noise.
 func controlsURLStart(value, taint string) bool {
 	v := strings.TrimSpace(value)
-	// 前导的控制字符会被浏览器忽略, 攻击者常用它们绕过前缀检查
+	// leading control characters get ignored by the browser, and attackers often use them to get past a prefix check
 	v = strings.TrimLeft(v, string([]byte{0x20, 0x09, 0x0a, 0x0d, 0x0c, 0x0b}))
 	return strings.HasPrefix(v, taint)
 }
 
-// processSinks 把一次访问里捕获到的 sink 逐个归因并尝试确认。
+// processSinks attributes the sinks captured in one visit one by one and tries to confirm them.
 func (s *Scanner) processSinks(ctx context.Context, pageURL string, slots []slot, res verify.VisitResult, done map[string]bool) {
 	final := offSiteRedirect(pageURL, res.URL)
 	for _, h := range res.Hits {
@@ -257,20 +264,25 @@ func (s *Scanner) processSinks(ctx context.Context, pageURL string, slots []slot
 		if !ok {
 			continue
 		}
-		// URL 类 sink: 污点没占住取值开头时, 必须实际确认执行才报。
+		// the URL class of sink: when the taint does not hold the start of the value, execution
+		// must actually be confirmed before anything is reported.
 		//
-		// 探针是批量的, 一次往片段里放了很多污点, 所以"整段片段"这条位置上
-		// 污点天然不在开头 —— 但真实载荷 #javascript:alert(1) 是在开头的。
-		// 光看探针位置会把这类真漏洞误杀, 所以改成交给确认环节裁决:
-		// 能打通就报, 打不通就是应用把自己的地址拼了回去, 不是注入点。
+		// Probing is done in batches, with many taints put into the fragment at once, so at the
+		// "whole fragment" position the taint naturally is not at the start -- but the real payload
+		// #javascript:alert(1) is at the start. Going by the probe position alone would kill off
+		// real vulnerabilities of this class, so it was changed to let the confirmation step decide:
+		// if it goes through, report it; if it does not, the application concatenated its own URL
+		// back in and this is not an injection point.
 		requireConfirm := urlSinks[sink] && !controlsURLStart(h.Value, sl.taint)
 
-		// 污点落在某段地址的查询值里时, 同样必须确认执行才报。
+		// when the taint lands in the query value of some URL, execution likewise has to be
+		// confirmed before anything is reported.
 		//
-		// 这个位置上的内容一定会被百分号编码 —— 不编码地址本身就散了 ——
-		// 所以尖括号出不来, 打不通。第三方分析像素是这类误判的大户:
-		// 页面把自己的地址和 referrer 塞进统计请求的查询串, 于是任何
-		// 进了地址栏的东西都会"流入 innerHTML"。
+		// Content at this position is certain to be percent-encoded -- without the encoding the URL
+		// itself would fall apart -- so angle brackets never come out and it does not go through.
+		// Third-party analytics pixels are the main source of this class of misjudgement: the page
+		// stuffs its own URL and the referrer into the query string of the telemetry request, so
+		// anything that got into the address bar "flows into innerHTML".
 		if taintInsideURLQuery(h.Value, sl.taint) {
 			requireConfirm = true
 		}
@@ -281,50 +293,56 @@ func (s *Scanner) processSinks(ctx context.Context, pageURL string, slots []slot
 		}
 		done[key] = true
 
-		// 尖括号没活下来的话, 靠标签注入的那类接收点就是打不通的。
-		// 这时仍然交给确认环节裁决, 而不是直接报 —— 万一它真能执行,
-		// 说明我们的判断错了, 那就该报。
+		// if the angle brackets did not survive, the class of sink that depends on tag injection
+		// simply does not go through. The decision is still handed to the confirmation step rather
+		// than reported outright -- should it really execute, our judgement was wrong, and then it
+		// ought to be reported.
 		if needsAngle(sink) && !angleSurvived(h.Value, sl.taint) {
 			requireConfirm = true
 		}
-		// 污点真的流到了接收点, 看看它是不是某条已知构造需要的那个。
+		// the taint really did flow to the sink, so have a look at whether it is the one some known gadget needs.
 		s.noteGadgetSink(pageURL, sink)
 		s.confirmDOM(ctx, pageURL, final, sl, sink, h.Value, requireConfirm)
 	}
 }
 
-// noteBlocked 记录一次被防护设备拦截的访问。
+// noteBlocked records one visit blocked by the WAF.
 func (s *Scanner) noteBlocked(u string) {
 	n := s.Stats.Blocked.Add(1)
 	if n == 1 {
-		s.Log("警告: 请求被目标的防护设备拦截 (%s)", u)
+		s.Log("Warning: request blocked by the WAF (%s)", u)
 	}
-	// 连续被拦到一定程度就放弃这台主机。
+	// once consecutive blocks reach a certain point, give up on this host.
 	//
-	// 不放弃的后果实测过: 扫 franceinfo 时被拦六千七百多次, 扫描器一直
-	// 对着防火墙空转, 最后给出"未发现漏洞"。那句话在这种情况下毫无意义,
-	// 而且持续撞墙可能让对方收紧策略, 连手工测的机会都搭进去。
+	// The consequence of not giving up has been measured: scanning franceinfo it was blocked more
+	// than six thousand seven hundred times, the scanner spun against the firewall the whole way,
+	// and in the end reported "no vulnerabilities found". That sentence means nothing in this
+	// situation, and hitting the wall continuously may get the other side to tighten its policy,
+	// taking the chance of testing by hand down with it.
 	if s.guard != nil && s.guard.blocked(u) {
-		s.Log("已放弃 %s: 连续 %d 次被拦, 继续打下去没有意义, 结果也不可信。",
+		s.Log("gave up on %s: blocked %d times in a row, pressing on is pointless and the result would not be trustworthy.",
 			hostOf(u), blockTripThreshold)
-		s.Log("      可尝试: 降低速率 --rate 2, 补充有效登录态 --cookie, 或换一个来源 IP。")
+		s.Log("      you can try: lower the rate --rate 2, supply a valid session with --cookie, or switch to a different source IP.")
 	}
-	// 这台主机累计被拦到阈值, 说明查询串探测这条路在它身上走不通, 及时停掉,
-	// 既省时间也避免把对方的防护策略进一步激怒。
+	// this host's cumulative blocks have reached the threshold, which says the query string probing
+	// route does not work on it, so stop it in good time: it saves time and avoids provoking the
+	// other side's protection policy any further.
 	//
-	// 按主机计数而不是用上面的全局 n: 通配符扫描里一个 CDN 主机的几次拦截
-	// 不该让其余主机一起丢掉这一轮。Stats.Blocked 仍是全局累计, 只用于展示。
-	// 单主机扫描里这两种算法等价 (所有拦截都落在同一台主机上)。
+	// Counted per host rather than with the global n above: a few blocks on one CDN host in a
+	// wildcard scan should not cost the remaining hosts this round along with it. Stats.Blocked is
+	// still a global total, used only for display. In a single-host scan the two ways of counting
+	// are equivalent (every block lands on the same host).
 	s.noteQueryProbeBlock(u)
 }
 
-// blockedThreshold 是停止某台主机查询串探测的拦截次数阈值 (按主机累计)。
+// blockedThreshold is the block-count threshold for stopping query string probing on a host (cumulative per host).
 const blockedThreshold = 3
 
-// attribute 判断一次 sink 命中来自哪个位置。
+// attribute decides which position one sink match came from.
 //
-// 如果 sink 取值里同时出现多个污点, 说明脚本读的是整个片段而不是某个参数,
-// 这时归到"整段片段"那个位置上, 否则会把同一个问题重复报成很多条。
+// If several taints appear in the sink value at once, the script is reading the whole fragment
+// rather than one parameter, and it is then attributed to the "whole fragment" position; otherwise
+// the same problem would be reported over and over as a great many separate items.
 func attribute(slots []slot, sinkValue string) (slot, bool) {
 	var matched []slot
 	for _, sl := range slots {
@@ -346,15 +364,16 @@ func attribute(slots []slot, sinkValue string) (slot, bool) {
 	return matched[0], true
 }
 
-// confirmDOM 对一条"污点已到达 sink"的线索做可利用性确认。
+// confirmDOM confirms exploitability for one "the taint has reached the sink" lead.
 func (s *Scanner) confirmDOM(ctx context.Context, pageURL, finalURL string, sl slot, sink, evidence string, requireConfirm bool) bool {
-	// 查询串里的载荷会真的发给服务端, 侦察模式下不打。
-	// 片段则不同: 它根本不参与 HTTP 请求, 打了服务端也看不到,
-	// 既不会暴露特征也不会触发防护, 所以照常确认。
+	// a payload in the query string really does go to the server, so recon mode does not fire it.
+	// A fragment is different: it takes no part in the HTTP request at all, and firing it is
+	// invisible to the server, so since it neither exposes a signature nor triggers the protection,
+	// confirmation goes ahead as usual.
 	if s.Mode == ModeRecon && !sl.IsFragment() {
 		if requireConfirm {
-			// 查询串里的载荷会发给服务端, 侦察模式下不打, 也就无从确认。
-			// 而这条数据流又是"必须确认才算数"的那一类, 只能放弃。
+			// a payload in the query string goes to the server, recon mode does not fire it, and so there is no way to confirm.
+			// And this data flow is of the "only counts once confirmed" class, so it has to be dropped.
 			return false
 		}
 		s.recordDOM(pageURL, finalURL, sl, sink, evidence, "",
@@ -376,7 +395,7 @@ func (s *Scanner) confirmDOM(ctx context.Context, pageURL, finalURL string, sl s
 		if sl.IsURL() {
 			ok, err = s.ver.ConfirmURL(ctx, target, token)
 		} else {
-			// 非 URL 的源要把载荷写进 window.name 这类位置, 地址本身保持干净。
+			// a non-URL source needs the payload written into a position such as window.name, with the URL itself kept clean.
 			target = pageURL
 			var res verify.VisitResult
 			res, err = s.ver.VisitWithSources(ctx, pageURL, "", SourceTaintsWithPayload(sl, pv))
@@ -393,21 +412,21 @@ func (s *Scanner) confirmDOM(ctx context.Context, pageURL, finalURL string, sl s
 	}
 
 	if requireConfirm {
-		// URL 类 sink 且污点没占住开头, 载荷又确实打不通。
-		// 这说明应用只是把自己的地址拼了回去, 不是注入点, 不报。
+		// a URL class of sink where the taint does not hold the start, and the payload really does not go through.
+		// This says the application merely concatenated its own URL back in, it is not an injection point, so do not report it.
 		return false
 	}
 
-	// 没能让它执行, 但用户可控数据确实流进了危险接口。
-	// 这条线索值得记录: 可能只是当前 payload 没绕过净化, 换个角度仍可能可利用。
+	// could not get it to execute, but user-controllable data really did flow into a dangerous interface.
+	// This lead is worth recording: it may just be that the current payload did not get past the sanitising, and from another angle it may still be exploitable.
 	s.recordDOM(pageURL, finalURL, sl, sink, evidence, "",
 		PayloadURL(pageURL, sl, "rscan-taint"), model.ConfPossible)
 	return false
 }
 
 func (s *Scanner) recordDOM(pageURL, finalURL string, sl slot, sink, evidence, pv, target string, conf model.Confidence) {
-	// 同一种数据流模式在模板化的站点上会重复几十次, 留几个实例就够定位了。
-	// 已确认执行的不受限: 那是确凿结论, 不该被折叠掉。
+	// the same data flow pattern repeats dozens of times on a templated site, and a few instances are enough to locate it.
+	// execution confirmed is not subject to the limit: that is a firm verdict and should not be folded away.
 	if conf != model.ConfConfirmed {
 		if keep, _ := s.takeDOMPattern(sl.Label(), sink); !keep {
 			return
@@ -432,12 +451,12 @@ func (s *Scanner) recordDOM(pageURL, finalURL string, sl slot, sink, evidence, p
 		FinalURL:    finalURL,
 		DOMSink:     sink,
 		DOMSource:   source,
-		CURL:        "在浏览器中打开: " + target,
+		CURL:        "open in a browser: " + target,
 		Remediation: domRemediation(sink),
 	}
 	f.Remediation += sourceNote(sl)
 	if s.record(f) {
-		s.Log("[%s] DOM 型 XSS %s, %s 流入 %s", strings.ToUpper(string(conf)), pageURL, source, sink)
+		s.Log("[%s] DOM XSS %s, %s flows into %s", strings.ToUpper(string(conf)), pageURL, source, sink)
 	}
 }
 
@@ -449,7 +468,7 @@ func trimEvidence(s string) string {
 	return s
 }
 
-// hasExecToken 判断一次访问里是否捕获到了目标令牌的执行。
+// hasExecToken decides whether the execution of the target token was captured in one visit.
 func hasExecToken(res verify.VisitResult, token string) bool {
 	for _, h := range res.Hits {
 		if h.IsExec() && strings.Contains(h.Value, token) {
@@ -459,37 +478,38 @@ func hasExecToken(res verify.VisitResult, token string) bool {
 	return false
 }
 
-// templatePayloads 是客户端模板注入的探测载荷。
+// templatePayloads are the probe payloads for client-side template injection.
 //
-// 取值都是算式而不是 alert: 模板引擎会把 {{...}} 当表达式求值,
-// 页面上出现算出来的结果就证明注入成立。这一步不需要执行任何脚本,
-// 所以同样是无害的。
+// The values are all arithmetic rather than alert: a template engine evaluates {{...}} as an
+// expression, and the computed result appearing on the page proves the injection holds. This step
+// needs no script execution at all, so it is harmless just the same.
 func templatePayloads() []string {
 	const mark = "__RSCAN_EVAL_"
 	return []string{
 		"{{'" + mark + "'+42*42+'__'}}",
 		"${'" + mark + "'+42*42+'__'}",
-		// 标记的数字部分必须由表达式算出来, 不能写死。
+		// the numeric part of the marker has to be computed by an expression, it cannot be hard-coded.
 		//
-		// 判据是"页面 HTML 里搜得到 __RSCAN_EVAL_1764__"。载荷里一旦带着
-		// 这串字面量, 任何把输入回显出来的页面都会命中 —— 哪怕它只是
-		// textContent 赋值, 根本不是漏洞。真站上误报过一次。
-		// 写成 42*42 之后, 标记出现在页面上就只可能是求值的结果。
+		// The criterion is "__RSCAN_EVAL_1764__ can be found in the page HTML". The moment the
+		// payload carries that literal, any page that reflects the input back matches -- even one
+		// that only assigns textContent, which is not a vulnerability at all. It produced a false
+		// positive on a real site once. Written as 42*42, the marker appearing on the page can only
+		// be the result of evaluation.
 		"{{constructor.constructor('return \"" + mark + "\"+42*42+\"__\"')()}}",
 	}
 }
 
-// probeTemplateInjection 检测客户端模板注入。
+// probeTemplateInjection detects client-side template injection.
 //
-// AngularJS、Vue 这类框架会把页面里的 {{...}} 当成表达式求值。
-// 用户数据一旦落进模板区域, 攻击者写的表达式就会被执行 ——
-// 在 AngularJS 1.6 之前这可以直接逃逸沙箱拿到任意代码执行,
-// 之后的版本也足以读取作用域里的数据。
+// Frameworks such as AngularJS and Vue evaluate the {{...}} in a page as an expression.
+// Once user data lands in a template region, the expression an attacker writes gets executed --
+// before AngularJS 1.6 this could escape the sandbox outright for arbitrary code execution, and
+// later versions are still enough to read the data in the scope.
 //
-// 这类问题在普通的字符转义检查里完全看不出来: 模板注入不需要尖括号,
-// 也不需要引号, 只要一对花括号。
+// This class of problem is completely invisible to an ordinary character-escaping check: template
+// injection needs no angle brackets and no quotes either, only a pair of braces.
 func (s *Scanner) probeTemplateInjection(ctx context.Context, pageURL string, slots []slot, framework string) {
-	// 只用片段位置。片段不发给服务端, 不触发防护。
+	// the fragment position only. A fragment is not sent to the server and triggers no protection.
 	var fragSlot *slot
 	for i := range slots {
 		if slots[i].kind == slotFragmentWhole {
@@ -519,38 +539,40 @@ func (s *Scanner) probeTemplateInjection(ctx context.Context, pageURL string, sl
 			URL:        target,
 			Method:     "GET",
 			Location:   model.LocFragment,
-			Param:      "模板表达式",
+			Param:      "template expression",
 			Payload:    pv,
 			Context:    model.CtxUnknown,
-			Evidence:   "页面渲染出了表达式的计算结果, 说明模板引擎执行了注入的表达式",
+			Evidence:   "the page rendered the computed result of the expression, which shows the template engine executed the injected expression",
 			TriggerURL: pageURL,
-			DOMSink:    framework + " 模板求值",
+			DOMSink:    framework + " template evaluation",
 			DOMSource:  "location.hash",
-			CURL:       "在浏览器中打开: " + target,
-			Remediation: "不要把用户数据拼进模板字符串。" +
-				"AngularJS 用 ng-bind 或 {{::value}} 绑定数据而不是拼接模板, " +
-				"Vue 用 v-text 代替 v-html 和动态模板编译。" +
-				"模板注入不需要尖括号和引号, 只要一对花括号, 普通的字符转义拦不住它。",
+			CURL:       "open in a browser: " + target,
+			Remediation: "do not concatenate user data into a template string. " +
+				"In AngularJS bind data with ng-bind or {{::value}} instead of concatenating a template, " +
+				"and in Vue use v-text instead of v-html and dynamic template compilation. " +
+				"Template injection needs neither angle brackets nor quotes, only a pair of curly braces, and ordinary character escaping cannot block it.",
 		}
 		s.record(f)
 		return
 	}
 }
 
-// taintInsideURLQuery 判断污点是不是落在一段地址的查询值里。
+// taintInsideURLQuery decides whether the taint lands in the query value of a URL.
 //
-// 判据: 取出污点所在的那个"词" (以空白、引号、尖括号为界), 词里含有 ://
-// 说明它是个地址; 污点又出现在问号之后, 说明它是某个查询参数的取值。
+// Criterion: take out the "word" the taint sits in (bounded by whitespace, quotes and angle
+// brackets); the word containing :// says it is a URL; the taint also appearing after the question
+// mark says it is the value of some query parameter.
 //
-// 实测依据: 某保险站的五条 DOM 报告全出自同一个第三方像素,
-// 送 < 进去出来是 %253C —— 双重编码, 文档里一处原始尖括号都没有。
+// Measured basis: all five DOM reports on one insurance site came out of the same third-party
+// pixel; sending < in, what came back was %253C -- double-encoded, with not one raw angle bracket
+// anywhere in the document.
 func taintInsideURLQuery(value, taint string) bool {
 	i := strings.Index(value, taint)
 	if i < 0 {
 		return false
 	}
-	// 取出污点所在的那一段"连续文本"。引号、尖括号和空白都是天然边界:
-	// 真要逃逸出去, 靠的就是这几个字符, 它们一旦出现, 后面就不是同一个串了。
+	// take out the stretch of "contiguous text" the taint sits in. Quotes, angle brackets and whitespace are all natural boundaries:
+	// escaping out really does depend on exactly these characters, and the moment one of them appears, what follows is no longer the same string.
 	start := strings.LastIndexAny(value[:i], "\t\n\r\"'<> ") + 1
 
 	end := strings.IndexAny(value[i:], "\t\n\r\"'<> ")
@@ -564,38 +586,42 @@ func taintInsideURLQuery(value, taint string) bool {
 
 	q := strings.IndexByte(token, '?')
 	if q < 0 || i-start <= q {
-		return false // 污点不在问号后面, 谈不上落在查询串里
+		return false // the taint is not after the question mark, so there is no question of it landing in the query string
 	}
-	// 问号前面那截要像个地址。
+	// the stretch in front of the question mark has to look like a URL.
 	//
-	// 原来这里只认带 :// 的写法, 漏掉了两种在真实站点上很常见的形态:
-	// 一是省掉协议的 hm.baidu.com/hm.gif?... , 二是把页面地址百分号编码之后
-	// 塞进另一个地址的参数里 (u=https%3A%2F%2F...) —— 后者整串里根本没有 ://。
-	// 实测 dongchedi.com 就是这样: 百度统计把当前页面地址编码进上报请求,
-	// 于是任意查询参数都"流入 Function", 一个页面报出五条, 参数名各不相同。
-	// 参数名换一个就换一条发现, 这个形状本身就说明问题不在参数上。
+	// This used to recognise only the form with :// in it, which missed two shapes that are very
+	// common on real sites: one is hm.baidu.com/hm.gif?... with the protocol left off, the other is
+	// the page URL percent-encoded and then stuffed into a parameter of another URL
+	// (u=https%3A%2F%2F...) -- the latter has no :// anywhere in the whole string. Measured on
+	// dongchedi.com it is exactly this: Baidu analytics encodes the current page URL into the
+	// telemetry request, so any query parameter at all "flows into Function", with five items
+	// reported on one page, each under a different parameter name. Change the parameter name and you
+	// get another finding, and that shape by itself says the problem is not in the parameter.
 	head := token[:q]
 	if strings.Contains(head, "://") {
 		return true
 	}
-	// 没有协议时, 要求它至少长得像 主机/路径: 有点号或斜杠, 而且
-	// 污点到问号之间出现过等号 —— 那才说明这是个真正的查询串,
-	// 而不是一句恰好含问号的文本。
+	// with no protocol, require it to at least look like host/path: a dot or a slash, and
+	// an equals sign having appeared between the taint and the question mark -- only that
+	// says this is a real query string and not a sentence that happens to contain a question mark.
 	if !strings.ContainsAny(head, "./") {
 		return false
 	}
-	// 注意下标基准: q 是相对 token 的, i 是相对整个 value 的,
-	// 要比就得把 i 换算回 token 内的位置。混用会切出一段毫不相干的文本,
-	// 判定跟着乱来 —— 这里踩过一次, 是测试抓出来的。
+	// mind the index base: q is relative to token, i is relative to the whole value,
+	// so comparing them means converting i back to a position inside token. Mixing them slices out
+	// a completely unrelated stretch of text, and the verdict goes haywire with it -- this was
+	// tripped over once here, and a test caught it.
 	return strings.Contains(token[q:i-start], "=")
 }
 
-// offSiteRedirect 返回跟完重定向后的地址, 但只在它跳到了别的主机时才返回。
+// offSiteRedirect returns the URL after following the redirects, but only returns it when it went to a different host.
 //
-// 同主机的重定向 (加斜杠、换语言目录) 对使用者没有意义, 写进报告只是噪声。
-// 跨主机就完全是另一回事: 报告上写的地址和实际出问题的地址不是一个站点,
-// 照着提赏金会提错项目。实测 blogs.bing.com 的一篇文章 301 到了
-// azure.microsoft.com, 而报告里只有前者。
+// A same-host redirect (adding a slash, switching the language directory) means nothing to the
+// user, and written into the report it is only noise. Cross-host is a completely different matter:
+// the URL written in the report and the URL where the problem actually is are not the same site,
+// and filing a bounty on it would file against the wrong project. Measured: an article on
+// blogs.bing.com 301s to azure.microsoft.com, while the report had only the former.
 func offSiteRedirect(requested, final string) string {
 	if final == "" || final == requested {
 		return ""
@@ -611,58 +637,64 @@ func offSiteRedirect(requested, final string) string {
 	return final
 }
 
-// sourceNote 按数据来源补一句针对性的说明。
+// sourceNote appends a note aimed at the particular data source.
 //
-// 原来这里只分"是不是查询串", 其余一律套 URL 片段那套说辞。可 cookie、
-// 存储、window.name 根本不在 URL 里 —— 给一条 cookie 来源的发现写着
-// "URL 片段不会发送给服务端", 报告一眼就露怯。实测截图里就是这么印的。
+// This used to split only on "whether it is a query string" and apply the URL fragment line to
+// everything else. But cookie, storage and window.name are not in the URL at all -- a finding with
+// a cookie source carrying "a URL fragment is never sent to the server" gives the report away at a
+// glance. That is exactly how it was printed in a screenshot taken in the field.
 //
-// 更要紧的是 cookie 和存储这两类的前提条件。攻击者站在自己的域名上
-// 写不了受害者的 cookie 和 localStorage, 所以这类数据流单独拿出来不成立,
-// 必须先有别的途径把数据放进去。不写清楚, 照着提赏金会被直接驳回。
+// More important is the precondition for the cookie and storage classes. An attacker standing on
+// their own domain cannot write the victim's cookie or localStorage, so this class of data flow
+// does not stand on its own and some other route has to put the data in first. Without spelling
+// that out, filing a bounty on it gets rejected outright.
 func sourceNote(sl slot) string {
 	switch sl.kind {
 	case slotQuery:
 		return ""
 	case slotStorage, slotCookie:
-		return " 前提条件: 攻击者无法跨站写入受害者的这个存储位置, 所以这条数据流单独并不成立。" +
-			"要真正利用, 得先找到把数据写进去的途径 —— 比如站内某个页面把 URL 参数存了进去, " +
-			"或者兄弟子域上有可控的写入点。提交报告前请把这一环补上。"
+		return " precondition: the attacker cannot write to this storage location of the victim cross-site, so this data flow does not stand on its own." +
+			" To exploit it for real, you first have to find the route that writes the data in -- for instance a page on the site that stored a URL parameter away, " +
+			"or a controllable write point on a sibling subdomain. Please fill that link in before submitting a report."
 	case slotWindowName, slotReferrer:
-		return " 这个来源是攻击者直接可控的: 在自己的页面上设好值再把受害者引过来即可, 无需任何前置条件。"
+		return " this source is directly controllable by the attacker: set the value on their own page and lure the victim over, no precondition at all."
 	case slotPostMessage:
-		return " 这个处理器不校验消息来源, 任何网页都能往里投数据。" +
-			"扫描器是从一个外来源 (sandbox iframe, origin 为 null) 投递并观测到的, 不是自己发给自己。"
+		return " this handler does not check the message origin, any page can post data into it." +
+			" The scanner delivered and observed it from an external origin (a sandbox iframe, origin null), it did not send to itself."
 	default:
-		return " 注意 URL 片段不会发送给服务端, 所以 WAF 和服务端日志都拦不住也记不下这类攻击, 修复只能做在前端。"
+		return " note that a URL fragment is never sent to the server, so neither a WAF nor the server log can block or record this class of attack, and the fix can only be made on the front end."
 	}
 }
 
-// domSeverity 给一条 DOM 型发现定级。
+// domSeverity assigns the severity of one DOM finding.
 //
-// 抽出来单独一个函数是为了能直接测 —— 定级规则里那条"存储类封顶"
-// 是个容易被后来的人顺手删掉的判断, 得有测试钉着。
-// nonExecutingDOMSinks 是"污点流进去也执行不了代码"的接收点。
+// It was pulled out into a function of its own so it can be tested directly -- the "storage class
+// is capped" check in the severity rules is the kind someone later removes offhand, so there has to
+// be a test pinning it down.
+// nonExecutingDOMSinks are the sinks where "even a taint flowing in cannot execute code".
 //
-// 这一条是拿一次误报换来的, 而且是同一个毛病的第二次:
-// 反射型那边已经因为只看属性名、不看元素, 把 <img src> 报成了
-// "可用 javascript: 伪协议"的高危 (见 detect 包的 urlAttrExec)。
-// DOM 这边是另一套代码, 当时没一起改, 于是又栽了一次 ——
-// 实测 cafe.example.com/common/storyphoto/viewer.html 上
-// location.search:src -> img.src 被报成中危 DOM 型 XSS。
+// This one was bought with a false positive, and it is the second time for the same fault:
+// on the Reflected side, because only the attribute name was looked at and not the element,
+// <img src> had already been reported as a High "the javascript: pseudo-protocol can be used"
+// (see urlAttrExec in the detect package). The DOM side is a separate body of code and was not
+// changed along with it at the time, so we fell for it a second time -- measured on
+// cafe.example.com/common/storyphoto/viewer.html, location.search:src -> img.src was reported as a
+// Medium DOM XSS.
 //
-// 那个页面一共 669 字节, 干的事就是
+// That page is 669 bytes in total, and what it does is
 //
 //	document.getElementById("viewer").src = decodeURIComponent(srcName)
 //
-// javascript: 在 img.src 里任何现代浏览器都不执行, data:text/html 也不执行;
-// 而且这是属性赋值不是 HTML 解析, 证据里的 <x> 根本没有地方可以突破。
+// javascript: in img.src does not execute in any modern browser, and data:text/html does not
+// either; moreover this is an attribute assignment rather than HTML parsing, so the <x> in the
+// evidence has nowhere at all to break out.
 //
-// 不是丢掉而是降到低危: 能让受害者的浏览器去加载任意地址, 仍然是个问题
-// (探测内网、泄露 Referer、当追踪像素), 只是它不是 XSS, 不该按 XSS 报。
+// Lowered to Low rather than dropped: being able to make the victim's browser load an arbitrary URL
+// is still a problem (probing the internal network, leaking the Referer, acting as a tracking
+// pixel), it just is not XSS and should not be reported as XSS.
 //
-// script.src 刻意不在这张表里: 给它赋一个地址会真的去加载并执行那段代码,
-// 那是实打实的代码执行, 跟 img.src 完全是两回事。
+// script.src is deliberately not in this table: assigning a URL to it really does load and execute
+// that code, which is code execution for real and a completely different matter from img.src.
 var nonExecutingDOMSinks = map[string]bool{
 	"img.src":     true,
 	"object.data": true,
@@ -673,22 +705,25 @@ func domSeverity(kind slotKind, conf model.Confidence, sink string) model.Severi
 	if conf == model.ConfPossible {
 		sev = model.SevLow
 	}
-	// 接收点根本执行不了代码的, 一律低危。
+	// a sink that simply cannot execute code is Low across the board.
 	//
-	// 这一步要在别的降级之前做: 它说的不是"这条链缺一环",
-	// 而是"这个接收点压根不是 XSS 的出口"。
+	// This step has to come before the other downgrades: what it says is not "this chain is missing
+	// a link" but "this sink is not XSS's way out at all".
 	if nonExecutingDOMSinks[sink] {
 		return model.SevLow
 	}
-	// cookie 和存储类来源封顶到中危。
+	// cookie and storage sources are capped at Medium.
 	//
-	// 不是因为 sink 不危险, 而是这条链缺了一环: 攻击者站在自己的域名上
-	// 写不了受害者的 cookie 和 localStorage。扫描器是自己把值写进去再观测的,
-	// 这一步现实里没有对应的攻击手法, 必须先有别的途径把数据放进去。
-	// 按高危报出去, 提交赏金会被驳回, 还会连累后面真发现的可信度。
+	// Not because the sink is not dangerous, but because this chain is missing a link: an attacker
+	// standing on their own domain cannot write the victim's cookie or localStorage. The scanner
+	// writes the value in itself and then observes, and that step has no corresponding attack
+	// technique in reality, so some other route has to put the data in first. Reported as High, a
+	// bounty submission gets rejected, and it drags down the credibility of the genuine findings
+	// that follow.
 	//
-	// 不降到低危是有意的: 站内把 URL 参数存进 cookie 的写法很常见,
-	// 补上那一环就是实打实的漏洞, 压太低会让人直接略过。
+	// Not lowering it to Low is deliberate: storing a URL parameter into a cookie is a very common
+	// pattern on a site, filling in that link makes it a vulnerability for real, and pressing it too
+	// low gets it skipped straight over.
 	if kind == slotStorage || kind == slotCookie {
 		if sev == model.SevHigh || sev == model.SevCritical {
 			sev = model.SevMedium

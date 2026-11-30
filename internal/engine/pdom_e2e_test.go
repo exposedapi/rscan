@@ -20,21 +20,27 @@ import (
 	"github.com/r1s1226/rscan/internal/verify"
 )
 
-// 引擎级的并行 DOM 端到端测试 (不起浏览器): 真实的爬虫 + 真实的扫描器 + 引擎里的启动 / 收尾代码
-// (launchParallelDOM / scanDOMFinal, 和 Run 用的是同一份) + 进程内的假浏览器。
-// 同一份最终目标清单分别交给默认流程 (ScanDOM) 和并行流程, 断言:
-//   - 并行流程探测过的 (页面, 位置, 名字) 是默认流程的超集;
-//   - 并行流程的发现是默认流程的超集;
-//   - 并行流程真的在抓取期间做了提前检测 (否则这个测试什么也没验证)。
-// 默认路径 (标志关闭) 的字节级不变由 dom.go / domsource.go 与基线 diff -q 为空保证, 见补丁说明。
+// The engine-level end-to-end test for parallel DOM (no browser started): the real crawler + the
+// real scanner + the start-up / closing code in the engine (launchParallelDOM / scanDOMFinal, the
+// very same code Run uses) + an in-process fake browser.
+// One and the same final target list is handed to the default flow (ScanDOM) and to the parallel
+// flow, and it asserts:
+//   - the (page, location, name) tuples the parallel flow probed are a superset of the default
+//     flow's;
+//   - the parallel flow's findings are a superset of the default flow's;
+//   - the parallel flow really did do early detection during the crawl (otherwise this test
+//     verifies nothing).
+// That the default path (flag off) is unchanged down to the byte is guaranteed by dom.go /
+// domsource.go diffing empty against the baseline with diff -q; see the patch notes.
 
 type e2eVuln struct{ source, sink string }
 
-// e2eBrowser 是假浏览器: 页面的数据流是一张表, 访问时按 URL 里实际带了什么污点产生 sink 事件。
+// e2eBrowser is the fake browser: a page's data flows are a table, and on a visit it produces sink
+// events according to which taint the URL actually carries.
 type e2eBrowser struct {
 	mu    sync.Mutex
 	calls []e2eCall
-	vulns map[string][]e2eVuln // 页面路径 -> 数据流
+	vulns map[string][]e2eVuln // page path -> data flows
 }
 
 type e2eCall struct {
@@ -114,7 +120,7 @@ func (b *e2eBrowser) do(ctx context.Context, kind, raw string, src verify.Source
 	return res, nil
 }
 
-// probed 把访问还原成 "页面|位置|名字" 的集合。
+// probed turns the visits back into a set of "page|location|name".
 func (b *e2eBrowser) probed() map[string]bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -164,7 +170,7 @@ func (b *e2eBrowser) bgCalls() int {
 	return n
 }
 
-// e2eGov 是假的浏览器调度旋钮。
+// e2eGov is the fake browser scheduling knob.
 type e2eGov struct {
 	mu       sync.Mutex
 	lanes    []int
@@ -180,7 +186,8 @@ func (g *e2eGov) SetOverlapLowPriority(on bool) {
 }
 func (g *e2eGov) ReleaseBackgroundContext() { g.mu.Lock(); g.released++; g.mu.Unlock() }
 
-// 生成一个有链接树、表单和共享脚本的站点, 页面响应带一点延迟让抓取持续一阵。
+// Builds a site with a link tree, forms and a shared script; the page responses carry a little
+// delay so the crawl lasts a while.
 func newE2ESite(t *testing.T, n int) (*httptest.Server, map[string][]e2eVuln) {
 	t.Helper()
 	mux := http.NewServeMux()
@@ -282,7 +289,7 @@ func TestParallelDOMEndToEndFakeBrowserIsSupersetOfDefault(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
-	// ---- 并行 DOM: 引擎里启动 / 收尾的同一份代码 ----
+	// ---- parallel DOM: the very same start-up / closing code as in the engine ----
 	cfg := e2eConfig(srv)
 	cli := httpx.New(cfg)
 	cw := crawler.New(cfg, cli)
@@ -295,24 +302,26 @@ func TestParallelDOMEndToEndFakeBrowserIsSupersetOfDefault(t *testing.T) {
 		Pool: cfg.BrowserPool, Concurrency: cfg.Concurrency, CrawlUsesBrowser: true,
 		Feed: cw.DOMFeedSince, Gov: gov, Logf: sink.Log, Verbosef: sink.Verbose,
 		Tick: 5 * time.Millisecond, StopWait: 5 * time.Second,
-		Gate: scanner.GateParams{Warmup: 15, Stable: 20}, // 小站点: 把闸门放低, 让提前检测真的发生
+		Gate: scanner.GateParams{Warmup: 15, Stable: 20}, // a small site: lower the gate so early detection really happens
 	}, sink)
 	if dom == nil {
-		t.Fatal("并行 DOM 应当启动")
+		t.Fatal("parallel DOM should start")
 	}
-	// 开场白如实说明: 力求一致而非保证, 依赖浏览器状态的页面可能多报或漏报, 抓取可能略慢
+	// The opening line states it honestly: the aim is consistency rather than a guarantee, pages
+	// that depend on browser state may produce extra or missing findings, the crawl may be a little
+	// slower
 	if len(sink.logs) == 0 {
-		t.Fatal("应当有开场白")
+		t.Fatal("there should be an opening line")
 	}
 	start := sink.logs[0]
-	for _, bad := range []string{"覆盖面与默认一致", "覆盖面不变", "超集"} {
+	for _, bad := range []string{"identical coverage", "coverage unchanged", "superset"} {
 		if strings.Contains(start, bad) {
-			t.Errorf("开场白不该无条件承诺 %q: %s", bad, start)
+			t.Errorf("the opening line should not promise %q unconditionally: %s", bad, start)
 		}
 	}
-	for _, must := range []string{"力求", "可能多报或漏报", "略慢", "补测"} {
+	for _, must := range []string{"The aim is", "may produce extra or missing findings", "a little slower", "completed after the crawl"} {
 		if !strings.Contains(start, must) {
-			t.Errorf("开场白应当如实说明 %q: %s", must, start)
+			t.Errorf("the opening line should state %q honestly: %s", must, start)
 		}
 	}
 	func() {
@@ -327,13 +336,13 @@ func TestParallelDOMEndToEndFakeBrowserIsSupersetOfDefault(t *testing.T) {
 		scanDOMFinal(ctx, sc, dom, targets, sink)
 		st := dom.Stop()
 
-		// ---- 默认流程: 同一份目标清单 ----
+		// ---- the default flow: one and the same target list ----
 		offBr := &e2eBrowser{vulns: vulns}
 		off := scanner.New(cfg, httpx.New(cfg), offBr)
 		off.ScanDOM(ctx, targets)
 
 		if len(off.Findings()) < 15 {
-			t.Fatalf("夹具太弱: 默认流程只发现 %d 条", len(off.Findings()))
+			t.Fatalf("the fixture is too weak: the default flow found only %d", len(off.Findings()))
 		}
 		onSet := map[string]bool{}
 		for _, x := range tuples(sc.Findings()) {
@@ -341,7 +350,7 @@ func TestParallelDOMEndToEndFakeBrowserIsSupersetOfDefault(t *testing.T) {
 		}
 		for _, x := range tuples(off.Findings()) {
 			if !onSet[x] {
-				t.Errorf("并行流程丢了默认流程的发现: %s", x)
+				t.Errorf("the parallel flow lost a finding of the default flow: %s", x)
 			}
 		}
 		onProbed, offProbed := onBr.probed(), offBr.probed()
@@ -353,28 +362,28 @@ func TestParallelDOMEndToEndFakeBrowserIsSupersetOfDefault(t *testing.T) {
 		}
 		sort.Strings(missing)
 		if len(missing) > 0 {
-			t.Errorf("并行流程缺 %d 个探测过的 (页面|位置|名字), 例如 %v", len(missing), missing[:min(5, len(missing))])
+			t.Errorf("the parallel flow is missing %d probed (page|location|name) tuples, e.g. %v", len(missing), missing[:min(5, len(missing))])
 		}
 		if st.EarlyLoads == 0 || onBr.bgCalls() == 0 {
-			t.Errorf("测试没有走到提前检测 (没有任何后台访问), 什么也没验证: %+v", st)
+			t.Errorf("the test never reached early detection (not one background visit), so it verified nothing: %+v", st)
 		}
 		if st.FinalSkipped+st.FinalDelta+st.FinalFresh != int64(len(targets)) {
-			t.Errorf("收尾阶段应当覆盖全部 %d 个目标: %+v", len(targets), st)
+			t.Errorf("the closing stage should cover all %d targets: %+v", len(targets), st)
 		}
 		onN, offN := len(onBr.calls), len(offBr.calls)
-		t.Logf("目标 %d 个; 默认: 发现 %d 访问 %d | 并行: 发现 %d 访问 %d (后台 %d) | %s",
+		t.Logf("%d targets; default: %d findings %d visits | parallel: %d findings %d visits (%d background) | %s",
 			len(targets), len(off.Findings()), offN, len(sc.Findings()), onN, onBr.bgCalls(), st)
 		if extra := float64(onN-offN) / float64(offN) * 100; extra > 25 {
-			t.Errorf("额外访问 %.1f%% 太多", extra)
+			t.Errorf("%.1f%% extra visits is too many", extra)
 		}
-		// 调度旋钮被用到了, 结束时都已恢复
+		// The scheduling knobs were used, and all of them are back to normal at the end
 		gov.mu.Lock()
 		defer gov.mu.Unlock()
 		if len(gov.lanes) == 0 || gov.lanes[len(gov.lanes)-1] != 0 || gov.released == 0 {
-			t.Errorf("车道上限应当最终撤销、独立上下文应当释放: lanes=%v released=%d", gov.lanes, gov.released)
+			t.Errorf("the lane cap should finally be withdrawn and the separate context released: lanes=%v released=%d", gov.lanes, gov.released)
 		}
 		if n := len(gov.prio); n > 0 && gov.prio[n-1] {
-			t.Errorf("优先级最终应当恢复: %v", gov.prio)
+			t.Errorf("the priority should be restored in the end: %v", gov.prio)
 		}
 	}()
 }

@@ -5,38 +5,44 @@ import (
 	"strings"
 )
 
-// 从已经下载回来的脚本里挖危险数据流。
+// Mining dangerous data flows out of scripts that have already been downloaded.
 //
-// 这一块补的是一个结构性的洞: 脚本挖掘原本只挖"更多地址"——参数名、路径、
-// 端点、前端路由、惰性分包——把几百个脚本读完, 却对代码里明晃晃的
-// 危险接收点视而不见。字节已经在手里了, 不用多发一个请求。
+// What this piece makes up for is a structural hole: script mining originally mined nothing but
+// "more URLs" -- parameter names, paths, endpoints, front-end routes, lazy chunks -- reading
+// hundreds of scripts through while being blind to the dangerous sinks sitting there in plain
+// sight in the code. The bytes are already in hand; not one more request has to be sent.
 //
-// 洞有多大是实测出来的。2026-09-27 手工挖 post.ch 的原型链污染时,
-// 从原语走到真正的代码执行, 靠的全是读扫描器**已经下载过**的脚本:
+// How big the hole is was measured. On 2026-09-27, mining post.ch's prototype pollution by hand,
+// getting from the primitive to real code execution relied entirely on reading scripts the scanner
+// had **already downloaded**:
 //
-//	underscore 的  new Function(settings.variable || 'obj', ...)
-//	商城的         $where.empty().html(what)
-//	框架的         $('#' + url.fparam('flyout')).html()
+//	underscore's     new Function(settings.variable || 'obj', ...)
+//	the shop's       $where.empty().html(what)
+//	the framework's  $('#' + url.fparam('flyout')).html()
 //
-// 三处都在下载回来的 JS 里躺着, 而扫描器只从那些文件里抽了地址。
+// All three were lying there in the JS that had been downloaded, and the scanner pulled nothing
+// but URLs out of those files.
 //
-// 这里只挖一类, 但是最值钱的一类: **读了一个从没被赋值的可选参数,
-// 而这个值又流向危险接收点**。这正是原型链污染从"原语"变成"任意代码执行"
-// 的那一环 —— 库本身没有漏洞, 是"读了一个没有默认值的键"在原型被污染之后
-// 变成了入口。
+// Only one class is mined here, but the most valuable class: **read an optional parameter that is
+// never assigned, and that value then flows into a dangerous sink**. This is precisely the link in
+// the chain that turns prototype pollution from a "primitive" into "arbitrary code execution" --
+// the library itself has no vulnerability, it is that "read a key with no default" became an entry
+// point once the prototype was polluted.
 //
-// 为什么只挖这一类: 别的模式噪声太大。任何一个打包产物里都有成千上万个
-// .html() 调用, 全报出来比不报还糟。而"从没被赋值的键"是个很强的过滤器 ——
-// 正常代码读自己设过的选项, 读一个哪儿都没设过的键本身就不寻常。
+// Why only this class: the other patterns are too noisy. Any bundle artifact at all holds
+// thousands of .html() calls, and reporting them all is worse than reporting none. Whereas "a key
+// that is never assigned" is a very strong filter -- normal code reads the options it has set
+// itself, and reading a key that is set nowhere at all is unusual in itself.
 
-// gadgetSinks 是值得追的接收点。
+// gadgetSinks holds the sinks worth chasing.
 //
-// 前两个是代码执行, 后面几个是 HTML 注入。都要求参数是"读某个对象的属性",
-// 字面量和局部变量不算 —— 那些不受原型链影响。
+// The first two are code execution, the rest are HTML injection. All of them require the argument
+// to be "a read of some object's property"; a literal or a local variable does not count -- those
+// are not affected by the prototype chain.
 //
-// Need 是这条规则必需的那个字面量。整段脚本里连这个词都没有,
-// 正则就绝不可能命中, 不必让 NFA 走完几兆字节。这是一道只会否定、
-// 不会肯定的检查, 判据一个字都没改。
+// Need is the literal this rule requires. If the whole script does not even hold that word, the
+// regex cannot possibly match, and there is no need to walk the NFA over several megabytes. This is
+// a check that can only say no, never yes, and not one word of the criteria changed.
 var gadgetSinks = []struct {
 	Name string
 	Need string
@@ -51,14 +57,15 @@ var gadgetSinks = []struct {
 	{"insertAdjacentHTML", "insertAdjacentHTML", regexp.MustCompile(`\.insertAdjacentHTML\s*\([^,]{1,30},\s*([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*|\[\s*["'][^"']{1,40}["']\s*\])+)`)},
 }
 
-// tailKeyRe 从 a.b.c 或 a["b"] 里取出最后一段键名。
+// tailKeyRe takes the last key name out of a.b.c or a["b"].
 var tailKeyRe = regexp.MustCompile(`(?:\.([A-Za-z_$][\w$]*)|\[\s*["']([^"']{1,40})["']\s*\])\s*$`)
 
-// builtinProps 是不值得报的属性名。
+// builtinProps holds the property names not worth reporting.
 //
-// 这些要么是宿主环境自带的 (原型污染盖不住), 要么是任何代码里都遍地都是的。
-// 不排掉的话, 每个打包产物都会吐出几百条噪声, 而噪声会把真的那条埋掉 ——
-// 这比不报还糟。
+// These are either built into the host environment (prototype pollution cannot cover them over) or
+// everywhere in any code at all. Without excluding them, every bundle artifact would spit out
+// hundreds of pieces of noise, and the noise would bury the real one -- which is worse than
+// reporting none.
 var builtinProps = map[string]bool{
 	"length": true, "value": true, "name": true, "type": true, "id": true,
 	"src": true, "href": true, "text": true, "html": true, "data": true,
@@ -72,12 +79,13 @@ var builtinProps = map[string]bool{
 	"url": true, "path": true, "body": true, "head": true, "content": true,
 }
 
-// nonPollutableBases 是"读它的属性不受原型链污染影响"的宿主对象。
+// nonPollutableBases holds the host objects whose "properties, when read, are not affected by
+// prototype pollution".
 //
-// 这些对象的属性要么是引擎自带的 (arguments.callee、this.constructor),
-// 要么是宿主环境提供的 (window、document、location)。原型污染盖不住它们,
-// 报出来只是噪声 —— 实测 post.ch 的 main.js 上, 不排掉的话
-// setTimeout(arguments.callee, 10) 会被误判成 gadget。
+// The properties of these objects are either built into the engine (arguments.callee,
+// this.constructor) or provided by the host environment (window, document, location). Prototype
+// pollution cannot cover them over, so reporting them is nothing but noise -- measured on post.ch's
+// main.js, without excluding them setTimeout(arguments.callee, 10) would be misjudged as a gadget.
 var nonPollutableBases = map[string]bool{
 	"arguments": true, "this": true, "window": true, "document": true,
 	"location": true, "navigator": true, "console": true, "Math": true,
@@ -85,7 +93,7 @@ var nonPollutableBases = map[string]bool{
 	"self": true, "top": true, "parent": true, "globalThis": true,
 }
 
-// baseOf 取出读取表达式的根对象名, 例如 settings.variable -> settings。
+// baseOf takes the root object name out of a read expression, for example settings.variable -> settings.
 func baseOf(expr string) string {
 	for i := 0; i < len(expr); i++ {
 		c := expr[i]
@@ -96,23 +104,25 @@ func baseOf(expr string) string {
 	return expr
 }
 
-// GadgetRead 是一处"读了从没被赋值的属性, 而它流向危险接收点"的位置。
+// GadgetRead is one place that "reads a property that is never assigned, and that value flows into
+// a dangerous sink".
 type GadgetRead struct {
-	// Sink 是接收点名字, 例如 new Function。
+	// Sink is the sink's name, for example new Function.
 	Sink string
-	// Expr 是读取表达式原文, 例如 settings.variable。
+	// Expr is the read expression as written, for example settings.variable.
 	Expr string
-	// Key 是被读的那个属性名, 例如 variable。原型链污染要污染的就是它。
+	// Key is the name of the property being read, for example variable. It is exactly what
+	// prototype pollution has to poison.
 	Key string
-	// Snippet 是出现位置的上下文, 报告里要给人看。
+	// Snippet is the context of where it appears, to be shown to a person in the report.
 	Snippet string
 }
 
-// assignedKeys 收集脚本里所有"被赋过值"的属性名。
+// assignedKeys collects every property name in the script that "has had a value assigned to it".
 //
-// 三种写法都算: 对象字面量的 key:、点号赋值 .key =、方括号赋值 ["key"] =。
-// 宁可多收也不要少收 —— 少收会把正常代码误报成 gadget,
-// 而误报在这个项目里是要命的。
+// All three forms count: the key: of an object literal, the dot assignment .key =, and the bracket
+// assignment ["key"] =. Better to collect too many than too few -- collecting too few would report
+// normal code as a gadget by mistake, and a false positive is fatal in this project.
 func assignedKeys(js string) map[string]bool {
 	out := map[string]bool{}
 	for _, re := range []*regexp.Regexp{
@@ -132,38 +142,42 @@ func assignedKeys(js string) map[string]bool {
 	return out
 }
 
-// maxGadgetReadsPerScript 限制单个脚本最多报几条。
+// maxGadgetReadsPerScript limits how many entries a single script may report at most.
 //
-// 八条。这一类命中本来就应该很稀少 —— 一个脚本吐出几十条, 说明判据出问题了,
-// 这时候截断比放任更好: 噪声会把真的那条埋掉。
+// Eight. Matches of this class should be very rare in the first place -- a script spitting out
+// dozens of them means something is wrong with the criteria, and at that point truncating is better
+// than letting it run: the noise would bury the real one.
 const maxGadgetReadsPerScript = 8
 
-// MineGadgetReads 挖出"读了从没被赋值的属性, 而它流向危险接收点"的位置。
+// MineGadgetReads mines the places that "read a property that is never assigned, and that value
+// flows into a dangerous sink".
 //
-// 判据两条, 缺一不可:
+// Two criteria, neither dispensable:
 //
-//	一, 值流向危险接收点 (代码执行或 HTML 注入);
-//	二, 这个属性名在整个脚本里从没被赋过值。
+//	first, the value flows into a dangerous sink (code execution or HTML injection);
+//	second, this property name is never assigned a value anywhere in the whole script.
 //
-// 第二条是关键的降噪器。正常代码读的是自己设过的选项; 读一个哪儿都没设过的键,
-// 意味着"没设就是 undefined, 走默认分支"—— 而原型被污染之后,
-// 那个位置读到的就是攻击者的值。
+// The second is the crucial noise reducer. Normal code reads the options it has set itself; reading
+// a key that is set nowhere at all means "unset is undefined, take the default branch" -- and once
+// the prototype is polluted, what is read at that position is the attacker's value.
 //
-// 实测 underscore 1.4.4: 命中 new Function(settings.variable...),
-// 而 variable 这个键在整个 underscore 里确实一次都没被赋值 —— 正是
-// 2026-09-27 在 post.ch 上从污染原语走到任意代码执行的那一环。
+// Measured on underscore 1.4.4: it matches new Function(settings.variable...), and the key variable
+// really is never once assigned anywhere in the whole of underscore -- precisely the link in the
+// chain that got from the pollution primitive to arbitrary code execution on post.ch on 2026-09-27.
 func MineGadgetReads(js string) []GadgetRead {
 	if len(js) == 0 {
 		return nil
 	}
 
-	// assignedKeys 要在整段脚本上跑六条正则, 是这里最贵的一笔。
+	// assignedKeys has to run six regexes over the whole script, which is the most expensive thing
+	// here.
 	//
-	// 原先它无条件先跑, 哪怕这个脚本里一个危险接收点都没有 —— 而绝大多数
-	// 脚本正是这种。实测真实语料: 整个挖掘 218 ms/MB, 是所有挖掘里最贵的一项。
+	// It used to run first unconditionally, even when the script held not one dangerous sink -- and
+	// the vast majority of scripts are exactly like that. Measured on a real corpus: the whole
+	// mining pass took 218 ms/MB, the most expensive item of all the mining.
 	//
-	// 改成用到才算。结果一个字都不会变: assigned 只用来过滤命中,
-	// 没有命中就没有东西要过滤。
+	// Changed to compute it only when it is used. Not one word of the result changes: assigned is
+	// used only to filter matches, and with no match there is nothing to filter.
 	var assigned map[string]bool
 	assignedFor := func() map[string]bool {
 		if assigned == nil {
@@ -175,7 +189,7 @@ func MineGadgetReads(js string) []GadgetRead {
 	seen := map[string]bool{}
 	var out []GadgetRead
 	for _, s := range gadgetSinks {
-		// 连必需的那个词都没有, 正则不可能命中
+		// Not even the required word is present, so the regex cannot match
 		if !strings.Contains(js, s.Need) {
 			continue
 		}
@@ -199,7 +213,7 @@ func MineGadgetReads(js string) []GadgetRead {
 				continue
 			}
 			if nonPollutableBases[baseOf(expr)] {
-				continue // 宿主对象的属性污染不了
+				continue // a host object's properties cannot be polluted
 			}
 			sig := s.Name + "|" + expr
 			if seen[sig] {
@@ -217,7 +231,7 @@ func MineGadgetReads(js string) []GadgetRead {
 	return out
 }
 
-// snippetAround 取出命中位置前后的一小段原文。
+// snippetAround takes a short piece of the original text around the match position.
 func snippetAround(js string, from, to int) string {
 	lo := from - 60
 	if lo < 0 {
@@ -234,9 +248,10 @@ func snippetAround(js string, from, to int) string {
 	return s
 }
 
-// dedupeGadgetReads 按 接收点+读取表达式 归并。
+// dedupeGadgetReads merges by sink + read expression.
 //
-// 一份打包产物会被几十个页面引用, 不归并的话同一处会报几十遍。
+// One bundle artifact is referenced by dozens of pages, and without merging the same place would be
+// reported dozens of times.
 func dedupeGadgetReads(in []GadgetRead) []GadgetRead {
 	seen := map[string]bool{}
 	out := make([]GadgetRead, 0, len(in))

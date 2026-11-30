@@ -13,39 +13,56 @@ import (
 	"github.com/r1s1226/rscan/internal/verify"
 )
 
-// 并行 DOM 模式 (--parallel-dom)。
+// Parallel DOM mode (--parallel-dom).
 //
-// 目标: 抓取还在进行时就对"已经抓完的页面"做 DOM 检测, 让 DOM 发现早出来、中途停掉的扫描也有 DOM 结果;
-// 但不能因此少测、不能明显多测、不能拖慢抓取和机器。
+// The aim: run DOM detection on "pages that have already been fetched" while the crawl is still
+// running, so that DOM findings come out sooner and a scan stopped half way also has DOM results;
+// but it must not test less because of this, must not test noticeably more, and must not slow down
+// the crawl or the machine.
 //
-// 难点在于每个页面要测的参数名里有一部分取自"全站排名靠前的名字" (BuildDOMTargets),
-// 那要爬完才稳定。做法 (依据见各常量和 domstream_sim_test.go 的重放数字):
-//   - 名字不依赖全站排名的页面 (URL 自带 + 目标自带 + 脚本挖出的名字已凑满 12 个) 直接放行;
-//   - 依赖排名的页面等排名相关前缀"结算" (连续 150 个完成页面成员没变) 才放行,
-//     放行后只做第一轮, 片段尾部再附一份静态保留名单 (不多一次访问, 只多报发现, 不算覆盖),
-//     查询串轮留到抓取结束之后; 最终名字里提前没精确探测过的, 收尾阶段补一次片段探针
-//     (实测代价: 排名稳定的站点 +0.3% 浏览器访问, 抓取后期排名还在漂的站点 +2.7%);
-//   - 悔恨闸: 提前测过的依赖页面里需要补测的比例太高, 就不再放行依赖页面;
-//   - 抓取结束后提前检测继续 (名字已是最终的), 直到收尾的 DOM 阶段接手 ——
-//     收尾阶段对每个页面按账补齐没做的, 账上证明做完了的才跳过。
+// The hard part is that some of the parameter names to be tested on each page are taken from "the
+// names high in the site-wide ranking" (BuildDOMTargets), and those are only stable once the crawl
+// is finished. How it is done (for the rationale see each constant and the replay figures in
+// domstream_sim_test.go):
+//   - a page whose names do not depend on the site-wide ranking (the names carried by the URL +
+//     carried by the target + mined from the scripts already add up to 12) is released straight away;
+//   - a page that depends on the ranking is only released once the ranking-relevant prefix has
+//     "settled" (150 completed pages in a row with no change of membership); after release it only
+//     does round one, with a static reserve list appended to the tail of the fragment (not one extra
+//     page load, only extra findings reported, it does not count as coverage), and the query string
+//     round is left until after the crawl ends; any final name that was not probed at its exact
+//     position early gets one more fragment probe in the final stage (measured cost: +0.3% browser
+//     page loads on a site whose ranking is stable, +2.7% on a site whose ranking is still drifting
+//     late in the crawl);
+//   - the regret latch: when the proportion of early-tested dependent pages that need a re-check is
+//     too high, dependent pages are no longer released;
+//   - after the crawl ends early detection continues (the names are final by then), until the DOM
+//     stage at the end takes over -- the final stage tops up, per page and according to the ledger,
+//     whatever was not done, and skips only what the ledger proves was done.
 //
-// 覆盖面靠"构造"保证, 不靠预测: 收尾阶段用原样的 BuildDOMTargets 现算最终目标,
-// 逐个 (位置, 名字) 核对账, 缺什么补什么; 没有账的页面走原样的 scanDOMTarget。
-// 提前阶段做得再差, 也只会变成收尾阶段多几次访问。
+// Coverage is guaranteed by "construction", not by prediction: the final stage computes the final
+// targets on the spot with BuildDOMTargets exactly as it is, checks the ledger one (position, name)
+// at a time and tops up whatever is missing; a page with no ledger goes through scanDOMTarget
+// exactly as it is. However badly the early stage does, the worst that comes of it is a few more
+// page loads in the final stage.
 //
-// 抓取协程永远不会被这里卡住: 完成页面登记在爬虫里是只追加的日志, 这里按游标自己取。
+// The crawl goroutines can never be held up here: completed pages are registered in the crawler as
+// an append-only log, and this side takes from it by its own cursor.
 
-// BrowserGovernor 是并行 DOM 对浏览器的三个旋钮 (verify.Browser 实现它, 测试里可以是假的)。
+// BrowserGovernor is parallel DOM's three knobs on the browser (verify.Browser implements it, and
+// in tests it may be a fake).
 type BrowserGovernor interface {
-	// SetBackgroundLanes 限制带后台标记的访问同时占几个标签页; n <= 0 取消限制。
+	// SetBackgroundLanes limits how many tabs the page loads carrying the background mark may
+	// occupy at once; n <= 0 removes the limit.
 	SetBackgroundLanes(n int)
-	// SetOverlapLowPriority 开 / 关"重叠期降低浏览器调度优先级"。
+	// SetOverlapLowPriority turns "lower the browser's scheduling priority during the overlap"
+	// on / off.
 	SetOverlapLowPriority(on bool)
-	// ReleaseBackgroundContext 销毁后台访问专用的浏览器上下文。
+	// ReleaseBackgroundContext destroys the browser context dedicated to background page loads.
 	ReleaseBackgroundContext()
 }
 
-// 默认参数。
+// Default parameters.
 const (
 	domStreamTick        = 250 * time.Millisecond
 	domStreamQueueCap    = 4096
@@ -61,15 +78,19 @@ const (
 	domWorkerIdleRecheck = 2 * time.Second
 )
 
-// DOMStreamOptions 是并行 DOM 的参数, 零值取上面的默认。
+// DOMStreamOptions holds parallel DOM's parameters; a zero value takes the defaults above.
 type DOMStreamOptions struct {
-	// Pool 是浏览器标签页池大小 (cfg.BrowserPool), Concurrency 是抓取并发数 (决定让出几个车道)。
+	// Pool is the size of the browser tab pool (cfg.BrowserPool), Concurrency is the crawl
+	// concurrency (it decides how many lanes are given away).
 	Pool, Concurrency int
-	// CrawlUsesBrowser 表示抓取阶段也用浏览器渲染页面; 否则抓取不占标签页, DOM 可以用满。
+	// CrawlUsesBrowser says the crawl stage renders pages with the browser too; otherwise the
+	// crawl occupies no tab and DOM can use them all.
 	CrawlUsesBrowser bool
-	// Feed 取游标之后新增的注入点和完成页面, 一般就是 (*crawler.Crawler).DOMFeedSince。
+	// Feed takes the injection points and completed pages added after the cursor, normally just
+	// (*crawler.Crawler).DOMFeedSince.
 	Feed func(pointCur, pageCur int) ([]*model.InjectionPoint, []crawler.DonePage, int, int)
-	// Gov 可以为空 (测试)。生产里只在浏览器真的存在时才赋值 —— 不要把 nil 的 *verify.Browser 塞进来。
+	// Gov may be nil (tests). In production it is only assigned when the browser really exists
+	// -- do not stuff a nil *verify.Browser in here.
 	Gov BrowserGovernor
 
 	Logf, Verbosef func(format string, args ...any)
@@ -77,9 +98,12 @@ type DOMStreamOptions struct {
 	Gate GateParams
 
 	QueueCap, MaxRecords, DepCap, GovMin, EarlyFailHalt int
-	// DepFrac 是重叠期里"名字依赖全站排名的页面"最多占已消化页面数的比例 (DepCap 之外的相对上限,
-	// 保护页数不多的站点: 只有几百页的站点上绝对上限 450 会等于整站)。这类页面是提前检测里唯一可能
-	// 在抓取结束后多花一次片段补缺访问的 (每页至多一次), 所以额外访问不超过已消化页面数的 DepFrac 倍。
+	// DepFrac is the largest proportion of the absorbed page count that "pages whose names
+	// depend on the site-wide ranking" may take during the overlap (a relative cap on top of
+	// DepCap, protecting sites without many pages: on a site of only a few hundred pages the
+	// absolute cap of 450 would equal the whole site). These pages are the only ones in early
+	// detection that may spend one extra fragment top-up page load after the crawl ends (at most
+	// one per page), so the extra page loads do not exceed DepFrac times the absorbed page count.
 	DepFrac        float64
 	GovTheta       float64
 	Tick, StopWait time.Duration
@@ -128,9 +152,11 @@ func (o *DOMStreamOptions) fill() {
 	}
 }
 
-// overlapLanes 算重叠期 DOM 最多占几个标签页: 抓取也用浏览器时让出少数几个 (并发数的 1/5,
-// 不超过池的一半, 至少 1 个), 保证抓取渲染永远有 pool-K 个标签页的份额。默认 (并发 10, 池 4) 得 2。
-// 抓取不用浏览器时 DOM 可以用满。
+// overlapLanes computes how many tabs DOM may occupy at most during the overlap: when the crawl
+// uses the browser too, a few are given away (1/5 of the concurrency, no more than half the pool,
+// at least 1), which guarantees crawl rendering always has a share of pool-K tabs. The defaults
+// (concurrency 10, pool 4) give 2.
+// When the crawl does not use the browser, DOM can use them all.
 func overlapLanes(pool, conc int, crawlUsesBrowser bool) int {
 	if !crawlUsesBrowser {
 		return pool
@@ -140,47 +166,49 @@ func overlapLanes(pool, conc int, crawlUsesBrowser bool) int {
 	return max(k, 1)
 }
 
-// DOMStreamStats 是并行 DOM 的过程统计。
+// DOMStreamStats is parallel DOM's statistics about the process.
 type DOMStreamStats struct {
-	Absorbed     int64 // 消化的完成页面数
-	EarlyPages   int64 // 提前完成第一轮的页面
-	EarlyIndep   int64 // 其中不依赖全站排名的
-	EarlyDep     int64 // 其中依赖全站排名的
-	EarlyDone    int64 // 提前阶段把被要求的都做完的页面 (收尾阶段多半直接跳过)
-	EarlyLoads   int64 // 提前阶段发起的浏览器访问数 (第一轮 / 补缺 / 消息 / 查询串)
-	EarlyBlocked int64 // 提前阶段被拦的访问 (不计入全局拦截统计)
-	EarlyFailed  int64 // 提前阶段失败的访问 (出错或超时, 没读到页面状态)
-	EarlyFinds   int64 // 提前阶段 (到 Stop 为止) 新登记的 DOM 发现数
-	QueueDropped int64 // 队列满、直接留给收尾阶段的页面
-	Unreleased   int64 // 停止时还在队列里没放行的
-	RecordsCap   int64 // 账数量封顶后没能建账的页面 (留给收尾阶段)
-	Panics       int64 // 工作协程 panic 次数 (对应页面的账作废)
-	Queued       int   // 当前排队数
-	Records      int   // 当前账数
-	Latched      bool  // 悔恨闸是否已触发
-	Halted       bool  // 提前阶段是否已被拦 / 失败阈值停用
+	Absorbed     int64 // completed pages absorbed
+	EarlyPages   int64 // pages that finished round one early
+	EarlyIndep   int64 // of which the ones not depending on the site-wide ranking
+	EarlyDep     int64 // of which the ones depending on the site-wide ranking
+	EarlyDone    int64 // pages where the early stage did everything that was asked (the final stage mostly skips them outright)
+	EarlyLoads   int64 // browser page loads started in the early stage (round one / top-up / message / query string)
+	EarlyBlocked int64 // page loads blocked in the early stage (not counted in the global block statistics)
+	EarlyFailed  int64 // page loads that failed in the early stage (an error or a timeout, the page state was not read)
+	EarlyFinds   int64 // DOM findings newly registered in the early stage (up to Stop)
+	QueueDropped int64 // pages left straight to the final stage because the queue was full
+	Unreleased   int64 // the ones still in the queue, not released, when it stopped
+	RecordsCap   int64 // pages that could not get a ledger once the ledger count was capped (left to the final stage)
+	Panics       int64 // how many times a worker goroutine panicked (the ledger of the page concerned is voided)
+	Queued       int   // the current queue length
+	Records      int   // the current ledger count
+	Latched      bool  // whether the regret latch has fired
+	Halted       bool  // whether the early stage has been disabled by the block / failure threshold
 
-	// 以下由收尾阶段填写
-	FinalSkipped    int64 // 账上证明做完、整个跳过的页面
-	FinalDelta      int64 // 只补缺口的页面
-	FinalFresh      int64 // 没有账、照默认流程整页检测的页面
-	FinalDeltaLoads int64 // 补缺口的浏览器访问次数
-	FinalR1         int64 // 其中第一轮重做 (提前被拦 / 失败的)
-	FinalFrag       int64 // 其中片段补缺
-	FinalMsg        int64 // 其中消息形状
-	FinalQuery      int64 // 其中查询串批次
-	FinalStale      int64 // 提前拿到的 cookie 已过时、第一轮在默认上下文里重做的页面
-	FinalStaleDiff  int64 // 其中重做后发现行为和提前那一轮不同、整页重测的
+	// The following are filled in by the final stage
+	FinalSkipped    int64 // pages the ledger proves were done, skipped entirely
+	FinalDelta      int64 // pages where only the gap was topped up
+	FinalFresh      int64 // pages with no ledger, detected as a whole page by the default flow
+	FinalDeltaLoads int64 // browser page loads spent topping up the gaps
+	FinalR1         int64 // of which round one redone (the ones blocked / failed early)
+	FinalFrag       int64 // of which fragment top-ups
+	FinalMsg        int64 // of which message shapes
+	FinalQuery      int64 // of which query string batches
+	FinalStale      int64 // pages whose early-fetched cookies were stale, with round one redone in the default context
+	FinalStaleDiff  int64 // of which the ones where the redo found behaviour different from that early round, so the whole page was retested
 }
 
-// earlyItem 是等待放行的页面。名字不放这里: 放行时按当时的索引现算。
+// earlyItem is a page waiting to be released. The names are not kept here: they are computed on
+// the spot from the index as it stands at release time.
 type earlyItem struct {
 	key      string
 	handlers []crawler.MessageHandler
 	hseq     uint64
 }
 
-// fifo 是按放入顺序取出的队列 (头下标 + 偶尔整理, 取出是 O(1))。
+// fifo is a queue that comes out in the order it went in (a head index plus the occasional
+// tidy-up, so popping is O(1)).
 type fifo struct {
 	items []*earlyItem
 	head  int
@@ -206,14 +234,14 @@ func (q *fifo) pop() *earlyItem {
 
 func (q *fifo) len() int { return len(q.items) - q.head }
 
-// DOMStream 是并行 DOM 的协调者。
+// DOMStream is parallel DOM's coordinator.
 type DOMStream struct {
 	sc    *Scanner
 	opt   DOMStreamOptions
-	wctx  context.Context // 工作协程用: 扫描的 ctx + 后台标记, 永远不会被 Stop 取消
+	wctx  context.Context // for the worker goroutines: the scan's ctx + the background mark, never cancelled by Stop
 	lanes int
 
-	absorbMu sync.Mutex // 串行化 absorb (协调协程与 CrawlEnded)
+	absorbMu sync.Mutex // serialises absorb (the coordinator goroutine and CrawlEnded)
 	pc, gc   int
 
 	mu         sync.Mutex
@@ -236,7 +264,8 @@ type DOMStream struct {
 	lowered bool
 	govDone bool
 
-	// noWorkers 为真时 CrawlEnded 不补启工作协程: 重放测试自己同步地驱动 pick / runWork。
+	// When noWorkers is true, CrawlEnded does not start extra worker goroutines: the replay
+	// test drives pick / runWork synchronously itself.
 	noWorkers bool
 
 	halted       atomic.Bool
@@ -250,8 +279,8 @@ type DOMStream struct {
 	wg          sync.WaitGroup
 	quiesceOnce sync.Once
 	stopCalls   atomic.Int32
-	allDone     chan struct{} // 所有协程退出 (Quiesce 之后才有)
-	finished    chan struct{} // 全部退出且独立上下文已销毁
+	allDone     chan struct{} // every goroutine has exited (only exists after Quiesce)
+	finished    chan struct{} // all of them exited and the separate context has been destroyed
 
 	startFinds int
 	lastProg   time.Time
@@ -269,7 +298,8 @@ type resumeItem struct {
 	rec *domRecord
 }
 
-// StartDOMStream 启动并行 DOM。条件不满足时返回 nil (调用方按默认顺序走)。
+// StartDOMStream starts parallel DOM. It returns nil when the conditions are not met (the caller
+// then follows the default order).
 func (s *Scanner) StartDOMStream(ctx context.Context, opt DOMStreamOptions) *DOMStream {
 	if s.ver == nil || opt.Pool < 2 || opt.Feed == nil || ctx.Err() != nil {
 		return nil
@@ -279,7 +309,8 @@ func (s *Scanner) StartDOMStream(ctx context.Context, opt DOMStreamOptions) *DOM
 	return d
 }
 
-// newDOMStream 只造对象, 不启动任何协程 (重放测试自己一步一步驱动它)。
+// newDOMStream only builds the object, it starts no goroutine (the replay test drives it step by
+// step itself).
 func (s *Scanner) newDOMStream(ctx context.Context, opt DOMStreamOptions) *DOMStream {
 	opt.fill()
 	d := &DOMStream{
@@ -300,7 +331,8 @@ func (s *Scanner) newDOMStream(ctx context.Context, opt DOMStreamOptions) *DOMSt
 	return d
 }
 
-// launch 让车道上限生效并启动协调协程和重叠期的工作协程。
+// launch puts the lane cap into effect and starts the coordinator goroutine and the overlap's
+// worker goroutines.
 func (d *DOMStream) launch() {
 	if d.opt.Gov != nil {
 		d.opt.Gov.SetBackgroundLanes(d.lanes)
@@ -315,7 +347,7 @@ func (d *DOMStream) launch() {
 	}
 }
 
-// Lanes 返回重叠期 DOM 最多占用的标签页数。
+// Lanes returns the number of tabs DOM occupies at most during the overlap.
 func (d *DOMStream) Lanes() int {
 	if d == nil {
 		return 0
@@ -323,7 +355,8 @@ func (d *DOMStream) Lanes() int {
 	return d.lanes
 }
 
-// domFindingCount 是目前登记的 DOM 型发现数 (只用于统计提前阶段的产出)。
+// domFindingCount is the number of DOM findings registered so far (used only to count what the
+// early stage produced).
 func (s *Scanner) domFindingCount() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -339,9 +372,10 @@ func (s *Scanner) domFindingCount() int {
 func (d *DOMStream) logf(format string, args ...any)     { d.opt.Logf(format, args...) }
 func (d *DOMStream) verbosef(format string, args ...any) { d.opt.Verbosef(format, args...) }
 
-// ---- 唤醒 ----
+// ---- wake-up ----
 
-// wakeChan 返回当前的唤醒通道; 工作协程要在 pick 之前取, 避免丢唤醒。
+// wakeChan returns the current wake-up channel; a worker goroutine has to take it before pick, so
+// that no wake-up is lost.
 func (d *DOMStream) wakeChan() <-chan struct{} {
 	d.wmu.Lock()
 	defer d.wmu.Unlock()
@@ -355,7 +389,7 @@ func (d *DOMStream) wakeAll() {
 	d.wmu.Unlock()
 }
 
-// ---- 协调协程 ----
+// ---- coordinator goroutine ----
 
 func (d *DOMStream) coordinate() {
 	defer d.wg.Done()
@@ -386,15 +420,16 @@ func (d *DOMStream) progress() {
 	}
 	d.lastProg = now
 	st := d.Stats()
-	d.verbosef("并行 DOM 进度: 已提前完成 %d 页, 队列 %d, 浏览器访问 %d 次, 提前阶段发现 %d 条, 失败/被拦 %d/%d",
+	d.verbosef("parallel DOM progress: %d pages finished early, queue %d, %d browser page loads, %d findings in the early stage, failed/blocked %d/%d",
 		st.EarlyDone, st.Queued, st.EarlyLoads, d.sc.domFindingCount()-d.startFinds, st.EarlyFailed, st.EarlyBlocked)
 }
 
-// feed 取一批新事件; 爬虫那一侧出任何问题都不能拖垮扫描 (panic 视为停用提前检测)。
+// feed takes a batch of new events; whatever goes wrong on the crawler's side must not drag the
+// scan down (a panic is treated as disabling early detection).
 func (d *DOMStream) feed() (pts []*model.InjectionPoint, pages []crawler.DonePage, ok bool) {
 	defer func() {
 		if r := recover(); r != nil {
-			d.verbosef("并行 DOM: 读取抓取事件时出错 (%v), 停用提前检测", r)
+			d.verbosef("parallel DOM: error while reading the crawl events (%v), early detection disabled", r)
 			d.halted.Store(true)
 			pts, pages, ok = nil, nil, false
 		}
@@ -405,16 +440,17 @@ func (d *DOMStream) feed() (pts []*model.InjectionPoint, pages []crawler.DonePag
 	return pts, pages, true
 }
 
-// absorb 消化新增的注入点和完成页面, 让工作协程有活干。
+// absorb absorbs the newly added injection points and completed pages, so the worker goroutines
+// have work to do.
 func (d *DOMStream) absorb() {
 	d.absorbMu.Lock()
 	defer d.absorbMu.Unlock()
 	d.absorbLocked()
 }
 
-// absorbLocked 要求调用方已持有 absorbMu。
+// absorbLocked requires the caller to hold absorbMu already.
 func (d *DOMStream) absorbLocked() {
-	pts, pages, ok := d.feed() // 读爬虫的锁在 d.mu 之外拿, 两把锁不嵌套
+	pts, pages, ok := d.feed() // the lock for reading the crawler is taken outside d.mu, the two locks are never nested
 	if !ok || (len(pts) == 0 && len(pages) == 0) {
 		return
 	}
@@ -426,7 +462,7 @@ func (d *DOMStream) absorbLocked() {
 	func() {
 		defer func() {
 			if r := recover(); r != nil {
-				d.verbosef("并行 DOM: 消化抓取事件时出错 (%v), 停用提前检测", r)
+				d.verbosef("parallel DOM: error while absorbing the crawl events (%v), early detection disabled", r)
 				d.halted.Store(true)
 			}
 		}()
@@ -438,7 +474,8 @@ func (d *DOMStream) absorbLocked() {
 			d.absorbed.Add(1)
 			key := stripFragment(p.URL)
 			if it, ok := d.queued[key]; ok {
-				// 已在排队: 只把更晚写入的消息处理器记上 (名字放行时现算)
+				// Already queued: only record the message handlers written later (the names
+				// are computed on the spot at release time)
 				if len(p.Handlers) > 0 && p.Seq >= it.hseq {
 					it.handlers, it.hseq = p.Handlers, p.Seq
 				}
@@ -448,7 +485,7 @@ func (d *DOMStream) absorbLocked() {
 				continue
 			}
 			if d.nQueued >= d.opt.QueueCap {
-				d.queueDropped.Add(1) // 留给收尾阶段, 不丢
+				d.queueDropped.Add(1) // left to the final stage, not dropped
 				continue
 			}
 			_, depth := d.ix.Plan(key, d.ix.MinedOf(key))
@@ -464,9 +501,12 @@ func (d *DOMStream) absorbLocked() {
 	d.wakeAll()
 }
 
-// governLocked 是悔恨闸: 依赖全站排名的页面提前检测之后, 排名前缀又变了, 现算它们里有多少
-// 要补测。比例超过阈值就不再放行依赖页面 (独立页面不受影响)。只在排名前缀真的动过、
-// 且距上次检查满 2 秒时才算。调用方须持有 d.mu; 只读账的 view, 不拿账的锁。
+// governLocked is the regret latch: after the pages that depend on the site-wide ranking have been
+// detected early, the ranking prefix changes again, so it computes on the spot how many of them
+// need a re-check. Once the proportion exceeds the threshold, dependent pages are no longer
+// released (independent pages are unaffected). It only computes when the ranking prefix really did
+// move and a full 2 seconds have passed since the last check. The caller must hold d.mu; it only
+// reads the ledger's view, it does not take the ledger's lock.
 func (d *DOMStream) governLocked() {
 	if d.latched || d.crawlEnded || len(d.depKeys) < d.opt.GovMin {
 		return
@@ -504,20 +544,21 @@ func (d *DOMStream) governLocked() {
 	}
 	if float64(owed) > d.opt.GovTheta*float64(len(d.depKeys)) {
 		d.latched = true
-		d.logf("并行 DOM: 全站参数名排名仍在变动 (%d/%d 个已提前检测的页面需要补测), 不再提前检测依赖排名的页面, 其余留给抓取后的 DOM 阶段", owed, len(d.depKeys))
+		d.logf("parallel DOM: the site-wide parameter-name ranking is still moving (%d/%d early-checked pages need a re-check), pages that depend on the ranking are no longer checked early, the rest is left to the post-crawl DOM stage", owed, len(d.depKeys))
 	}
 }
 
-// ---- 取活 ----
+// ---- taking work ----
 
 type domWork struct {
 	key    string
 	target DOMTarget
 	rec    *domRecord
-	o1     bool // 取活时抓取还没结束
+	o1     bool // the crawl had not ended yet when the work was taken
 }
 
-// targetFor 按当前索引为 key 造一个检测目标 (和 BuildDOMTargets 里同一批函数)。调用方须持有 d.mu。
+// targetFor builds a detection target for key from the current index (the same set of functions as
+// in BuildDOMTargets). The caller must hold d.mu.
 func (d *DOMStream) targetFor(key string, handlers []crawler.MessageHandler) (DOMTarget, int, []string) {
 	mined := d.ix.MinedOf(key)
 	_, depth := d.ix.Plan(key, mined)
@@ -528,15 +569,18 @@ func (d *DOMStream) targetFor(key string, handlers []crawler.MessageHandler) (DO
 	return t, depth, mined
 }
 
-// pick 挑下一件可以做的活。深度小的桶先走; 深度大于 0 的桶要排名前缀结算了才放行
-// (抓取结束之后不再设闸)。
+// pick chooses the next piece of work that can be done. Buckets of a smaller depth go first; a
+// bucket of a depth greater than 0 is only released once the ranking prefix has settled (after the
+// crawl ends no gate is set any more).
 func (d *DOMStream) pick() (domWork, bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.stopped || d.halted.Load() || d.ix == nil {
 		return domWork{}, false
 	}
-	// 续测 (抓取结束后才有): 已有账的页面补做留着的查询串轮。不新建账, 不受账数量封顶限制。
+	// Resumed testing (only after the crawl ends): a page that already has a ledger catches up on
+	// the query string round that was left. No new ledger is created, so the ledger count cap
+	// does not apply.
 	if len(d.resumeQ) > 0 {
 		ri := d.resumeQ[0]
 		d.resumeQ[0] = resumeItem{}
@@ -567,7 +611,8 @@ func (d *DOMStream) pick() (domWork, bool) {
 			}
 			t, depth, mined := d.targetFor(it.key, it.handlers)
 			if depth != b {
-				// 自带名字增长 / 排名变动让依赖深度变了: 放进新的桶, 之后再看
+				// The names it carries itself grew / the ranking moved, so its dependency
+				// depth changed: put it into the new bucket and look at it again later
 				d.buckets[depth].push(it)
 				continue
 			}
@@ -624,7 +669,8 @@ func (d *DOMStream) worker() {
 	}
 }
 
-// lowerPriority 第一次有工作协程拿到活时降低浏览器优先级 (只一次, Stop 之后不再降)。
+// lowerPriority lowers the browser priority the first time a worker goroutine takes work (once
+// only, and never again after Stop).
 func (d *DOMStream) lowerPriority() {
 	if d.opt.Gov == nil {
 		return
@@ -666,7 +712,8 @@ func (d *DOMStream) runWork(w domWork) {
 		onLoad:         func(domLoadKind) { d.earlyLoads.Add(1) },
 	}
 	if rec.dep && w.o1 {
-		// 名字依赖全站排名、抓取还在进行: 片段里多带一份保留名单, 查询串轮留到抓取结束之后
+		// The names depend on the site-wide ranking and the crawl is still running: the fragment
+		// carries an extra reserve list, and the query string round is left until after the crawl ends
 		ph.reserve = domReserveNames()
 		ph.deferQuery = true
 	}
@@ -678,7 +725,7 @@ func (d *DOMStream) runWork(w domWork) {
 				d.panics.Add(1)
 				rec.poisoned = true
 				rec.publishLocked()
-				d.verbosef("并行 DOM: 检测 %s 时出错 (%v), 该页留给抓取后的 DOM 阶段整页重测", w.key, r)
+				d.verbosef("parallel DOM: error while detecting %s (%v), this page is left to the post-crawl DOM stage for a whole-page retest", w.key, r)
 			}
 		}()
 		complete = d.sc.scanDOMIncremental(d.wctx, w.target, rec, ph)
@@ -694,7 +741,8 @@ func (d *DOMStream) runWork(w domWork) {
 	if complete && !rec.poisoned && !rec.deferred {
 		d.earlyDone.Add(1)
 	}
-	// 抓取已经结束、这一页的查询串轮却被留下了: 补进续测队列
+	// The crawl has already ended but this page's query string round was left behind: add it to
+	// the resume queue
 	if v := rec.snapshot(); v.deferred && v.r1Done && !v.abandoned && !v.poisoned && v.blockedEarly == 0 {
 		d.mu.Lock()
 		if d.crawlEnded && !d.stopped && d.ix != nil {
@@ -708,23 +756,24 @@ func (d *DOMStream) runWork(w domWork) {
 func (d *DOMStream) noteEarlyBlocked() {
 	d.earlyBlocked.Add(1)
 	if int(d.blockedTotal.Add(1)) >= blockedThreshold {
-		d.halt("并行 DOM: 提前检测已被防护拦截 %d 次, 停止提前检测, 其余留给抓取后的 DOM 阶段 (那时按默认流程判断是否放弃)", blockedThreshold)
+		d.halt("parallel DOM: early detection was blocked by the WAF %d times, early detection stopped, the rest is left to the post-crawl DOM stage (which then decides by the default flow whether to give up)", blockedThreshold)
 	}
 }
 
 func (d *DOMStream) noteEarlyFailed(err error) {
 	d.earlyFailed.Add(1)
 	if err != nil && verify.IsNoBackgroundContext(err) {
-		d.halt("并行 DOM: 无法创建独立的浏览器上下文 (%v), 不提前检测, 按默认流程执行 (抓取结束后再检测 DOM)。", err)
+		d.halt("parallel DOM: could not create a separate browser context (%v), no early detection, running the default flow (DOM is checked after the crawl).", err)
 		return
 	}
 	if n := int(d.consecFail.Add(1)); n >= d.opt.EarlyFailHalt {
-		d.halt("并行 DOM: 提前检测连续失败 %d 次 (浏览器忙或无响应), 停止提前检测, 其余留给抓取后的 DOM 阶段", n)
+		d.halt("parallel DOM: early detection failed %d times in a row (the browser is busy or not responding), early detection stopped, the rest is left to the post-crawl DOM stage", n)
 	}
 }
 
-// halt 停用提前检测 (只一次): 后面的页面都留给收尾阶段; 同时马上把浏览器优先级恢复,
-// 没有提前检测在跑了, 没必要再拖慢抓取。
+// halt disables early detection (once only): every page after it is left to the final stage; at
+// the same time the browser priority is restored straight away, since no early detection is
+// running any more and there is no reason to go on slowing the crawl down.
 func (d *DOMStream) halt(format string, args ...any) {
 	if !d.halted.CompareAndSwap(false, true) {
 		return
@@ -734,11 +783,14 @@ func (d *DOMStream) halt(format string, args ...any) {
 	d.wakeAll()
 }
 
-// ---- 抓取结束 ----
+// ---- crawl ended ----
 
-// CrawlEnded 通知抓取已结束 (幂等)。最后消化一次事件, 排名此刻即最终排名; 闸门 / 依赖上限 / 悔恨闸
-// 全部撤掉, 排队的页面和只有注入点没有页面事件的目标全部放行, 车道上限撤掉并补足工作协程。
-// 不等待任何东西 —— 提前检测在抓取结束后继续跑, 和反射型侦察的收尾同时进行。
+// CrawlEnded reports that the crawl has ended (idempotent). It absorbs events one last time, and
+// the ranking at this moment is the final ranking; the gate / the dependency cap / the regret latch
+// are all removed, every queued page and every target that only has injection points and no page
+// event is released, the lane cap is removed and the worker goroutines are brought back up to
+// strength. It waits for nothing -- early detection goes on running after the crawl ends, at the
+// same time as the tail end of the reflected reconnaissance.
 func (d *DOMStream) CrawlEnded() {
 	if d == nil {
 		return
@@ -764,11 +816,12 @@ func (d *DOMStream) CrawlEnded() {
 	func() {
 		defer func() {
 			if r := recover(); r != nil {
-				d.verbosef("并行 DOM: 抓取结束时整理队列出错 (%v), 停用提前检测", r)
+				d.verbosef("parallel DOM: error while tidying the queue at the end of the crawl (%v), early detection disabled", r)
 				d.halted.Store(true)
 			}
 		}()
-		// 只有注入点、没有页面事件的目标 (表单提交地址之类): 最终目标里也有它们。
+		// Targets that only have injection points and no page event (a form's submit URL and
+		// the like): they are in the final targets too.
 		var keys []string
 		for key := range d.ix.own {
 			if _, ok := d.records[key]; ok {
@@ -791,7 +844,8 @@ func (d *DOMStream) CrawlEnded() {
 			d.queued[key] = it
 			d.nQueued++
 		}
-		// 提前阶段把查询串轮留下的页面: 名字现在是最终的了, 续测
+		// The pages whose query string round the early stage left behind: the names are final
+		// now, so resume testing
 		var resume []string
 		for key, rec := range d.records {
 			v := rec.snapshot()
@@ -820,17 +874,21 @@ func (d *DOMStream) CrawlEnded() {
 	for i := 0; i < extra; i++ {
 		go d.worker()
 	}
-	d.logf("并行 DOM: 抓取结束, 已提前测完 %d 个页面 (依赖全站参数名排名的 %d 个); 解除标签页占用上限, 继续测剩余页面, 与反射型侦察的收尾同时进行。", earlyDone, dep)
+	d.logf("parallel DOM: the crawl has ended, %d pages were already tested early (%d of them depending on the site-wide parameter-name ranking); the tab occupancy cap is lifted, the remaining pages go on being tested, at the same time as the tail end of the reflected reconnaissance.", earlyDone, dep)
 	d.wakeAll()
 }
 
-// ---- 停止 ----
+// ---- stopping ----
 
-// Quiesce 叫停但不等待: 不再放行新页面, 工作协程做完手头这一步就退出 (不取消任何在途的访问 ——
-// 取消会把一次确认到一半的访问当成失败, 记成较低的置信度); 马上恢复浏览器优先级、撤掉车道上限。
-// 还在手头那一步上的协程持有页面账的锁, 收尾阶段拿账锁时会等它们, 所以收尾阶段可以立刻开始,
-// 不必干等它们做完 (一个页面的"一步"可能含一串载荷确认, 长达十几秒, 干等会让其余标签页空转)。
-// 独立的浏览器上下文等全部协程退出之后才销毁。幂等。
+// Quiesce calls a stop without waiting: no new page is released, and a worker goroutine exits once
+// it has finished the step it has in hand (no page load in flight is cancelled -- cancelling would
+// treat a page load half way through a confirmation as a failure and record it with a lower
+// confidence); the browser priority is restored and the lane cap removed straight away.
+// A goroutine still on the step in hand holds the lock on that page's ledger, and the final stage
+// waits for them when it takes the ledger lock, so the final stage can start immediately and does
+// not have to sit idle until they are done (one "step" of a page may contain a run of payload
+// confirmations lasting a dozen-odd seconds, and sitting idle would leave the other tabs spinning).
+// The separate browser context is only destroyed once every goroutine has exited. Idempotent.
 func (d *DOMStream) Quiesce() {
 	if d == nil {
 		return
@@ -845,7 +903,7 @@ func (d *DOMStream) Quiesce() {
 			d.buckets[i] = fifo{}
 		}
 		if len(d.records) >= d.opt.MaxRecords {
-			d.recordsCap.Store(left) // 账数量封顶: 这些页面没能建账, 留给收尾阶段
+			d.recordsCap.Store(left) // the ledger count is capped: these pages could not get a ledger, they are left to the final stage
 		}
 		left += int64(len(d.resumeQ))
 		d.unreleased.Store(left)
@@ -866,7 +924,7 @@ func (d *DOMStream) Quiesce() {
 		d.govDone = true
 		d.govMu.Unlock()
 		d.mu.Lock()
-		d.ix = nil // 索引不再需要, 放掉
+		d.ix = nil // the index is no longer needed, let it go
 		d.mu.Unlock()
 
 		go func() {
@@ -879,9 +937,12 @@ func (d *DOMStream) Quiesce() {
 	})
 }
 
-// Stop 叫停并等协程退出。没有先调过 Quiesce 时, 第一次调用最多等 StopWait 就返回
-// (没做完的协程继续把手头这一步做完, 收尾阶段会等它们); 先调过 Quiesce、或者第二次及以后的调用
-// (出报告之前 / Run 返回时的兜底) 无条件等到全部退出。可在 ctx 取消之后安全调用。
+// Stop calls a stop and waits for the goroutines to exit. When Quiesce was not called first, the
+// first call returns after waiting at most StopWait (a goroutine that has not finished goes on to
+// complete the step it has in hand, and the final stage waits for them); when Quiesce was called
+// first, or on the second and any later call (the fallback before the report is produced / when
+// Run returns), it waits unconditionally until every one of them has exited. It is safe to call
+// after ctx has been cancelled.
 func (d *DOMStream) Stop() DOMStreamStats {
 	if d == nil {
 		return DOMStreamStats{}
@@ -892,7 +953,7 @@ func (d *DOMStream) Stop() DOMStreamStats {
 		timer := time.NewTimer(d.opt.StopWait)
 		select {
 		case <-d.allDone:
-			<-d.finished // 全部退出之后上下文马上销毁, 这里等它完成
+			<-d.finished // the context is destroyed right after they all exit, this waits for that to complete
 		case <-timer.C:
 		}
 		timer.Stop()
@@ -908,7 +969,7 @@ func (d *DOMStream) quiesced() bool {
 	return d.stopped
 }
 
-// Stats 返回当前统计快照 (运行中也可调用)。
+// Stats returns a snapshot of the current statistics (it can be called while running too).
 func (d *DOMStream) Stats() DOMStreamStats {
 	if d == nil {
 		return DOMStreamStats{}
@@ -931,14 +992,14 @@ func (d *DOMStream) Stats() DOMStreamStats {
 	}
 }
 
-// recordFor 返回页面的账 (没有则 nil)。
+// recordFor returns the page's ledger (nil when there is none).
 func (d *DOMStream) recordFor(key string) *domRecord {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.records[key]
 }
 
-// String 便于排查。
+// String is there to help with troubleshooting.
 func (st DOMStreamStats) String() string {
 	return fmt.Sprintf("early=%d(indep %d dep %d done %d) loads=%d blocked=%d failed=%d dropped=%d final skip=%d delta=%d fresh=%d",
 		st.EarlyPages, st.EarlyIndep, st.EarlyDep, st.EarlyDone, st.EarlyLoads, st.EarlyBlocked, st.EarlyFailed,

@@ -9,10 +9,12 @@ import (
 	"testing"
 )
 
-// cdxStub 假扮 CDX 接口: 按主机名给出不同的页数和内容。
+// cdxStub impersonates the CDX API: it gives a different page count and different
+// content per hostname.
 //
-// 真实接口上没法按要求造出"这个主机正好 1 页、那个主机 5000 页"的场景,
-// 而这正是整件事的分界线所在, 必须能测。
+// On the real API there is no way to construct, to order, the scenario of "this host has
+// exactly 1 page, that host has 5000 pages", and that is exactly where the dividing line
+// of the whole thing lies, so it must be testable.
 func cdxStub(t *testing.T, pages map[string]int, fail map[string]bool) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -32,7 +34,7 @@ func cdxStub(t *testing.T, pages map[string]int, fail map[string]bool) *httptest
 			fmt.Fprint(w, n)
 			return
 		}
-		// 每页回三条, 地址里带上页号好核对
+		// three entries per page, with the page number in the URL so it can be checked
 		p := q.Get("page")
 		if p == "" {
 			p = "0"
@@ -47,10 +49,11 @@ func cdxStub(t *testing.T, pages map[string]int, fail map[string]bool) *httptest
 	return srv
 }
 
-// 小主机要一条不漏地全部取回 —— 这是整个改动的目的。
+// A small host must be fetched back in full, without a single entry missing -- that is
+// the purpose of the whole change.
 //
-// 实测 sh.game / gf.game / isale.land 都只有 1 页, 而本项目
-// 拿到过的反射型漏洞全部出自这种量级的主机。
+// Measured, sh.game / gf.game / isale.land all have only 1 page, while every reflected
+// vulnerability this project has obtained came out of a host of this order.
 func TestSmallHostIsFetchedCompletely(t *testing.T) {
 	srv := cdxStub(t, map[string]int{"sh.game.example.com": 1, "admin.pay.example.com": 4}, nil)
 	_ = srv
@@ -59,58 +62,60 @@ func TestSmallHostIsFetchedCompletely(t *testing.T) {
 		[]string{"sh.game.example.com", "admin.pay.example.com"})
 
 	if len(res) != 2 {
-		t.Fatalf("应有 2 个结果, 实际 %d", len(res))
+		t.Fatalf("there should be 2 results, got %d", len(res))
 	}
 	for _, r := range res {
 		if r.Err != nil {
-			t.Errorf("%s 失败: %v", r.Host, r.Err)
+			t.Errorf("%s failed: %v", r.Host, r.Err)
 			continue
 		}
 		if !r.Complete {
-			t.Errorf("%s 只有 %d 页, 应该完整取回", r.Host, r.Pages)
+			t.Errorf("%s has only %d pages, it should have been fetched back completely", r.Host, r.Pages)
 		}
 		if len(r.URLs) == 0 {
-			t.Errorf("%s 一条地址都没取到", r.Host)
+			t.Errorf("%s did not get a single URL", r.Host)
 		}
 	}
-	// 四页的主机要真的把四页都取了
+	// the four-page host must really have fetched all four pages
 	for _, r := range res {
 		if r.Host == "admin.pay.example.com" && len(r.URLs) != 4*3 {
-			t.Errorf("四页应取回 12 条, 实际 %d 条", len(r.URLs))
+			t.Errorf("four pages should fetch back 12 entries, got %d", len(r.URLs))
 		}
 	}
 }
 
-// 巨站不在这里重复抽样 —— 域级查询已经把抽样额度几乎全花在它们身上了。
-// 但"太大所以跳过"必须跟"查过了"分得开, 否则汇总数字是假的。
+// A giant site is not sampled all over again here -- the domain-level query has already
+// spent nearly the whole sampling quota on them.
+// But "skipped because it is too big" must stay separable from "it was queried",
+// otherwise the aggregate numbers are false.
 func TestHugeHostIsLeftToDomainSampling(t *testing.T) {
 	cdxStub(t, map[string]int{"blog.example.com": 5563}, nil)
 
 	res := FetchPerHost(context.Background(), http.DefaultClient, []string{"blog.example.com"})
 	if len(res) != 1 {
-		t.Fatalf("应有 1 个结果")
+		t.Fatalf("there should be 1 result")
 	}
 	r := res[0]
 	if r.Err != nil {
-		t.Fatalf("不该报错: %v", r.Err)
+		t.Fatalf("it should not report an error: %v", r.Err)
 	}
 	if r.Complete {
-		t.Error("五千多页不可能完整取回, 却标成了完整")
+		t.Error("five thousand-odd pages cannot possibly be fetched back completely, yet it was marked complete")
 	}
 	if len(r.URLs) != 0 {
-		t.Errorf("巨站不该在这里取页, 实际取了 %d 条", len(r.URLs))
+		t.Errorf("a giant site should not fetch pages here, yet %d entries were fetched", len(r.URLs))
 	}
 	if r.Pages != 5563 {
-		t.Errorf("页数应如实记下, 实际 %d", r.Pages)
+		t.Errorf("the page count should be recorded truthfully, got %d", r.Pages)
 	}
 
 	_, st := Summarize(res)
 	if st.TooBig != 1 || st.Complete != 0 {
-		t.Errorf("汇总应记成 太大 1 个, 实际 太大=%d 完整=%d", st.TooBig, st.Complete)
+		t.Errorf("the summary should record too big 1, got too big=%d complete=%d", st.TooBig, st.Complete)
 	}
 }
 
-// 一个主机失败不能拖垮其余的。这类查询天生就有一部分会失败。
+// One host failing must not drag the rest down. This kind of query is bound to have a part of it fail.
 func TestOneHostFailureDoesNotAffectOthers(t *testing.T) {
 	cdxStub(t,
 		map[string]int{"a.example.com": 1, "b.example.com": 1, "c.example.com": 1},
@@ -121,17 +126,17 @@ func TestOneHostFailureDoesNotAffectOthers(t *testing.T) {
 
 	urls, st := Summarize(res)
 	if st.Failed != 1 {
-		t.Errorf("应有 1 个失败, 实际 %d", st.Failed)
+		t.Errorf("there should be 1 failure, got %d", st.Failed)
 	}
 	if st.Complete != 2 {
-		t.Errorf("另外 2 个应完整取回, 实际 %d", st.Complete)
+		t.Errorf("the other 2 should be fetched back completely, got %d", st.Complete)
 	}
 	if len(urls) != 2*3 {
-		t.Errorf("两个成功的主机应共 6 条地址, 实际 %d", len(urls))
+		t.Errorf("the two successful hosts should have 6 URLs in all, got %d", len(urls))
 	}
 }
 
-// 主机数要有上限 —— 归档服务是别人的免费资源。
+// The host count must have a cap -- the archive services are someone else's free resource.
 func TestHostCountIsCapped(t *testing.T) {
 	pages := map[string]int{}
 	var hosts []string
@@ -144,12 +149,13 @@ func TestHostCountIsCapped(t *testing.T) {
 
 	res := FetchPerHost(context.Background(), http.DefaultClient, hosts)
 	if len(res) > perHostMaxHosts {
-		t.Errorf("查了 %d 个主机, 超过上限 %d", len(res), perHostMaxHosts)
+		t.Errorf("%d hosts were queried, over the cap %d", len(res), perHostMaxHosts)
 	}
 }
 
-// 汇总的顺序必须稳定。并发查询的完成顺序每次都不一样,
-// 不排序的话同一个目标两次扫描会得到不同顺序的种子, 结果就不可复现了。
+// The order of the summary must be stable. The completion order of concurrent queries
+// differs every time, and without sorting, two scans of the same target would get seeds
+// in a different order, so the result would no longer be reproducible.
 func TestSummarizeOrderIsStable(t *testing.T) {
 	cdxStub(t, map[string]int{
 		"z.example.com": 1, "a.example.com": 1, "m.example.com": 1,
@@ -160,21 +166,22 @@ func TestSummarizeOrderIsStable(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		got, _ := Summarize(FetchPerHost(context.Background(), http.DefaultClient, in))
 		if len(got) != len(first) {
-			t.Fatalf("两次取回条数不同: %d vs %d", len(first), len(got))
+			t.Fatalf("the two runs fetched back a different number of entries: %d vs %d", len(first), len(got))
 		}
 		for j := range got {
 			if got[j] != first[j] {
-				t.Fatalf("第 %d 条不一致: %s vs %s", j, first[j], got[j])
+				t.Fatalf("entry %d does not match: %s vs %s", j, first[j], got[j])
 			}
 		}
 	}
-	// 确实是按主机名排的
+	// it really is sorted by hostname
 	if !strings.Contains(first[0], "a.example.com") {
-		t.Errorf("应按主机名排序, 第一条却是 %s", first[0])
+		t.Errorf("it should be sorted by hostname, yet the first entry is %s", first[0])
 	}
 }
 
-// 页数查不到 (接口异常) 时记成失败, 不能当成"这个主机没有归档"。
+// When the page count cannot be queried (the API misbehaves) it is recorded as a
+// failure; it must not be taken as "this host has no archive".
 func TestUnknownHostCountsAsFailure(t *testing.T) {
 	cdxStub(t, map[string]int{"known.example.com": 1}, nil)
 
@@ -182,9 +189,9 @@ func TestUnknownHostCountsAsFailure(t *testing.T) {
 		[]string{"known.example.com", "missing.example.com"})
 	_, st := Summarize(res)
 	if st.Failed != 1 {
-		t.Errorf("查不到的主机应记成失败, 实际失败 %d 个", st.Failed)
+		t.Errorf("a host that cannot be queried should be recorded as a failure, got %d failures", st.Failed)
 	}
 	if st.Complete != 1 {
-		t.Errorf("正常的那个应记成完整, 实际 %d", st.Complete)
+		t.Errorf("the normal one should be recorded as complete, got %d", st.Complete)
 	}
 }

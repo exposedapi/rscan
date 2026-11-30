@@ -7,12 +7,13 @@ import (
 	"testing"
 )
 
-// 拿真实页面量扩链效果。跑不到文件就跳过, 不做 CI 的硬依赖。
+// Measure the link-expansion result against a real page. Skip if the file cannot be read, so
+// this is not a hard CI dependency.
 func TestExtractRealPage(t *testing.T) {
 	path := os.Getenv("RSCAN_REAL_HTML")
 	b, err := os.ReadFile(path)
 	if err != nil {
-		t.Skip("没给 RSCAN_REAL_HTML, 跳过")
+		t.Skip("RSCAN_REAL_HTML not given, skipping")
 	}
 	base, _ := url.Parse(os.Getenv("RSCAN_REAL_BASE"))
 	info := Extract(base, b)
@@ -23,7 +24,7 @@ func TestExtractRealPage(t *testing.T) {
 			hosts[u.Hostname()] = true
 		}
 	}
-	t.Logf("抓到链接 %d 条, 涉及 %d 个不同主机", len(info.Links), len(hosts))
+	t.Logf("extracted %d links, covering %d distinct hosts", len(info.Links), len(hosts))
 	var names []string
 	for h := range hosts {
 		names = append(names, h)
@@ -31,5 +32,5 @@ func TestExtractRealPage(t *testing.T) {
 	if len(names) > 12 {
 		names = names[:12]
 	}
-	t.Logf("主机样例: %s", strings.Join(names, " "))
+	t.Logf("host samples: %s", strings.Join(names, " "))
 }

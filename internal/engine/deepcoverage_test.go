@@ -8,12 +8,14 @@ import (
 	"testing"
 )
 
-// 深挖配额撞顶要说出来, 而且要进覆盖留档。
+// Reaching the deep-mining quota must be said out loud, and it must reach the coverage record.
 //
-// 原来的 30 个深挖名额撞顶时一声不吭 —— 不在结尾汇总里, 也不在 JSON 的 coverage 里,
-// 使用者只会看到"未发现漏洞", 不知道还有一批惰性分包和 source map 没读。
+// The original 30 deep-mining slots said nothing at all when they were used up -- neither in the
+// closing summary nor in the JSON coverage, so the user only saw "no vulnerabilities found" and had
+// no idea a batch of lazy chunks and source maps had gone unread.
 
-// deepChunkSite 起一个单页应用: 入口脚本 (声明 source map) 字面量引用 nChunks 个分包。
+// deepChunkSite starts a single-page application: the entry script (which declares a source map)
+// refers to nChunks chunks as literals.
 func deepChunkSite(t *testing.T, nChunks int) *httptest.Server {
 	t.Helper()
 	mux := http.NewServeMux()
@@ -49,43 +51,45 @@ func deepChunkSite(t *testing.T, nChunks int) *httptest.Server {
 }
 
 func TestDeepOverQuotaReachesCoverageAndSummary(t *testing.T) {
-	srv := deepChunkSite(t, 38) // 加 source map 共 39 个需求, 单主机份额 30
+	srv := deepChunkSite(t, 38) // 39 demands including the source map, per-host share 30
 	cfg, cw, cli := crawled(t, srv, 500, 0)
 
 	cov := collectCoverage(cfg, cw, cli, 0, nil)
 	if cov == nil || cov.DeepOverQuota != 9 || !cov.Any() {
-		t.Fatalf("深挖撞顶的 9 个没进覆盖留档: %+v", cov)
+		t.Fatalf("the 9 that exceeded the deep-mining quota did not reach the coverage record: %+v", cov)
 	}
 
 	sink := &memSink{}
 	reportCaps(cfg, cw, 0, sink)
 	out := sink.joined()
-	for _, want := range []string{"深挖配额", "9 个", "上界", "--max-requests"} {
+	for _, want := range []string{"deep-mining quota", "9 more lazy chunks", "upper bound", "--max-requests"} {
 		if !strings.Contains(out, want) {
-			t.Errorf("结尾汇总缺 %q:\n%s", want, out)
+			t.Errorf("the closing summary is missing %q:\n%s", want, out)
 		}
 	}
-	if !strings.Contains(out, "被上限截断") {
-		t.Errorf("深挖撞的是配额, 抬头应是被上限截断:\n%s", out)
+	if !strings.Contains(out, "truncated by a cap") {
+		t.Errorf("deep-mining reached a quota, so the heading should be truncated by a cap:\n%s", out)
 	}
 }
 
-// 控制用例: 名额够用时覆盖留档还是 nil (JSON 报告一字不差), 结尾汇总一个字都不说。
+// control case: when the slots are enough the coverage record is still nil (the JSON report is word
+// for word identical) and the closing summary does not say a single word.
 func TestDeepQuotaSilentWhenNotExhausted(t *testing.T) {
 	srv := deepChunkSite(t, 10)
 	cfg, cw, cli := crawled(t, srv, 500, 0)
 
 	if cov := collectCoverage(cfg, cw, cli, 0, nil); cov != nil {
-		t.Errorf("没撞顶时应当返回 nil: %+v", cov)
+		t.Errorf("should return nil when no cap was reached: %+v", cov)
 	}
 	sink := &memSink{}
 	reportCaps(cfg, cw, 0, sink)
 	if sink.count() != 0 {
-		t.Errorf("没撞任何上限却说话了:\n%s", sink.joined())
+		t.Errorf("no cap at all was reached, yet it spoke:\n%s", sink.joined())
 	}
 }
 
-// 被丢掉的主机名单进覆盖留档: 数量以传入的计数为准, 名单最多留 100 个。
+// The list of dropped hosts reaches the coverage record: the count passed in is the authority, and
+// the list keeps at most 100 names.
 func TestCollectCoverageKeepsDroppedHostNames(t *testing.T) {
 	srv := farm(t, 3)
 	cfg, cw, cli := crawled(t, srv, 500, 0)
@@ -93,7 +97,7 @@ func TestCollectCoverageKeepsDroppedHostNames(t *testing.T) {
 	few := []string{"a.example.com", "b.example.com"}
 	cov := collectCoverage(cfg, cw, cli, 2, few)
 	if cov.HostsDropped != 2 || strings.Join(cov.HostsDroppedNames, ",") != "a.example.com,b.example.com" {
-		t.Errorf("名单没进留档: %+v", cov)
+		t.Errorf("the list did not reach the record: %+v", cov)
 	}
 
 	var many []string
@@ -102,20 +106,20 @@ func TestCollectCoverageKeepsDroppedHostNames(t *testing.T) {
 	}
 	cov = collectCoverage(cfg, cw, cli, len(many), many)
 	if cov.HostsDropped != 250 {
-		t.Errorf("总数必须是真实的 250, 实际 %d", cov.HostsDropped)
+		t.Errorf("the total must be the real 250, got %d", cov.HostsDropped)
 	}
 	if len(cov.HostsDroppedNames) != maxHostsDroppedKept ||
 		cov.HostsDroppedNames[0] != "h000.example.com" || cov.HostsDroppedNames[99] != "h099.example.com" {
-		t.Errorf("名单应留前 %d 个: 实际 %d 个", maxHostsDroppedKept, len(cov.HostsDroppedNames))
+		t.Errorf("the list should keep the first %d: got %d", maxHostsDroppedKept, len(cov.HostsDroppedNames))
 	}
 
-	// 留档里的名单是拷贝: 改它不会动到调用方的切片
+	// The list in the record is a copy: changing it must not touch the caller's slice
 	cov.HostsDroppedNames[0] = "changed"
 	if many[0] != "h000.example.com" {
-		t.Error("留档的名单和调用方的切片共用了内存")
+		t.Error("the record's list and the caller's slice share memory")
 	}
-	// 没丢主机时名单为空 (JSON 里不出现这个字段)
+	// When no host was dropped the list is empty (the field does not appear in the JSON)
 	if cov := collectCoverage(cfg, cw, cli, 0, nil); cov != nil && cov.HostsDroppedNames != nil {
-		t.Errorf("没丢主机时不该有名单: %+v", cov)
+		t.Errorf("there should be no list when no host was dropped: %+v", cov)
 	}
 }

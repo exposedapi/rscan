@@ -19,19 +19,20 @@ import (
 //go:embed ui
 var uiFS embed.FS
 
-// Server 是本地 Web 界面的 HTTP 服务。
+// Server is the HTTP service of the local web UI.
 type Server struct {
 	mgr *Manager
 	mux *http.ServeMux
-	// token 用来挡住同机其他程序的请求。
+	// token keeps out requests from other programs on the same machine.
 	//
-	// 服务只监听回环地址, 但本机上任何程序都能访问回环 —— 包括浏览器里
-	// 随便一个页面发起的跨站请求。扫描器能对任意目标发请求,
-	// 被别的页面驱动起来就成了代理, 所以必须要有一道凭据。
+	// The service only listens on the loopback address, but any program on this machine can
+	// reach loopback -- including a cross-site request made by just any page in the browser.
+	// The scanner can send requests to any target, so once another page drives it, it becomes
+	// a proxy; there must therefore be a credential in the way.
 	token string
 }
 
-// NewServer 构造服务。dataDir 用来存历史扫描记录。
+// NewServer constructs the service. dataDir is where the scan history records are kept.
 func NewServer(dataDir string) *Server {
 	s := &Server{
 		mgr:   NewManager(dataDir),
@@ -42,7 +43,7 @@ func NewServer(dataDir string) *Server {
 	return s
 }
 
-// Token 返回本次会话的访问凭据。
+// Token returns the access credential for this session.
 func (s *Server) Token() string { return s.token }
 
 func (s *Server) routes() {
@@ -53,17 +54,19 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/scans/", s.guard(s.handleScanItem))
 	s.mux.HandleFunc("/api/meta", s.guard(s.handleMeta))
 
-	// pprof 挂在同一道凭据后面。
+	// pprof sits behind the same credential.
 	//
-	// 扫描器是长跑进程, 内存涨上去之后如果没有现场可看就只能靠猜 ——
-	// 这正是以前排查不下去的原因。有了这几个端点, "堆里到底攒了什么"
-	// 变成一条命令就能回答:
+	// The scanner is a long-running process, and once memory grows there is nothing to look at
+	// and nothing left but guesswork -- which is exactly why this could not be tracked down
+	// before. With these few endpoints, "what has actually piled up on the heap" becomes a
+	// single command to answer:
 	//
-	//   go tool pprof http://127.0.0.1:7317/debug/pprof/heap?token=<凭据>
-	//   go tool pprof http://127.0.0.1:7317/debug/pprof/goroutine?token=<凭据>
+	//   go tool pprof http://127.0.0.1:7317/debug/pprof/heap?token=<credential>
+	//   go tool pprof http://127.0.0.1:7317/debug/pprof/goroutine?token=<credential>
 	//
-	// 必须走 guard: 进程内存快照里有扫描过的响应内容和 Cookie,
-	// 不能让本机上随便哪个页面就能取走。
+	// It must go through guard: a memory snapshot of the process holds response bodies that
+	// were scanned and cookies, and just any page on this machine must not be able to take
+	// them away.
 	s.mux.HandleFunc("/debug/pprof/", s.guard(pprof.Index))
 	s.mux.HandleFunc("/debug/pprof/cmdline", s.guard(pprof.Cmdline))
 	s.mux.HandleFunc("/debug/pprof/profile", s.guard(pprof.Profile))
@@ -71,7 +74,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/debug/pprof/trace", s.guard(pprof.Trace))
 
 	s.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		// 单页应用: 未知路径一律回首页, 由前端路由接管。
+		// Single-page application: every unknown path goes back to the home page, where the
+		// front-end router takes over.
 		if r.URL.Path != "/" && !strings.Contains(r.URL.Path, ".") {
 			r = r.Clone(r.Context())
 			r.URL.Path = "/"
@@ -83,10 +87,11 @@ func (s *Server) routes() {
 
 func (s *Server) Handler() http.Handler { return s.mux }
 
-// guard 校验访问凭据。
+// guard verifies the access credential.
 //
-// 浏览器打开界面时地址里带着凭据, 前端把它存下来再放进请求头。
-// 这样本机上别的页面即便知道端口也驱动不了扫描器。
+// When the browser opens the UI the address carries the credential; the front end stores it and
+// then puts it into the request header.
+// This way another page on this machine cannot drive the scanner even if it knows the port.
 func (s *Server) guard(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		got := r.Header.Get("X-Rscan-Token")
@@ -94,10 +99,11 @@ func (s *Server) guard(next http.HandlerFunc) http.HandlerFunc {
 			got = r.URL.Query().Get("token")
 		}
 		if got != s.token {
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "凭据无效, 请从启动时打印的地址重新打开界面"})
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "the credential is invalid, reopen the UI from the address printed at startup"})
 			return
 		}
-		// 界面和服务在同一个进程里, 没有跨站使用的场景, 一律不允许跨站读取。
+		// The UI and the service live in the same process, there is no cross-site use case, so
+		// cross-site reads are never allowed.
 		w.Header().Set("Cache-Control", "no-store")
 		next(w, r)
 	}
@@ -128,7 +134,7 @@ func (s *Server) handleScans(w http.ResponseWriter, r *http.Request) {
 	case http.MethodPost:
 		var req ScanRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求格式有误: " + err.Error()})
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "the request format is wrong: " + err.Error()})
 			return
 		}
 		sc, err := s.mgr.Start(req)
@@ -148,7 +154,7 @@ func (s *Server) handleScanItem(w http.ResponseWriter, r *http.Request) {
 	id, action, _ := strings.Cut(rest, "/")
 	sc, ok := s.mgr.Get(id)
 	if !ok {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "找不到这次扫描"})
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "cannot find this scan"})
 		return
 	}
 
@@ -171,15 +177,15 @@ func (s *Server) handleScanItem(w http.ResponseWriter, r *http.Request) {
 	case "report.json":
 		writeJSON(w, http.StatusOK, sc.Snapshot())
 	default:
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "未知操作"})
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "unknown action"})
 	}
 }
 
-// streamScan 用 SSE 把实时进度推给界面。
+// streamScan pushes live progress to the UI over SSE.
 func (s *Server) streamScan(w http.ResponseWriter, r *http.Request, sc *Scan) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "当前环境不支持流式推送"})
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "the current environment does not support streaming pushes"})
 		return
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -207,7 +213,8 @@ func (s *Server) streamScan(w http.ResponseWriter, r *http.Request, sc *Scan) {
 		}
 	}
 
-	// 扫描已经结束时, 历史事件发完就收线, 不必挂着。
+	// When the scan has already finished, close the line once the past events have been sent,
+	// there is no need to keep it hanging.
 	snap := sc.Snapshot()
 	if snap.State != StateRunning {
 		_ = send(Event{Kind: "state", At: time.Now(), Text: string(snap.State)})
@@ -226,7 +233,8 @@ func (s *Server) streamScan(w http.ResponseWriter, r *http.Request, sc *Scan) {
 				return
 			}
 		case <-ping.C:
-			// 心跳: 中间有代理时, 长时间没有数据的连接会被掐掉。
+			// Heartbeat: when there is a proxy in between, a connection with no data for a long
+			// time gets cut off.
 			if _, err := fmt.Fprint(w, ": ping\n\n"); err != nil {
 				return
 			}
@@ -267,18 +275,20 @@ func newID() string {
 	return hex.EncodeToString(b)
 }
 
-// Listen 在回环地址上监听。
+// Listen listens on the loopback address.
 //
-// 只绑回环: 扫描器能对任意目标发请求, 把它暴露到局域网上等于给同网段的人
-// 一个开放代理。要远程用应当自己套 SSH 隧道, 而不是把端口敞开。
+// Loopback only: the scanner can send requests to any target, so exposing it on the local network
+// is the same as handing everyone on the same segment an open proxy. To use it remotely you should
+// put an SSH tunnel around it yourself, rather than leaving the port wide open.
 func Listen(port int) (net.Listener, error) {
 	return net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
 }
 
-// listSummary 是列表接口里的摘要: 去掉抓取账目 (Diagnostics)。
+// listSummary is the summary in the list endpoint: it drops the crawl ledger (Diagnostics).
 //
-// 账目有几 KB, 历史记录几十上百条一起返回会让每次打开列表都多传几百 KB;
-// 列表只用页数、注入点这几个数, 账目在单个扫描的详情接口里取。
+// The ledger is a few KB, and returning dozens to hundreds of history records together would send
+// a few hundred KB extra every time the list is opened; the list only uses those few numbers,
+// pages and injection points, and the ledger is fetched from the detail endpoint of a single scan.
 func listSummary(s *report.Summary) *report.Summary {
 	if s == nil || s.Diagnostics == nil {
 		return s

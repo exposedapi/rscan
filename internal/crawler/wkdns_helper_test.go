@@ -12,30 +12,35 @@ import (
 	"time"
 )
 
-// wkFakeDNS 是进程内的假 DNS: Go 的解析器被指到一个只听 127.0.0.1 的 UDP 服务上, 任何查询都出不了本机。
+// wkFakeDNS is an in-process fake DNS: Go's resolver is pointed at a UDP service that only listens
+// on 127.0.0.1, so no query can ever leave this machine.
 //
-//	名字以 "dead" 开头 -> NXDOMAIN (域名不存在, 与已下线的子域名一样)
-//	名字以 "flap" 开头 -> 第一次被问到之后的 wkFlapOutage 内答 NXDOMAIN, 之后恢复 (网络抖动、VPN 掉线时的假 NXDOMAIN)
-//	其余              -> 127.0.0.1
+//	a name starting with "dead" -> NXDOMAIN (the domain does not exist, the same as a subdomain that has gone offline)
+//	a name starting with "flap" -> NXDOMAIN within wkFlapOutage after it is first asked about, then it recovers (the fake NXDOMAIN seen with network jitter, a VPN dropping out)
+//	anything else               -> 127.0.0.1
 //
-// 用它是因为"死域名每次尝试花多少代价"只有真走一遍解析才量得出: 请求数 (客户端每次尝试记一个预算单位)
-// 和 DNS 查询数都能在这里数清楚, 不靠时间碰运气。
+// It is used because "how much every attempt at a dead domain costs" can only be measured by really
+// going through a resolution once: the request count (the client records one budget unit per
+// attempt) and the DNS query count can both be counted exactly here, without gambling on timing.
 type wkFakeDNS struct {
 	pc   net.PacketConn
 	addr string
 	mu   sync.Mutex
 	q    map[string]int
-	// first 记着 "flap" 开头的名字第一次被问到的时刻。
+	// first records the moment a name starting with "flap" was first asked about.
 	first map[string]time.Time
 }
 
-// wkFlapOutage 是 "flap" 开头的名字在第一次被问到之后答假 NXDOMAIN 的时长。
+// wkFlapOutage is how long a name starting with "flap" answers a fake NXDOMAIN after it is first
+// asked about.
 const wkFlapOutage = 1500 * time.Millisecond
 
-// wkStartFakeDNS 起假 DNS 并把 net.DefaultResolver 指过去, 测试结束时还原。端口取 40000-49999。
+// wkStartFakeDNS starts the fake DNS and points net.DefaultResolver at it, restoring it when the
+// test ends. The port is taken from 40000-49999.
 //
-// 会改进程级的默认解析器: 用它的测试不能并行, 而且里面用到的存活主机都得是 IP 字面量
-// (wktSite 本来就是), 不能依赖系统解析。
+// It changes the process-level default resolver: tests that use it cannot run in parallel, and
+// every live host they use must be an IP literal (wktSite already is), it cannot depend on system
+// resolution.
 func wkStartFakeDNS(t *testing.T) *wkFakeDNS {
 	t.Helper()
 	var pc net.PacketConn
@@ -47,7 +52,7 @@ func wkStartFakeDNS(t *testing.T) *wkFakeDNS {
 		}
 	}
 	if pc == nil {
-		t.Fatal("40000-49999 里找不到空闲的 UDP 端口")
+		t.Fatal("no free UDP port found in 40000-49999")
 	}
 	d := &wkFakeDNS{pc: pc, addr: addr, q: map[string]int{}, first: map[string]time.Time{}}
 	go d.serve()
@@ -63,7 +68,8 @@ func wkStartFakeDNS(t *testing.T) *wkFakeDNS {
 	return d
 }
 
-// queries 返回名字以 prefix 开头的查询一共收到多少次 (A 和 AAAA 各算一次)。
+// queries returns how many queries for names starting with prefix were received in total (A and
+// AAAA each count once).
 func (d *wkFakeDNS) queries(prefix string) int {
 	d.mu.Lock()
 	defer d.mu.Unlock()

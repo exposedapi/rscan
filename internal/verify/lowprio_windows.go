@@ -10,33 +10,45 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// 并行 DOM 重叠期间降低浏览器优先级 (Windows)。
+// Lowering the browser priority during the parallel DOM overlap (Windows).
 //
-// 只做"纯降低": 逐个进程调 SetPriorityClass, 且只动当前优先级高于"低于正常"的进程。
-// Chrome 自己会把一半左右的进程 (后台渲染进程) 放在 IDLE, 那些进程比我们要的更低,
-// 绝不能被抬到"低于正常" —— 所以不用作业对象的优先级类上限 (它对成员一律生效, 会把 IDLE 的抬上来,
-// 之前的实现就是这样, 实测过)。
+// It does nothing but "pure lowering": SetPriorityClass is called process by process, and only
+// processes whose current priority is above "below normal" are touched.
+// Chrome itself puts about half of its processes (the background renderer processes) at IDLE, and
+// those processes are lower than what we want, so they must never be raised to "below normal" --
+// which is why the priority class cap of a job object is not used (it applies to every member alike
+// and would raise the IDLE ones; that is exactly what the previous implementation did, measured in
+// practice).
 //
-// 做法:
-//   - 从浏览器主进程出发, 按"父进程号"枚举它的后代 (每一代浏览器一个根); 为防进程号复用,
-//     根进程记下创建时间, 每次都核对; 子进程的创建时间不能早于它的父进程。
-//   - 每秒复查一次, 重叠期里新生的渲染进程也会被降下来 (它们是按需创建的)。
-//   - 每个被降的进程记下 (进程号, 创建时间, 原优先级类)。恢复时核对创建时间没变, 并且当前仍是
-//     我们设的"低于正常" (别人改过就不碰) 才设回记录的原值 —— 原来是什么就还原成什么,
-//     后来新生的进程也一样 (它们创建时是什么就记什么, 不会被一律设成 NORMAL)。
-//   - 失败一律静默 (只记一行过程信息): 优先级只是锦上添花。
+// How it works:
+//   - Starting from the browser main process, its descendants are enumerated by "parent process id"
+//     (one root per browser generation); to guard against process id reuse, the root process records
+//     its creation time and it is checked every time; a child process's creation time cannot be
+//     earlier than its parent's.
+//   - Re-checked once a second, so the renderer processes born during the overlap are lowered too
+//     (they are created on demand).
+//   - Every lowered process records (process id, creation time, original priority class). On restore
+//     the recorded original value is only set back once the creation time is confirmed unchanged and
+//     the current class is still the "below normal" we set (if someone else changed it, it is left
+//     alone) -- whatever it was is restored to exactly that, and the same goes for the processes born
+//     later (whatever they were created with is what gets recorded, they are not all set to NORMAL).
+//   - Failures are silent throughout (only one line of progress information is logged): priority is
+//     just a nice-to-have.
 //
-// 不再使用任何作业对象: 兜底用的那个"连坐"作业 (killjob_windows.go) 与本文件无关。
+// No job object is used any more: the "collective punishment" job used as a backstop
+// (killjob_windows.go) has nothing to do with this file.
 
-// prioPollEvery 是重叠期里复查新生进程的间隔 (变量: 测试里调小)。
+// prioPollEvery is the interval at which newly born processes are re-checked during the overlap
+// (a variable: the tests shrink it).
 var prioPollEvery = time.Second
 
-// prioMaxTree 是一次最多枚举的后代进程数 (浏览器进程树通常十几个, 防止异常情况下无界)。
+// prioMaxTree is the maximum number of descendant processes enumerated in one pass (a browser
+// process tree is usually a dozen or so; this keeps it bounded in abnormal situations).
 const prioMaxTree = 512
 
 type prioRec struct {
-	created uint64 // 进程创建时间 (FILETIME), 用来识别进程号被复用
-	orig    uint32 // 我们动它之前的优先级类
+	created uint64 // process creation time (FILETIME), used to spot a reused process id
+	orig    uint32 // the priority class before we touched it
 }
 
 type prioRoot struct {
@@ -46,14 +58,14 @@ type prioRoot struct {
 type prioCtl struct {
 	mu    sync.Mutex
 	on    bool
-	gen   int // 每次开启加一, 轮询协程据此判断自己是否过期
+	gen   int // incremented on every switch-on; the polling goroutine uses it to tell whether it is stale
 	roots map[uint32]prioRoot
 	recs  map[uint32]prioRec
 	logf  func(string, ...any)
 	stop  chan struct{}
 
-	// 测试里可以替换。
-	listProcs func() map[uint32]uint32 // 进程号 -> 父进程号
+	// Replaceable in tests.
+	listProcs func() map[uint32]uint32 // process id -> parent process id
 }
 
 func (c *prioCtl) vlog(format string, args ...any) {
@@ -62,7 +74,8 @@ func (c *prioCtl) vlog(format string, args ...any) {
 	}
 }
 
-// prioRank 给优先级类排个序 (Windows 的常量值本身不是有序的)。
+// prioRank puts the priority classes in order (the Windows constant values are not ordered
+// themselves).
 func prioRank(cls uint32) int {
 	switch cls {
 	case windows.IDLE_PRIORITY_CLASS:
@@ -78,10 +91,10 @@ func prioRank(cls uint32) int {
 	case windows.REALTIME_PRIORITY_CLASS:
 		return 5
 	}
-	return 2 // 不认识的: 当作普通
+	return 2 // unrecognised: treat it as normal
 }
 
-// processTable 取全系统的 (进程号 -> 父进程号)。
+// processTable fetches the system-wide (process id -> parent process id).
 func processTable() map[uint32]uint32 {
 	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
@@ -118,7 +131,8 @@ func createdOf(h windows.Handle) (uint64, bool) {
 	return uint64(cr.HighDateTime)<<32 | uint64(cr.LowDateTime), true
 }
 
-// set 打开或关闭降优先级。pid 是当前这一代浏览器主进程号 (0 表示未知, 此时只记状态)。
+// set switches the priority lowering on or off. pid is the main process id of the current browser
+// generation (0 means unknown, in which case only the state is recorded).
 func (c *prioCtl) set(pid int, on bool, logf func(string, ...any)) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -144,7 +158,8 @@ func (c *prioCtl) set(pid int, on bool, logf func(string, ...any)) {
 	go c.poll(c.gen, c.stop)
 }
 
-// onNewGen 浏览器回收出新一代之后把新主进程也纳入。
+// onNewGen takes the new main process in as well after the browser has recycled into a new
+// generation.
 func (c *prioCtl) onNewGen(pid int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -158,7 +173,7 @@ func (c *prioCtl) onNewGen(pid int) {
 func (c *prioCtl) addRootLocked(pid uint32) {
 	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
 	if err != nil {
-		c.vlog("并行 DOM: 打不开浏览器进程 %d, 不降优先级: %v", pid, err)
+		c.vlog("parallel DOM: cannot open browser process %d, priority not lowered: %v", pid, err)
 		return
 	}
 	defer windows.CloseHandle(h)
@@ -188,7 +203,8 @@ func (c *prioCtl) poll(gen int, stop <-chan struct{}) {
 	}
 }
 
-// scanLocked 枚举所有根的后代, 把高于"低于正常"的降到"低于正常"; 从不抬高任何进程。
+// scanLocked enumerates the descendants of every root and lowers anything above "below normal" to
+// "below normal"; it never raises any process.
 func (c *prioCtl) scanLocked() {
 	if len(c.roots) == 0 {
 		return
@@ -204,16 +220,17 @@ func (c *prioCtl) scanLocked() {
 	for rpid, root := range c.roots {
 		h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, rpid)
 		if err != nil {
-			delete(c.roots, rpid) // 根进程没了
+			delete(c.roots, rpid) // the root process is gone
 			continue
 		}
 		cr, ok := createdOf(h)
 		windows.CloseHandle(h)
 		if !ok || cr != root.created {
-			delete(c.roots, rpid) // 进程号被别的进程拿去了
+			delete(c.roots, rpid) // the process id has been taken over by another process
 			continue
 		}
-		// 广度优先走后代; 子进程创建时间不得早于父进程。
+		// Breadth-first walk of the descendants; a child process's creation time must not be
+		// earlier than its parent's.
 		type node struct {
 			pid     uint32
 			created uint64
@@ -249,7 +266,8 @@ func (c *prioCtl) createdOfPID(pid uint32) (uint64, bool) {
 	return createdOf(h)
 }
 
-// lowerOneLocked 把一个进程降到"低于正常" (只在它当前更高时), 记下原优先级类。
+// lowerOneLocked lowers one process to "below normal" (only when it is currently higher) and
+// records the original priority class.
 func (c *prioCtl) lowerOneLocked(pid uint32, created uint64) {
 	h, err := windows.OpenProcess(windows.PROCESS_SET_INFORMATION|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
 	if err != nil {
@@ -261,21 +279,23 @@ func (c *prioCtl) lowerOneLocked(pid uint32, created uint64) {
 	}
 	cls, err := windows.GetPriorityClass(h)
 	if err != nil || prioRank(cls) <= prioRank(windows.BELOW_NORMAL_PRIORITY_CLASS) {
-		return // 已经不高于"低于正常" (包括 Chrome 自己放在 IDLE 的): 不动
+		return // already not above "below normal" (including the ones Chrome itself put at IDLE): left alone
 	}
 	if err := windows.SetPriorityClass(h, windows.BELOW_NORMAL_PRIORITY_CLASS); err != nil {
-		c.vlog("并行 DOM: 调整进程 %d 优先级失败: %v", pid, err)
+		c.vlog("parallel DOM: adjusting the priority of process %d failed: %v", pid, err)
 		return
 	}
 	if old, ok := c.recs[pid]; ok && old.created == created {
-		return // 同一个进程被浏览器自己调回去又被我们再降: 保留最初的原值
+		return // the same process was set back by the browser itself and lowered by us again: the first original value is kept
 	}
 	c.recs[pid] = prioRec{created: created, orig: cls}
 }
 
-// restoreLocked 停轮询, 把我们降过的进程设回记录的原优先级类。
-// 只在 "还是同一个进程 (创建时间没变)" 且 "当前仍是我们设的低于正常" 时才改;
-// 浏览器自己后来又调过的 (比如放进 IDLE) 保持它的选择。
+// restoreLocked stops the polling and sets the processes we lowered back to the recorded original
+// priority class.
+// It only changes one when it is "still the same process (creation time unchanged)" and "still the
+// below normal we set";
+// anything the browser itself has since adjusted (put at IDLE, say) keeps the browser's choice.
 func (c *prioCtl) restoreLocked() {
 	c.on = false
 	if c.stop != nil {
@@ -298,7 +318,8 @@ func (c *prioCtl) restoreLocked() {
 	}
 }
 
-// close 在浏览器关闭时停轮询 (不改任何进程的优先级, 进程反正要被终止)。
+// close stops the polling when the browser shuts down (it does not change any process's priority,
+// since the processes are going to be terminated anyway).
 func (c *prioCtl) close() {
 	c.mu.Lock()
 	defer c.mu.Unlock()

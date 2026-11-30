@@ -6,78 +6,86 @@ import (
 	"testing"
 )
 
-// 配额不够时, 留下来的必须是更可能有回显的那些。
+// When the quota falls short, the ones kept must be those more likely to have a
+// reflection.
 //
-// 背景: 实测某科研站归并出 2159 个不同端点, 按 800 的配额只能留三分之一。
-// 原来在"带参数"这一档内部按字典序排 —— 留下哪些全看参数名首字母,
-// 等于按首字母抽签。打分不增加任何请求, 只是把同样的配额花在对的地方。
+// Background: measured on one research site, 2159 distinct endpoints were merged
+// out, and a quota of 800 can keep only a third of them. Inside the "with
+// parameters" tier the order used to be lexicographic -- which ones survive
+// depends entirely on the first letter of the parameter name, which amounts to
+// drawing lots by first letter. Scoring adds no requests at all, it only spends
+// the same quota in the right place.
 func TestSearchLikeParamsOutrankOpaqueOnes(t *testing.T) {
 	if paramScore("q") <= paramScore("sessionid") {
-		t.Error("搜索词的回显概率远高于会话标识, 应当排在前面")
+		t.Error("a search term is far more likely to be reflected than a session identifier, so it should rank ahead of it")
 	}
 	if paramScore("redirect") <= paramScore("timestamp") {
-		t.Error("跳转参数通向 URL 属性和跳转 sink, 应当排在时间戳前面")
+		t.Error("a redirect parameter leads to URL attributes and redirect sinks, so it should rank ahead of a timestamp")
 	}
 	if paramScore("keyword") <= paramScore("lang") {
-		t.Error("关键字比语言码更可能原样回显")
+		t.Error("a keyword is more likely to be reflected verbatim than a language code")
 	}
 }
 
-// 认不出来的参数名不能被踢掉, 只是排在后面。
+// A parameter name that cannot be recognised must not be kicked out, only ranked
+// further down.
 //
-// 这条直接对着用户最初问的那个真漏洞: blog.example.com 的 centerLatitude,
-// 站点自造的名字, 任何名单里都没有, 但它确实有回显。
-// 名单只用来往前排, 不用来往外踢。
+// This one speaks directly to the real vulnerability the user asked about in the
+// first place: centerLatitude on blog.example.com, a name the site invented for
+// itself, present in no list at all, and yet it really was reflected.
+// The lists are only used to move names forward, never to kick them out.
 func TestUnknownParamStillCounts(t *testing.T) {
 	if paramScore("centerLatitude") <= 0 {
-		t.Error("认不出的参数名也要有正分, 否则会被排到没有参数的端点后面")
+		t.Error("an unrecognised parameter name must still score positive, otherwise it is ranked behind endpoints that have no parameters")
 	}
 	if paramScore("centerLatitude") >= paramScore("q") {
-		t.Error("认不出的名字不该和搜索词同级")
+		t.Error("an unrecognised name should not be on a level with a search term")
 	}
-	// 没有名字才是 0
+	// only having no name at all is 0
 	if paramScore("") != 0 {
-		t.Error("空参数名应当是 0 分")
+		t.Error("an empty parameter name should score 0")
 	}
 }
 
-// 拼出来的地址类参数名要能靠后缀认出来。
+// Compound URL-type parameter names must be recognisable from their suffix.
 func TestURLSuffixParamsRecognised(t *testing.T) {
 	for _, n := range []string{"returnUrl", "backUrl", "imgSrc", "shareLink", "callbackUri"} {
 		if paramScore(n) < scoreTemplate {
-			t.Errorf("%s 看起来是地址类参数, 得分偏低 (%d)", n, paramScore(n))
+			t.Errorf("%s looks like a URL-type parameter, its score is too low (%d)", n, paramScore(n))
 		}
 	}
 }
 
-// 端点得分取参数里的最高分, 不是求和。
+// An endpoint's score takes the highest score among its parameters, not the sum.
 //
-// 求和的话, 一个带十个无关参数的端点会排到带 q 的那个前面, 完全本末倒置。
+// With a sum, an endpoint carrying ten irrelevant parameters would rank ahead of
+// the one carrying q, which puts the cart entirely before the horse.
 func TestEndpointScoreTakesBestParam(t *testing.T) {
 	many := []string{"a", "b", "c", "d", "e", "f", "g", "h", "i", "j"}
 	one := []string{"q"}
 	if endpointScore(many) >= endpointScore(one) {
-		t.Errorf("十个无关参数 (%d 分) 不该压过一个搜索词 (%d 分)",
+		t.Errorf("ten irrelevant parameters (%d pts) should not beat one search term (%d pts)",
 			endpointScore(many), endpointScore(one))
 	}
 	if endpointScore(nil) != 0 {
-		t.Error("没有参数的端点应当是 0 分")
+		t.Error("an endpoint with no parameters should score 0")
 	}
 }
 
-// 大小写和空白不该影响判定。
+// Case and whitespace must not affect the verdict.
 func TestParamScoreIsCaseInsensitive(t *testing.T) {
 	for _, n := range []string{"Q", " q ", "REDIRECT", "Keyword"} {
 		if paramScore(n) < scoreTemplate {
-			t.Errorf("%q 应当被认出来, 实际 %d 分", n, paramScore(n))
+			t.Errorf("%q should be recognised, got %d pts", n, paramScore(n))
 		}
 	}
 }
 
-// 排序整体要把带参数的排在最前, 其次才看相关度。
+// The overall ordering must put those with parameters first, and only then look
+// at relatedness.
 //
-// 这个优先级不能倒: 没有参数就没有注入点, 一个 0 参数端点排到带 q 的前面
-// 是纯粹的浪费。
+// This priority must not be inverted: with no parameters there is no injection
+// point, so a 0-parameter endpoint ranking ahead of one carrying q is pure waste.
 func TestParamBearingStillBeatsScore(t *testing.T) {
 	c := newRankTestCrawler(t)
 	raw := []string{
@@ -86,12 +94,12 @@ func TestParamBearingStillBeatsScore(t *testing.T) {
 	}
 	seeds, st := c.AbsorbPassive(raw)
 	if st.Endpoints < 2 {
-		t.Fatalf("两个端点都该被采纳, 实际 %d 个", st.Endpoints)
+		t.Fatalf("both endpoints should be adopted, got %d", st.Endpoints)
 	}
-	// 带参数的那个要排在前面
+	// the one with parameters has to rank first
 	first := strings.Join(seeds[:1], "")
 	if !strings.Contains(first, "sessionid") {
-		t.Errorf("带参数的端点应当排在最前, 实际首条是 %s", first)
+		t.Errorf("the endpoint with parameters should rank first, the first entry is actually %s", first)
 	}
 }
 
@@ -100,22 +108,26 @@ func newRankTestCrawler(t *testing.T) *Crawler {
 	return gateCrawler(t)
 }
 
-// 配额被吃满时, 高价值端点必须挤掉低价值的。
+// When the quota is eaten full, high-value endpoints must squeeze out low-value
+// ones.
 //
-// 这条是整个打分改动的意义所在, 也是唯一能证明它有用的测试形状:
-// 造一批字母序靠前但参数无关紧要的端点填满配额, 再放几个字母序靠后
-// 但带着搜索词和跳转参数的。按字典序排的话后者一个都进不来 ——
-// 实测某科研站就是这个局面, 2159 个端点只能留 800 个。
+// This one is the whole point of the scoring change, and it is the only shape of
+// test that can prove it useful: build a batch of endpoints that sort early
+// alphabetically but whose parameters do not matter and fill the quota with them,
+// then add a few that sort late alphabetically but carry a search term and a
+// redirect parameter. Sorted lexicographically, not one of the latter gets in --
+// measured on one research site that is exactly the situation, 2159 endpoints of
+// which only 800 can be kept.
 func TestValuableEndpointsSurviveTheCap(t *testing.T) {
 	c := gateCrawler(t)
 	c.MaxPassiveEndpoints = 50
 
 	var raw []string
-	// 60 个字母序靠前、参数无关紧要的端点
+	// 60 endpoints that sort early alphabetically, with parameters that do not matter
 	for i := 0; i < 60; i++ {
 		raw = append(raw, fmtURL("aaa", i, "sessionid"))
 	}
-	// 3 个字母序靠后、参数高价值的端点
+	// 3 endpoints that sort late alphabetically, with high-value parameters
 	raw = append(raw,
 		"https://a.example.com/zzz1?q=x",
 		"https://a.example.com/zzz2?redirect=x",
@@ -123,12 +135,12 @@ func TestValuableEndpointsSurviveTheCap(t *testing.T) {
 
 	seeds, st := c.AbsorbPassive(raw)
 	if st.Endpoints != 50 {
-		t.Fatalf("配额是 50, 实际采纳 %d 个", st.Endpoints)
+		t.Fatalf("the quota is 50, got %d adopted", st.Endpoints)
 	}
 	joined := strings.Join(seeds, " ")
 	for _, want := range []string{"q=x", "redirect=x", "keyword=x"} {
 		if !strings.Contains(joined, want) {
-			t.Errorf("高价值端点 %s 被配额挤掉了 —— 打分没起作用", want)
+			t.Errorf("the high-value endpoint %s was squeezed out by the quota -- the scoring did not take effect", want)
 		}
 	}
 }
@@ -138,10 +150,12 @@ func fmtURL(prefix string, i int, param string) string {
 		string(rune('a'+(i/26)%26)) + "?" + param + "=1"
 }
 
-// 反向验证: 如果按字典序排, 同样的局面下高价值端点一个都进不来。
+// Reverse verification: sorted lexicographically, in the very same situation not
+// one high-value endpoint gets in.
 //
-// 没有这一条, 上面那个测试可能只是碰巧通过 —— 万一 60 个填充端点
-// 本来就填不满配额, 打分起没起作用根本看不出来。
+// Without this one, the test above could pass by sheer luck -- if the 60 filler
+// endpoints did not fill the quota in the first place, there would be no way at
+// all to see whether the scoring took effect.
 func TestCapWouldDropValuableOnesWithoutScoring(t *testing.T) {
 	var sigs []string
 	for i := 0; i < 60; i++ {
@@ -153,14 +167,14 @@ func TestCapWouldDropValuableOnesWithoutScoring(t *testing.T) {
 		"GET a.example.com/zzz3 keyword",
 	}
 	sigs = append(sigs, valuable...)
-	sort.Strings(sigs) // 老行为: 纯字典序
+	sort.Strings(sigs) // the old behaviour: pure lexicographic order
 	kept := map[string]bool{}
 	for _, s := range sigs[:50] {
 		kept[s] = true
 	}
 	for _, v := range valuable {
 		if kept[v] {
-			t.Fatalf("字典序下 %s 竟然进了前 50, 这个用例说明不了问题", v)
+			t.Fatalf("under lexicographic order %s actually made the top 50, so this case proves nothing", v)
 		}
 	}
 }

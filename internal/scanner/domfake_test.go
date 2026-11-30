@@ -17,22 +17,22 @@ import (
 	"github.com/r1s1226/rscan/internal/verify"
 )
 
-// 并行 DOM 的测试用假浏览器。
+// The fake browser used by the parallel DOM tests.
 //
-// 它不起任何进程: 页面的"漏洞"是一张表 (页面路径 -> 哪个输入源流进哪个 sink),
-// 访问时按 URL / 来源里实际带了什么污点来产生 sink 事件。所以"这个名字有没有被探测过"
-// 直接决定"能不能发现", 覆盖面的差别在发现里看得见。
+// It starts no process at all: a page's "vulnerabilities" are a table (page path -> which input source flows into which sink),
+// and on a visit it produces sink events according to what taint the URL / the sources actually carried. So "has this name been probed"
+// directly decides "can it be found", and differences in coverage are visible in the findings.
 
 type verifyRes = verify.VisitResult
 
-// fakeVuln 是页面上的一条数据流。source 用报告里的写法:
-// location.hash (读整段片段) / location.hash:?N / location.search:N / window.name / postMessage ...
+// fakeVuln is one data flow on a page. source uses the way the report writes it:
+// location.hash (reads the whole fragment) / location.hash:?N / location.search:N / window.name / postMessage ...
 type fakeVuln struct {
 	source string
 	sink   string
 }
 
-// fakeCall 是一次访问, 污点前缀已被归一成 "P" (每次检测的前缀是随机的)。
+// fakeCall is one visit, with the taint prefix normalised to "P" (each detection's prefix is random).
 type fakeCall struct {
 	Kind string // vws / visit / confirm
 	URL  string
@@ -44,7 +44,7 @@ func (c fakeCall) String() string { return c.Kind + " " + c.URL + " " + c.Src }
 
 var taintPrefixRe = regexp.MustCompile(`xq[0-9A-Za-z]{8}`)
 
-// 载荷确认用的令牌是随机的九位数字, 归一后才能比较两次运行的访问序列。
+// The token used for payload confirmation is a random nine-digit number; only after normalising it can the visit sequences of two runs be compared.
 var tokenDigitsRe = regexp.MustCompile(`%28[0-9]+%29`)
 
 func normURL(raw string) string {
@@ -55,22 +55,22 @@ type fakeDOM struct {
 	mu    sync.Mutex
 	calls []fakeCall
 
-	vulns     map[string][]fakeVuln // 页面路径 -> 数据流
-	framework map[string]string     // 页面路径 -> 前端框架
-	polluted  map[string]bool       // 页面路径 -> 原型链污染成立
+	vulns     map[string][]fakeVuln // page path -> data flow
+	framework map[string]string     // page path -> front-end framework
+	polluted  map[string]bool       // page path -> prototype-chain pollution holds
 	latency   time.Duration
 
-	// gate: 页面路径 -> cookie 名。页面的数据流只在访问者手里有这个 cookie 时才出现 (模拟依赖会话 / 同意 cookie 的脚本)。
-	// jar 是默认上下文里的 cookie 名 (非后台访问看到的, 也是 fakeGov.DefaultCookieNames 的回答);
-	// bgJar 是独立上下文里的 (后台访问看到的, 并通过 verify.NoteBGCookies 报给观察者)。bgJar 为 nil 表示不模拟独立上下文。
+	// gate: page path -> cookie name. A page's data flow only appears when the visitor holds this cookie (simulating a script that depends on a session / consent cookie).
+	// jar is the cookie names in the default context (what a non-background visit sees, and also fakeGov.DefaultCookieNames' answer);
+	// bgJar is the ones in the separate context (what a background visit sees, reported to the observer through verify.NoteBGCookies). bgJar nil means the separate context is not simulated.
 	gate  map[string]string
 	jar   []string
 	bgJar []string
 	bgSim bool
 
-	// hook 可以接管任意一次访问 (idx 是全局访问序号, 从 0 开始)。ok 为真时用它的返回值。
+	// hook can take over any single visit (idx is the global visit index, starting from 0). When ok is true its return values are used.
 	hook func(idx int, c fakeCall) (res verify.VisitResult, err error, ok bool)
-	// confirm 决定载荷确认的结果。
+	// confirm decides the outcome of payload confirmation.
 	confirm func(ctx context.Context, rawURL, token string) (bool, error)
 
 	cur, peak, bgCur, bgPeak atomic.Int32
@@ -87,7 +87,7 @@ func newFakeDOM() *fakeDOM {
 func pagePath(raw string) string {
 	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" {
-		// 录下来的真实地址里有解析不了的 (比如带 $%7B 占位符): 手工去掉片段和查询串
+		// some of the recorded real URLs cannot be parsed (for instance one carrying a $%7B placeholder): strip the fragment and query string by hand
 		if i := strings.IndexAny(raw, "#?"); i >= 0 {
 			raw = raw[:i]
 		}
@@ -173,7 +173,7 @@ func (f *fakeDOM) do(ctx context.Context, kind, raw, taint string, src verify.So
 	return f.modelC(raw, src, cookies), nil
 }
 
-// model 按页面的"漏洞表"和这次访问带的污点产生结果 (不带 cookie 状态)。
+// model produces a result from the page's "vulnerability table" and the taint this visit carried (without cookie state).
 func (f *fakeDOM) model(raw string, src verify.SourceTaints) verify.VisitResult {
 	return f.modelC(raw, src, nil)
 }
@@ -278,8 +278,8 @@ func (f *fakeDOM) callStrings() []string {
 	return out
 }
 
-// probed 把访问记录还原成 "页面 | 来源 | 名字" 的集合: 一个 (页面, 位置, 参数名) 被探测过。
-// 载荷确认的访问 (kind=confirm 以及不带污点的访问) 不算。
+// probed reduces the visit log to a set of "page | source | name": one (page, position, parameter name) was probed.
+// Payload-confirmation visits (kind=confirm, as well as visits carrying no taint) do not count.
 func (f *fakeDOM) probed() map[string]bool {
 	out := map[string]bool{}
 	for _, c := range f.callLog() {
@@ -293,7 +293,7 @@ func (f *fakeDOM) probed() map[string]bool {
 				for _, kv := range strings.Split(strings.TrimPrefix(frag, "?"), "&") {
 					k, v, _ := strings.Cut(kv, "=")
 					if k == v {
-						out[page+"|location.hash|"] = true // 整段片段那一对 (键和值都是污点)
+						out[page+"|location.hash|"] = true // the whole fragment pair (both key and value are the taint)
 						continue
 					}
 					out[page+"|location.hash|"+k] = true
@@ -329,7 +329,7 @@ func diffKeys(a, b map[string]bool) []string {
 	return out
 }
 
-// findingTuples 把发现整理成 (种类 | 页面 | 来源 | sink | 置信度) 的有序列表。
+// findingTuples turns the findings into a sorted list of (kind | page | source | sink | confidence).
 func findingTuples(fs []*model.Finding) []string {
 	var out []string
 	for _, f := range fs {
@@ -339,7 +339,7 @@ func findingTuples(fs []*model.Finding) []string {
 	return out
 }
 
-// newTestScanner 造一个接假浏览器的扫描器, 不发任何真实请求。
+// newTestScanner builds a scanner wired to the fake browser; it sends no real requests.
 func newTestScanner(ver Verifier) *Scanner {
 	cfg := config.Default()
 	cfg.Targets = []string{"http://dom.test/"}
@@ -349,7 +349,7 @@ func newTestScanner(ver Verifier) *Scanner {
 	return New(cfg, httpx.New(cfg), ver)
 }
 
-// fakeGov 记录 BrowserGovernor 的调用。cookies 非空时它同时是 CookieViewer。
+// fakeGov records BrowserGovernor's calls. When cookies is non-empty it is also a CookieViewer.
 type fakeGov struct {
 	mu       sync.Mutex
 	lanes    []int
@@ -357,7 +357,7 @@ type fakeGov struct {
 	released int
 }
 
-// cookieGov 在 fakeGov 之上多一个 CookieViewer: 回答"默认上下文里现在有哪些 cookie 名"。
+// cookieGov adds one more thing on top of fakeGov, a CookieViewer: it answers "which cookie names are in the default context now".
 type cookieGov struct {
 	*fakeGov
 	names func(pageURL string) ([]string, error)

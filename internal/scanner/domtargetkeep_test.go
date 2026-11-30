@@ -10,12 +10,14 @@ import (
 	"github.com/r1s1226/rscan/internal/crawler"
 )
 
-// 每个 DOM 目标存的参数名个数上限 (内存护栏) 和真实脚本上的前 12 个名字。
+// The cap on how many parameter names each DOM target stores (a memory guardrail) and the first 12 names on a real script.
 
-// 每个目标存的名字不超过 64 个, 这个数写成字面量: 用 domTargetParamKeep 去比自己,
-// 把常量改成 1<<30 照样全绿 (评审员做过这个变异), 护栏就等于没有。
+// Each target stores no more than 64 names, and that number is written out as a literal: comparing
+// domTargetParamKeep against itself stays all green even after the constant is changed to 1<<30
+// (a reviewer ran that mutation), and then the guardrail amounts to nothing.
 //
-// 8.5k 个页面 x 3k 个名字时, 每个目标各拷一份全站名字, 堆多出 442MB —— 上限就是为这个设的。
+// At 8.5k pages x 3k names, with every target holding its own copy of the site-wide names, the heap
+// grows by 442MB -- that is exactly what the cap is set for.
 func TestBuildDOMTargetsPerTargetNamesNeverExceed64(t *testing.T) {
 	const pages, names = 300, 3000
 	jsParams := map[string][]string{}
@@ -25,24 +27,24 @@ func TestBuildDOMTargetsPerTargetNamesNeverExceed64(t *testing.T) {
 		pageList = append(pageList, p)
 		jsParams[p] = []string{fmt.Sprintf("own_mined%03d", i)}
 	}
-	for j := 0; j < names; j++ { // 全站名字池有 3000 个
+	for j := 0; j < names; j++ { // the site-wide name pool holds 3000 entries
 		jsParams[dnPage(0)] = append(jsParams[dnPage(0)], fmt.Sprintf("gname%04d", j))
 	}
 
 	targets := BuildDOMTargets(pageList, nil, jsParams, nil)
 	if len(targets) != pages {
-		t.Fatalf("应当有 %d 个目标, 实际 %d", pages, len(targets))
+		t.Fatalf("should have %d targets, got %d", pages, len(targets))
 	}
 	widest := 0
 	for _, tg := range targets {
 		if len(tg.Params) > 64 {
-			t.Fatalf("%s 存了 %d 个名字, 超过 64", tg.URL, len(tg.Params))
+			t.Fatalf("%s stored %d names, more than 64", tg.URL, len(tg.Params))
 		}
 		widest = max(widest, len(tg.Params))
 	}
-	// 上限也不能被悄悄压低: 至少要装得下每页要取的 12 个加上页面自带名字的余量
+	// the cap must not be quietly lowered either: it has to hold at least the 12 names taken for each page plus room for the page's own names
 	if widest < 2*maxDOMParamsPerPage {
-		t.Errorf("每个目标最多只存了 %d 个名字, 低于 %d, 页面自带的名字会把要取的 12 个挤掉", widest, 2*maxDOMParamsPerPage)
+		t.Errorf("each target stored at most %d names, below %d, the page's own names will squeeze out the 12 that must be taken", widest, 2*maxDOMParamsPerPage)
 	}
 }
 
@@ -51,32 +53,35 @@ func domFirstTwelve(t *testing.T, page string, mined []string) []string {
 	targets := BuildDOMTargets([]string{page}, nil, map[string][]string{page: mined}, nil)
 	tg := dnTarget(t, targets, page)
 	if len(tg.Params) > 64 {
-		t.Fatalf("%s 存了 %d 个名字, 超过 64", tg.URL, len(tg.Params))
+		t.Fatalf("%s stored %d names, more than 64", tg.URL, len(tg.Params))
 	}
 	return dnQueryNames(tg)
 }
 
-// 真实站点 (isale.land.example.com) 公共脚本里的 URL 字面量: 59 个 ?name=, 超过每个脚本 32 个的上限。
+// URL literals in the shared script of a real site (isale.land.example.com): 59 of them are ?name=, above the cap of 32 per script.
 //
-// DOM 检测每页只取 12 个名字, 取哪 12 个由挖掘时排好的名次决定, 必须满足:
-//   - returnUrl 和 url (跳转类参数) 在前 12 个里;
-//   - 就是挖掘结果的前 12 个 (页面没有自带参数时), 不被别的名字插队;
-//   - 每次都一样 (可复现)。
+// DOM detection takes only 12 names per page, and which 12 is decided by the ranking settled during
+// mining. It must hold that:
+//   - returnUrl and url (redirect-style parameters) are among the first 12;
+//   - they are exactly the first 12 of the mining result (when the page has no parameters of its own),
+//     with no other name jumping the queue;
+//   - the result is the same every time (reproducible).
 //
-// 基线留下的名字一个不少由 crawler 包的 TestMineParamNamesRealCommonJSExcerptKeepsLegacyNamesAndUrlParams 守。
+// That not a single name left by the baseline goes missing is guarded by the crawler package's
+// TestMineParamNamesRealCommonJSExcerptKeepsLegacyNamesAndUrlParams.
 func TestRealCommonJSExcerptDOMFirstTwelveIsDeterministicAndKeepsUrlParams(t *testing.T) {
 	b, err := os.ReadFile(filepath.Join("..", "crawler", "testdata", "urlparams_common_excerpt.js"))
 	if err != nil {
-		t.Fatalf("读不到样本: %v", err)
+		t.Fatalf("could not read the sample: %v", err)
 	}
 	checkCommonJSFirstTwelve(t, string(b))
 }
 
-// 整份真实原文 (RSCAN_REAL_DATA 指向的目录里的 common.js, 没给就跳过) 上同样成立。
+// The same holds on the full real source (common.js in the directory RSCAN_REAL_DATA points at; skipped when it is not given).
 func TestRealCommonJSFullDOMFirstTwelveIsDeterministicAndKeepsUrlParams(t *testing.T) {
 	dir := os.Getenv("RSCAN_REAL_DATA")
 	if dir == "" {
-		t.Skip("没给 RSCAN_REAL_DATA (真实样本目录), 跳过")
+		t.Skip("RSCAN_REAL_DATA (the real sample directory) was not given, skipping")
 	}
 	b, err := os.ReadFile(filepath.Join(dir, "common.js"))
 	if err != nil {
@@ -89,27 +94,27 @@ func checkCommonJSFirstTwelve(t *testing.T, js string) {
 	t.Helper()
 	mined := crawler.MineParamNames(js)
 	if len(mined) < maxDOMParamsPerPage {
-		t.Fatalf("样本上挖出的名字不到 %d 个: %v", maxDOMParamsPerPage, mined)
+		t.Fatalf("fewer than %d names were mined from the sample: %v", maxDOMParamsPerPage, mined)
 	}
 	page := "https://isale.land.example.com/iSale/Map"
 	got := domFirstTwelve(t, page, mined)
 
 	if len(got) != maxDOMParamsPerPage {
-		t.Fatalf("应取满 %d 个, 实际 %d: %v", maxDOMParamsPerPage, len(got), got)
+		t.Fatalf("should take a full %d, got %d: %v", maxDOMParamsPerPage, len(got), got)
 	}
 	for _, want := range []string{"returnUrl", "url"} {
 		if dnIndex(got, want) < 0 {
-			t.Errorf("%s 不在 DOM 检测的前 %d 个名字里: %v", want, maxDOMParamsPerPage, got)
+			t.Errorf("%s is not among the first %d names of DOM detection: %v", want, maxDOMParamsPerPage, got)
 		}
 	}
 	if strings.Join(got, ",") != strings.Join(mined[:maxDOMParamsPerPage], ",") {
-		t.Errorf("前 %d 个应就是挖掘结果的前 %d 个:\n  DOM %v\n  挖掘 %v", maxDOMParamsPerPage, maxDOMParamsPerPage, got, mined[:maxDOMParamsPerPage])
+		t.Errorf("the first %d should be exactly the first %d of the mining result:\n  DOM   %v\n  mined %v", maxDOMParamsPerPage, maxDOMParamsPerPage, got, mined[:maxDOMParamsPerPage])
 	}
-	// 可复现: 同样的输入, 每次都是同一份前 12 个 (整条链路里没有依赖 map 遍历顺序的地方)
+	// reproducible: for the same input the first 12 are the same every time (nowhere in the whole chain depends on map iteration order)
 	for i := 0; i < 5; i++ {
 		again := domFirstTwelve(t, page, crawler.MineParamNames(js))
 		if strings.Join(again, ",") != strings.Join(got, ",") {
-			t.Fatalf("第 %d 次的前 12 个不一样:\n  %v\n  %v", i, got, again)
+			t.Fatalf("round %d produced a different first 12:\n  %v\n  %v", i, got, again)
 		}
 	}
 }

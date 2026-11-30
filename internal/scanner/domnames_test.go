@@ -14,13 +14,15 @@ import (
 	"github.com/r1s1226/rscan/internal/model"
 )
 
-// DOM 检测候选参数名的排序与内存上限用例。
+// Cases for the ordering and the memory cap of the DOM detection's candidate parameter names.
 //
-// buildSlots 每页只取前 12 个名字 (dedupeNames 的 limit)。原来 BuildDOMTargets 把
-// "页面自身 + 页面脚本 + 全站全部名字 (ASCII 排序)" 原样拷进每个目标:
-// 一是排在前 12 个之后的名字永远用不上, 却要为每个页面各存一份
-// (实测 8.5k 个页面 x 3k 个名字, 堆多出 442MB); 二是前 12 个是字母表最靠前的,
-// 跟"该先测谁"没有关系, 而内置的 q、url、redirect 这些兜底名字排在最后, 永远轮不到。
+// buildSlots takes only the first 12 names per page (dedupeNames' limit). BuildDOMTargets used to
+// copy "the page itself + the page scripts + every site-wide name (ASCII sorted)" into every target
+// as it was: first, the names ranked after the first 12 are never of any use, yet one copy of them
+// had to be stored for every page (measured at 8.5k pages x 3k names, 442MB extra on the heap);
+// second, the first 12 are the ones earliest in the alphabet, which has nothing to do with "who
+// should be tested first", while the built-in fall-back names q, url, redirect and the rest are
+// ranked last and never get their turn.
 
 func dnPage(i int) string { return fmt.Sprintf("https://a.example.com/p%d", i) }
 
@@ -38,11 +40,12 @@ func dnTarget(t *testing.T, ts []DOMTarget, page string) DOMTarget {
 			return x
 		}
 	}
-	t.Fatalf("没有页面 %s 的目标", page)
+	t.Fatalf("no target for page %s", page)
 	return DOMTarget{}
 }
 
-// dnQueryNames 是 DOM 检测真正会探测的名字: 走跟正式流程一样的 buildSlots。
+// dnQueryNames is the names the DOM detection really probes: it goes through the same buildSlots as
+// the real flow.
 func dnQueryNames(target DOMTarget) []string {
 	var out []string
 	for _, s := range buildSlots(target, "xqtest01", maxDOMParamsPerPage) {
@@ -62,21 +65,25 @@ func dnIndex(names []string, want string) int {
 	return -1
 }
 
-// 每个目标保留的名字数要比 dedupeNames 实际取的 12 个宽裕, 否则截断会改变结果。
+// The number of names kept per target must leave room beyond the 12 dedupeNames actually takes,
+// otherwise truncation would change the result.
 func TestDOMTargetKeepCoversSlotLimit(t *testing.T) {
 	if domTargetParamKeep < maxDOMParamsPerPage*2 {
-		t.Errorf("每个目标只留 %d 个名字, 而每页要取 %d 个: 页面 URL 自带的名字会占掉一部分, 余量不够",
+		t.Errorf("only %d names are kept per target while %d are taken per page: the names the page URL carries itself take up part of that, so the margin is not enough",
 			domTargetParamKeep, maxDOMParamsPerPage)
 	}
 }
 
-// 证明截断保持行为: 随机输入上, 截断前后 dedupeNames 取出的前 12 个完全一样。
+// Proof that truncation preserves behaviour: on random input, the first 12 dedupeNames takes before
+// and after truncation are completely identical.
 //
-// 这是内存上限成立的前提。dedupeNames 先放页面 URL 自带的名字 (至多 12 个),
-// 再依次放清单里没出现过的名字, 直到取满 12 个。清单去重之后的前 K 个 (K >= 12)
-// 里, 至多有 (URL 自带的个数) 个已经被放过, 所以永远还剩够用的 —— 后面的名字
-// 一个都轮不到。这里用随机输入把这个推理压一遍, 特别照顾重名、空白、URL 自带名字
-// 与清单重叠的情况。
+// This is the premise on which the memory cap rests. dedupeNames first puts in the names the page URL
+// carries itself (at most 12), then puts in the names from the list that have not appeared yet, one
+// after another, until 12 have been taken. Among the first K of the deduplicated list (K >= 12), at
+// most (the number of the URL's own names) have already been put in, so there are always enough left
+// -- not one of the names further down gets its turn. Here random input is used to put that reasoning
+// through the mill, with particular attention to duplicate names, blanks, and the case where the
+// URL's own names overlap with the list.
 func TestTruncationKeepsFirstTwelveIdentical(t *testing.T) {
 	rng := rand.New(rand.NewSource(20240607))
 	universe := make([]string, 300)
@@ -90,7 +97,7 @@ func TestTruncationKeepsFirstTwelveIdentical(t *testing.T) {
 			case r == 0:
 				out[i] = ""
 			case r == 1:
-				out[i] = "  " + universe[rng.Intn(len(universe))] + " " // 带空白的同名
+				out[i] = "  " + universe[rng.Intn(len(universe))] + " " // the same name with whitespace
 			default:
 				out[i] = universe[rng.Intn(len(universe))]
 			}
@@ -100,7 +107,7 @@ func TestTruncationKeepsFirstTwelveIdentical(t *testing.T) {
 	const huge = 1 << 30
 	for iter := 0; iter < 3000; iter++ {
 		own, mined, globals := pick(rng.Intn(16)), pick(rng.Intn(120)), pick(rng.Intn(600))
-		// 页面 URL 自带的名字: 0~14 个, 一部分和清单重叠
+		// the names the page URL carries itself: 0-14 of them, some overlapping with the list
 		q := url.Values{}
 		for _, n := range pick(rng.Intn(15)) {
 			if n = strings.TrimSpace(n); n != "" {
@@ -114,19 +121,20 @@ func TestTruncationKeepsFirstTwelveIdentical(t *testing.T) {
 		for _, keep := range []int{maxDOMParamsPerPage, 24, domTargetParamKeep} {
 			got := dedupeNames(page, mergeDOMNames(own, mined, globals, keep), maxDOMParamsPerPage)
 			if strings.Join(got, ",") != strings.Join(want, ",") {
-				t.Fatalf("第 %d 组输入, 保留 %d 个时前 12 个变了:\n  截断前 %v\n  截断后 %v\n  页面 %s",
+				t.Fatalf("input set %d, the first 12 changed when keeping %d:\n  before truncation %v\n  after truncation %v\n  page %s",
 					iter, keep, want, got, page)
 			}
 		}
-		// 合并本身也不改变结果: 跟"三段原样首尾相接"取出的前 12 个一样
+		// the merge itself does not change the result either: the first 12 are the same as those
+		// taken from "the three stretches joined end to end as they are"
 		raw := append(append(append([]string{}, own...), mined...), globals...)
 		if base := dedupeNames(page, raw, maxDOMParamsPerPage); strings.Join(base, ",") != strings.Join(want, ",") {
-			t.Fatalf("第 %d 组输入, 去重合并改变了结果:\n  原样 %v\n  合并 %v", iter, base, want)
+			t.Fatalf("input set %d, the dedup merge changed the result:\n  as it was %v\n  merged %v", iter, base, want)
 		}
 	}
 }
 
-// 每个目标存的名字有上限, 不随全站名字数增长。
+// The names stored per target have a cap and do not grow with the site-wide name count.
 func TestBuildDOMTargetsBoundsPerTargetNames(t *testing.T) {
 	const pages, names = 400, 3000
 	jsParams := map[string][]string{}
@@ -140,31 +148,32 @@ func TestBuildDOMTargetsBoundsPerTargetNames(t *testing.T) {
 		}
 		jsParams[p] = ns
 	}
-	// 第一个页面上再挂满 3000 个名字, 全站名字池就有 3000 个
+	// hang all 3000 names on the first page as well, so the site-wide name pool holds 3000
 	for j := 0; j < names; j++ {
 		jsParams[dnPage(0)] = append(jsParams[dnPage(0)], fmt.Sprintf("gname%04d", j))
 	}
 
 	targets := BuildDOMTargets(pageList, nil, jsParams, nil)
 	if len(targets) != pages {
-		t.Fatalf("应当有 %d 个目标, 实际 %d", pages, len(targets))
+		t.Fatalf("there should be %d targets, got %d", pages, len(targets))
 	}
 	total := 0
 	for _, tg := range targets {
 		if len(tg.Params) > domTargetParamKeep {
-			t.Fatalf("%s 存了 %d 个名字, 超过上限 %d", tg.URL, len(tg.Params), domTargetParamKeep)
+			t.Fatalf("%s stored %d names, over the cap %d", tg.URL, len(tg.Params), domTargetParamKeep)
 		}
 		total += len(tg.Params)
 	}
 	if total > pages*domTargetParamKeep {
-		t.Errorf("全部目标共存了 %d 个名字, 超过 %d x %d", total, pages, domTargetParamKeep)
+		t.Errorf("all the targets stored %d names in all, over %d x %d", total, pages, domTargetParamKeep)
 	}
 }
 
-// 排序: 页面自身 > 页面脚本里挖的 (保持传进来的顺序, 不再按字母重排) > 全站名字。
+// Ordering: the page itself > what was mined from the page scripts (keeping the order they came in,
+// no longer re-sorted alphabetically) > site-wide names.
 func TestBuildDOMTargetsPageOwnThenPageMinedInGivenOrder(t *testing.T) {
 	page := dnPage(1)
-	mined := []string{"zz_last_alpha", "mm_middle", "aa_first_alpha"} // 故意不按字母, 这是挖掘时排好的名次
+	mined := []string{"zz_last_alpha", "mm_middle", "aa_first_alpha"} // deliberately not alphabetical, this is the ranking settled during mining
 	targets := BuildDOMTargets([]string{page},
 		[]*model.InjectionPoint{dnPoint(page, "own_b"), dnPoint(page, "own_a")},
 		map[string][]string{page: mined}, nil)
@@ -173,13 +182,14 @@ func TestBuildDOMTargetsPageOwnThenPageMinedInGivenOrder(t *testing.T) {
 	want := []string{"own_a", "own_b", "zz_last_alpha", "mm_middle", "aa_first_alpha"}
 	for i, w := range want {
 		if i >= len(got) || got[i] != w {
-			t.Fatalf("前 %d 位应是 %v, 实际 %v", len(want), want, got)
+			t.Fatalf("the first %d places should be %v, got %v", len(want), want, got)
 		}
 	}
 }
 
-// 全站名字: 认得出的高价值名字 (分数高的) 排前面, 同分按出现在多少个页面上排,
-// 站点自造的名字排在它们后面, 也按出现页数。
+// Site-wide names: recognised high-value names (the ones with a high score) rank first, those with
+// the same score rank by how many pages they appear on, and the site's own invented names rank behind
+// them, also by the number of pages they appear on.
 func TestBuildDOMTargetsGlobalsRankedByScoreThenFrequency(t *testing.T) {
 	var pages []string
 	jsParams := map[string][]string{}
@@ -192,13 +202,13 @@ func TestBuildDOMTargetsGlobalsRankedByScoreThenFrequency(t *testing.T) {
 	for i := 0; i < 100; i++ {
 		pages = append(pages, dnPage(i))
 	}
-	add("zzz_site", 100) // 自造名字, 出现最多
-	add("lang", 50)      // 模板类 (4 分)
-	add("url", 10)       // 地址类 (5 分)
-	add("q", 1)          // 回显类 (6 分), 出现最少
-	add("aaa_site", 2)   // 自造名字
+	add("zzz_site", 100) // an invented name, appears the most
+	add("lang", 50)      // template class (4 points)
+	add("url", 10)       // URL class (5 points)
+	add("q", 1)          // reflection class (6 points), appears the least
+	add("aaa_site", 2)   // an invented name
 
-	// 找一个不带这些名字的页面: 它只能靠全站名字
+	// find a page that carries none of these names: it can only rely on the site-wide names
 	bare := "https://a.example.com/bare"
 	targets := BuildDOMTargets(append(pages, bare), nil, jsParams, nil)
 	got := dnTarget(t, targets, bare).Params
@@ -206,13 +216,14 @@ func TestBuildDOMTargetsGlobalsRankedByScoreThenFrequency(t *testing.T) {
 	want := []string{"q", "url", "lang", "zzz_site", "aaa_site"}
 	for i, w := range want {
 		if i >= len(got) || got[i] != w {
-			t.Fatalf("全站名字的顺序应是 %v, 实际前几位 %v", want, got[:min(len(got), 8)])
+			t.Fatalf("the order of the site-wide names should be %v, got these first few %v", want, got[:min(len(got), 8)])
 		}
 	}
 }
 
-// 页面脚本里挖到的站点自造名字, 不会被全站的高价值名字或内置兜底名字挤掉
-// (用户最初那个真漏洞的参数 centerLatitude 就是这一类)。
+// An invented site name mined from the page scripts is not squeezed out by a site-wide high-value
+// name or a built-in fall-back name
+// (centerLatitude, the parameter of that first real vulnerability a user hit, is of this class).
 func TestBuildDOMTargetsPageMinedSiteNamesNeverDisplaced(t *testing.T) {
 	page := dnPage(0)
 	var mined []string
@@ -220,24 +231,25 @@ func TestBuildDOMTargetsPageMinedSiteNamesNeverDisplaced(t *testing.T) {
 		mined = append(mined, fmt.Sprintf("centerLatitude%02d", i))
 	}
 	jsParams := map[string][]string{page: mined}
-	// 别的页面上有一堆高价值的全站名字
+	// another page has a pile of high-value site-wide names
 	other := dnPage(1)
 	jsParams[other] = []string{"q", "url", "redirect", "next", "callback", "lang", "search"}
 
 	targets := BuildDOMTargets([]string{page, other}, nil, jsParams, nil)
 	got := dnQueryNames(dnTarget(t, targets, page))
 	if len(got) != maxDOMParamsPerPage {
-		t.Fatalf("应当取满 %d 个, 实际 %d: %v", maxDOMParamsPerPage, len(got), got)
+		t.Fatalf("it should take the full %d, got %d: %v", maxDOMParamsPerPage, len(got), got)
 	}
 	for i, m := range mined {
 		if got[i] != m {
-			t.Fatalf("第 %d 位应是页面自己的 %s, 实际 %s (%v)", i, m, got[i], got)
+			t.Fatalf("place %d should be the page's own %s, got %s (%v)", i, m, got[i], got)
 		}
 	}
 }
 
-// 控制用例: 名字不多时 (不到 12 个), 探测的名字集合跟原来完全一样 —— 页面自身、
-// 页面脚本、全站名字全在, 内置兜底名字补满, 顺序变了但一个没多一个没少。
+// Control case: when there are not many names (fewer than 12), the set of probed names is completely
+// identical to before -- the page itself, the page scripts and the site-wide names are all there, the
+// built-in fall-back names top it up, and the order changed but not one was added or lost.
 func TestBuildDOMTargetsSmallInputsKeepTheSameSet(t *testing.T) {
 	page, other := dnPage(0), dnPage(1)
 	targets := BuildDOMTargets([]string{page, other},
@@ -248,27 +260,29 @@ func TestBuildDOMTargetsSmallInputsKeepTheSameSet(t *testing.T) {
 	for _, n := range dnQueryNames(dnTarget(t, targets, page)) {
 		got[n] = true
 	}
-	// 原来: own1, mined1, 全站名字 (字母序: mined1 mined_other other_own own1), 然后兜底名字补满 12 个
+	// before: own1, mined1, the site-wide names (alphabetical: mined1 mined_other other_own own1), then the fall-back names top it up to 12
 	base := dedupeNames(page, []string{"own1", "mined1", "mined1", "mined_other", "other_own", "own1"}, maxDOMParamsPerPage)
 	if len(base) != len(got) {
-		t.Fatalf("个数变了: 原来 %d, 现在 %d", len(base), len(got))
+		t.Fatalf("the count changed: was %d, now %d", len(base), len(got))
 	}
 	for _, n := range base {
 		if !got[n] {
-			t.Errorf("原来会探测的 %s 现在没有了: %v", n, got)
+			t.Errorf("%s used to be probed and is now gone: %v", n, got)
 		}
 	}
 }
 
-// 真实站点 (isale.land.example.com) 公共脚本里的 URL 字面量: 59 个 ?name=, 上限 32 个,
-// returnUrl 和 url 都排在第 33 位之后, 原来直接被丢掉 (即便没丢, ASCII 排序后也在 12 个之外),
-// DOM 检测永远不会去试这两个跳转类参数。现在必须落在前 12 个里。
+// The URL literals in the shared script of a real site (isale.land.example.com): 59 ?name= of them,
+// cap 32, and both returnUrl and url rank after place 33, so they used to be dropped outright (and
+// even if they were not, ASCII sorting would put them outside the 12), which means the DOM detection
+// would never try those two redirect-class parameters. They must now fall inside the first 12.
 //
-// 摘录文件在 crawler/testdata, 是从 292KB 原文里按同一条规则摘出的全部字面量。
+// The excerpt file sits in crawler/testdata, and it is every literal taken out of the 292KB original
+// by that same one rule.
 func TestRealCommonJSReturnUrlAndUrlAreProbed(t *testing.T) {
 	b, err := os.ReadFile(filepath.Join("..", "crawler", "testdata", "urlparams_common_excerpt.js"))
 	if err != nil {
-		t.Fatalf("读不到样本: %v", err)
+		t.Fatalf("the sample could not be read: %v", err)
 	}
 	mined := crawler.MineParamNames(string(b))
 	page := "https://isale.land.example.com/iSale/Map"
@@ -276,14 +290,14 @@ func TestRealCommonJSReturnUrlAndUrlAreProbed(t *testing.T) {
 	got := dnQueryNames(targets[0])
 
 	if len(got) != maxDOMParamsPerPage {
-		t.Errorf("上限不该变: 期望 %d 个, 实际 %d", maxDOMParamsPerPage, len(got))
+		t.Errorf("the cap should not change: want %d, got %d", maxDOMParamsPerPage, len(got))
 	}
 	for _, want := range []string{"returnUrl", "url"} {
 		if dnIndex(got, want) < 0 {
-			t.Errorf("%s 不在 DOM 检测的前 %d 个名字里: %v", want, maxDOMParamsPerPage, got)
+			t.Errorf("%s is not among the DOM detection's first %d names: %v", want, maxDOMParamsPerPage, got)
 		}
 	}
-	// 站点自造的名字仍占着大部分名额 (SYMap、sy_xpos 这一类), 没有被高价值名字清空
+	// the site's own invented names still take up most of the slots (SYMap, sy_xpos and the like), they were not cleared out by the high-value names
 	site := 0
 	for _, n := range got {
 		if strings.HasPrefix(n, "SY") || strings.HasPrefix(n, "sy_") {
@@ -291,6 +305,6 @@ func TestRealCommonJSReturnUrlAndUrlAreProbed(t *testing.T) {
 		}
 	}
 	if site < 5 {
-		t.Errorf("站点自造的名字只剩 %d 个, 被挤得太狠: %v", site, got)
+		t.Errorf("only %d of the site's own invented names are left, squeezed too hard: %v", site, got)
 	}
 }

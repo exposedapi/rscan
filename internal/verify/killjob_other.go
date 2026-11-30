@@ -2,5 +2,6 @@
 
 package verify
 
-// bindToKillJob 在非 Windows 系统上什么都不做: 那里浏览器由 chromedp 的 Pdeathsig 等机制兜底。
+// bindToKillJob does nothing on non-Windows systems: there the browser is backstopped by
+// mechanisms such as chromedp's Pdeathsig.
 func bindToKillJob(pid int) error { return nil }

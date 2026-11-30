@@ -1,7 +1,7 @@
 'use strict';
 
-// 凭据从地址栏取一次就存起来, 随后从地址栏抹掉 ——
-// 留在那里的话, 截图分享和浏览器历史都会把它带出去。
+// The credential is read from the address bar once and stored, then wiped off the address bar --
+// if it stayed there, shared screenshots and the browser history would both carry it out.
 const TOKEN = (() => {
   const u = new URL(location.href);
   const t = u.searchParams.get('token');
@@ -30,9 +30,10 @@ async function api(path, opts = {}) {
   return body;
 }
 
-// 发现成批到达时会连着弹很多次提示。提示本身是 fixed 定位的元素,
-// 每次改 class 都要重新合成一层, 连着弹几十次一样会拖累渲染。
-// 半秒内最多弹一次, 漏掉的那几条反正下面的列表里都有。
+// When findings arrive in batches the toast pops many times in a row. The toast itself is a
+// fixed-positioned element, every class change means compositing another layer, and popping it
+// dozens of times in a row drags rendering down just the same.
+// At most one toast per half second; the few that get dropped are all in the list below anyway.
 let lastToast = 0;
 let toastTimer;
 function toast(msg, isErr) {
@@ -48,16 +49,13 @@ function toast(msg, isErr) {
 
 const state = { view: 'new', scanId: null, es: null, meta: null };
 
-// ---------- 导航与语言 ----------
+// ---------- navigation ----------
 function paintChrome() {
   document.querySelectorAll('nav button').forEach((b) => {
     const lbl = b.querySelector('.lbl');
     if (lbl) lbl.textContent = t('nav_' + b.dataset.v);
     b.classList.toggle('on', b.dataset.v === state.view);
   });
-  const sw = $('#langSwitch');
-  if (sw) sw.querySelectorAll('button').forEach((b) =>
-    b.classList.toggle('on', b.dataset.lang === LANG));
 }
 
 function go(view, id) {
@@ -76,12 +74,13 @@ function render() {
   if (state.view === 'history') return viewHistory();
 }
 
-// ---------- 新建扫描 ----------
+// ---------- new scan ----------
 const DEFAULTS = { depth: 3, maxPages: 5000, maxRequests: 60000, rate: 20, concurrency: 10, pagesPerHost: 200,
-  // 五个可调的固定上限 (默认值与 Go 端 crawler.Default* 同一份, 由 defaults_test 钉住);
-  // deepFetches 的默认是 0 = 按请求预算自动推算, 输入框里留空显示。
+  // the five adjustable fixed caps (the defaults are the same set as the Go side's crawler.Default*,
+  // pinned by defaults_test); deepFetches defaults to 0 = derived from the request budget
+  // automatically, shown as an empty input.
   deepFetches: 0, deepPerHost: 30, sitemapEntries: 500, hostEntries: 15, hostEntriesTotal: 300 };
-// 这五个上限允许填的最大值 (与 Go 端 crawler.Max*Opt 同一份, 后端也会校验)。
+// the largest value these five caps accept (the same set as the Go side's crawler.Max*Opt; the backend validates them too).
 const CAP_MAX = { deepFetches: 5000, deepPerHost: 500, sitemapEntries: 50000, hostEntries: 200, hostEntriesTotal: 5000 };
 const CAP_KEYS = Object.keys(CAP_MAX);
 const ADV_KEYS = ['depth', 'maxPages', 'maxRequests', 'rate', 'concurrency', 'pagesPerHost', ...CAP_KEYS];
@@ -97,20 +96,23 @@ const FLAG_LABEL = {
   noPath: 'opt_nopath', noCombo: 'opt_nocombo', sequential: 'opt_sequential',
   parallelDom: 'opt_pdom',
 };
-// 需要多说两句的开关: 鼠标悬停时显示。
+// the switches that need a few more words: shown on mouse hover.
 const FLAG_TIP = { parallelDom: 'opt_pdom_tip' };
 
-// 表单草稿: 切到别的页面再回来、切换语言之后, 填过的内容还在。
+// form draft: what was typed survives switching pages and coming back.
 //
-// 只放内存, 刷新页面就回到默认值 —— 不落盘是有意的: 参数一旦被手滑输错
-// (历史里有过 31、311 这种在预填的 3 后面追加数字的记录), 存下来会一直带到
-// 以后每一次扫描, 比丢掉草稿糟得多。
+// Memory only; refreshing the page goes back to the defaults -- not writing it to disk is
+// deliberate: once a parameter has been fat-fingered (the history holds records like 31 and 311,
+// digits appended after the pre-filled 3), storing it would carry it into every later scan,
+// which is far worse than losing the draft.
 //
-// 开始扫描成功后整份草稿清空, 跟原来"每次都是一张白表"一致: 通配符、不启动浏览器
-// 这类会改变扫描范围和覆盖面的开关, 不能悄悄带到下一次扫描里。
+// The whole draft is cleared once a scan has started successfully, matching the original "every
+// time is a blank form": switches like wildcard and do-not-start-the-browser, which change the
+// reach and the coverage of the scan, must not be carried silently into the next scan.
 //
-// cookie 是登录态, 只对填它时的那个目标有效。目标一改就清掉它 (cookieFor 记着它属于谁),
-// 否则"再扫一次"之后把目标改成别的站, A 站的会话就被原样发给了 B 站。
+// The cookie is a login session and is only valid for the target it was typed for. Clear it as
+// soon as the target changes (cookieFor remembers whose it is), otherwise after "scan it again"
+// the target gets changed to another site and site A's session is sent verbatim to site B.
 const draft = { target: '', cookie: '', cookieFor: '', adv: {}, flags: {}, notice: false };
 const resetDraft = () => {
   draft.target = ''; draft.cookie = ''; draft.cookieFor = '';
@@ -119,7 +121,7 @@ const resetDraft = () => {
 
 function viewNew() {
   const cur = (k) => (draft.adv[k] !== undefined ? draft.adv[k] : DEFAULTS[k]);
-  // 留空 (清掉了输入框) 等于默认, 不算改动过。
+  // empty (the input was cleared) means the default, and does not count as modified.
   const anyMod = ADV_KEYS.some((k) => String(cur(k)).trim() !== '' && String(cur(k)) !== String(DEFAULTS[k]));
   main.innerHTML = `
   <div class="head"><div>
@@ -172,7 +174,8 @@ function viewNew() {
   $('#target').addEventListener('keydown', (e) => { if (e.key === 'Enter') startScan(); });
   $('#target').addEventListener('input', (e) => {
     draft.target = e.target.value;
-    // 目标换了, 登录态就不再适用: 清掉并说一声, 别让它悄悄跟着去了别的站。
+    // the target changed, so the login session no longer applies: clear it and say so, do not let
+    // it follow along silently to another site.
     if (draft.cookie && draft.cookieFor && draft.target.trim() !== draft.cookieFor) {
       draft.cookie = ''; draft.cookieFor = '';
       $('#cookie').value = '';
@@ -201,8 +204,9 @@ function viewNew() {
   };
   document.querySelectorAll('.adv input[type=number]').forEach((el) => {
     el.addEventListener('input', () => { draft.adv[el.id] = el.value; paintAdv(); });
-    // 点进去就整段选中: 输入框里预填的是默认值, 不选中的话直接打字会追加在后面,
-    // 3 就变成 31 —— 历史里已经有过好几次。
+    // select the whole thing on focus: the input is pre-filled with the default value, and
+    // without the selection typing straight away appends to it, turning 3 into 31 -- which has
+    // already happened several times.
     let fresh = false;
     el.addEventListener('focus', () => { fresh = true; el.select(); });
     el.addEventListener('mouseup', (e) => { if (fresh) { e.preventDefault(); fresh = false; } });
@@ -210,7 +214,7 @@ function viewNew() {
   $('#advReset').addEventListener('click', (e) => {
     e.preventDefault();
     draft.adv = {};
-    // 深挖全局配额的默认是"自动": 输入框回到留空, 不写一个 0。
+    // the deep-mining global quota defaults to "auto": the input goes back to empty, it does not write a 0.
     ADV_KEYS.forEach((k) => { const el = $('#' + k); if (el) el.value = k === 'deepFetches' ? '' : DEFAULTS[k]; });
     paintAdv();
   });
@@ -222,10 +226,10 @@ const chk = (id, label) =>
   `<label class="chk"${FLAG_TIP[id] ? ` title="${esc(t(FLAG_TIP[id]))}"` : ''}>` +
   `<input type="checkbox" id="${id}"${draft.flags[id] ? ' checked' : ''}>` +
   `<span>${esc(label)}</span></label>`;
-// rate 允许小数 (每秒 0.5 个也合理), 其余都是正整数。
+// rate allows a decimal (0.5 per second is reasonable too), the rest are all positive integers.
 const num = (id, label, cur, hint) => {
   const isRate = id === 'rate';
-  // 深挖全局配额的默认是"自动" (0): 输入框留空并写上占位提示, 不把一个 0 摆在那里。
+  // the deep-mining global quota defaults to "auto" (0): leave the input empty with a placeholder hint, rather than parking a 0 there.
   const auto = id === 'deepFetches' && Number(cur) === 0;
   const cap = CAP_MAX[id] ? ` max="${CAP_MAX[id]}"` : '';
   return `<div><label for="${id}">${esc(label)}</label>
@@ -234,33 +238,37 @@ const num = (id, label, cur, hint) => {
     ${hint ? `<div class="hint">${esc(hint)}</div>` : ''}</div>`;
 };
 
-// 参数上限: 后端是 32 位以上的整数, 再大的数经 JSON 传过去会变成
-// "1e+21" 这种 Go 解析不了的写法, 报一句谁也看不懂的错。21 亿远超任何合理取值。
+// parameter cap: the backend takes an integer of 32 bits or more, and anything larger turns into
+// a form like "1e+21" over JSON that Go cannot parse, reporting an error nobody can read.
+// 2.1 billion is far beyond any reasonable value.
 const MAX_PARAM = 2147483647;
 
-// readAdvanced 读高级参数, 不合法就当场报错并停在那个输入框上, 返回 null。
+// readAdvanced reads the advanced parameters; on an invalid one it reports the error right there,
+// stays on that input, and returns null.
 //
-// 原来是 Number(v) || 默认值: 填 0 悄悄变成默认、填小数被后端 400 打回一句
-// 看不懂的话、填负数被后端悄悄忽略 —— 使用者以为设了, 实际没设。
-// 留空仍然表示"用默认值", 这一条保留。
+// It used to be Number(v) || the default value: a 0 silently became the default, a decimal was
+// turned away by the backend with a 400 nobody could read, and a negative number was silently
+// ignored by the backend -- the user thought it was set when it was not.
+// Leaving it empty still means "use the default value"; that part is kept.
 function readAdvanced() {
   const out = {};
   for (const k of ADV_KEYS) {
     const el = $('#' + k);
     if (!el) continue;
     const raw = String(el.value).trim();
-    // <input type=number> 里填了 1e、+5 这类不成形的东西时, value 会变成空串,
-    // 但输入框里明明还显示着它 —— 这不是"留空", 得当成非法输入报出来。
+    // when something malformed like 1e or +5 is typed into <input type=number>, value becomes an
+    // empty string even though the input plainly still shows it -- this is not "empty", it has to
+    // be reported as invalid input.
     const junk = el.validity && el.validity.badInput;
     if (raw === '' && !junk) { out[k] = DEFAULTS[k]; continue; }
     const n = Number(raw);
     const isRate = k === 'rate';
-    // 深挖全局配额允许明写 0 (= 自动), 其余都要大于 0。
+    // the deep-mining global quota may be written as an explicit 0 (= auto), the rest must all be greater than 0.
     const zeroOk = k === 'deepFetches' && n === 0;
     const bad = junk || !Number.isFinite(n) || (n <= 0 && !zeroOk) || (!isRate && !Number.isInteger(n)) ||
       (isRate && n < 0.1);
     const tooBig = !bad && n > MAX_PARAM;
-    // 五个固定上限各有自己的最大值 (再大没有意义, 后端同样会拒绝)。
+    // each of the five fixed caps has its own max value (larger is meaningless, and the backend rejects it just the same).
     const overCap = !bad && !tooBig && CAP_MAX[k] !== undefined && n > CAP_MAX[k];
     if (bad || tooBig || overCap) {
       const det = $('details.adv');
@@ -275,10 +283,11 @@ function readAdvanced() {
   return out;
 }
 
-// loadRecent 在新建页下面列出最近几次扫描。
+// loadRecent sits below the new-scan page and lists the last few scans.
 //
-// 既是常用入口 —— 同一个目标往往要反复扫 —— 也免得这一页下半截空着,
-// 一个只有输入框的页面看着像没做完。
+// It is both a common entry point -- the same target often has to be scanned over and over --
+// and a way to keep the lower half of this page from sitting empty; a page with nothing but an
+// input box looks unfinished.
 async function loadRecent() {
   try {
     const list = (await api('/api/scans')).slice(0, 5);
@@ -299,7 +308,7 @@ async function loadRecent() {
     box.querySelectorAll('tr.click').forEach((tr) =>
       tr.addEventListener('click', () => go('live', tr.dataset.id)));
     $('#allScans').addEventListener('click', (e) => { e.preventDefault(); go('history'); });
-  } catch { /* 首次启动没有历史, 这一块不出现就好 */ }
+  } catch { /* on first start there is no history; it is fine for this block not to appear */ }
 }
 
 const statePill = (st) =>
@@ -313,16 +322,16 @@ function sevBadges(sev) {
 
 async function startScan() {
   const btn = $('#go');
-  // 回车不经过按钮的 disabled, 按键连发或连按两下会各发一次请求, 白耗免费版的每日次数。
+  // Enter does not go through the button's disabled state, so a key repeat or two presses in a row would each send a request, burning the free tier's daily count for nothing.
   if (!btn || btn.disabled) return;
   const target = $('#target').value.trim();
   if (!target) { toast(t('need_target'), true); return; }
-  // 参数不合法就在这里停住, 按钮保持可点 —— 先禁用再校验的话, 报完错按钮就死了。
+  // stop right here on an invalid parameter, with the button still clickable -- disabling before validating would leave the button dead once the error had been reported.
   const adv = readAdvanced();
   if (!adv) return;
   const body = { target, cookie: ($('#cookie') || {}).value || '', ...adv };
   FLAG_KEYS.forEach((k) => { const el = $('#' + k); if (el) body[k] = el.checked; });
-  // 校验和禁用之间没有 await, 连点两下也只会发出一次请求。
+  // there is no await between validating and disabling, so even two clicks in a row only send one request.
   btn.disabled = true; btn.textContent = t('new_starting');
   try {
     const r = await api('/api/scans', { method: 'POST', body: JSON.stringify(body) });
@@ -335,7 +344,7 @@ async function startScan() {
   }
 }
 
-// ---------- 实时视图 ----------
+// ---------- live view ----------
 function viewLive() {
   if (!state.scanId) {
     main.innerHTML = emptyBox(t('live_empty_t'), t('live_empty_s'));
@@ -366,26 +375,28 @@ function viewLive() {
   const live = {
     counts: { crit: 0, high: 0, med: 0, low: 0 }, findings: 0,
     pages: 0, probes: 0,
-    // 同一条发现会从两条路来: 详情接口给的历史, 以及 SSE 重放的历史事件。
-    // 按编号去重, 否则页面上每条都会出现两遍。
+    // the same finding arrives by two routes: the history the detail endpoint gives, and the
+    // historical events SSE replays. Dedupe by sequence number, otherwise every one of them
+    // shows up twice on the page.
     seen: new Set(),
-    // 统计卡片的数字节点, 第一次画完就缓存下来。
+    // the number nodes of the stat cards, cached once they have been drawn the first time.
     cells: null,
-    // 详情接口给的整份记录 (含这次扫描实际用的参数), 以及进行中已撞顶的上限。
+    // the whole record the detail endpoint gives (including the parameters this scan actually used), and the caps already reached while it is running.
     scan: null,
     caps: new Set(),
   };
   const con = $('#lvConsole');
   let pinned = true;
-  let warnRun = false; // 正处在一段引擎提醒里
+  let warnRun = false; // inside a stretch of engine reminder
   con.addEventListener('scroll', () => {
     pinned = con.scrollTop + con.clientHeight >= con.scrollHeight - 30;
   });
   drawStats(live);
   showWaiting();
 
-  // 详情是异步取的: 取的过程中使用者可能已经切去看别的扫描了。
-  // 不认这个就会把 A 的标题、参数和覆盖面提示写到 B 的页面上。
+  // the detail is fetched asynchronously: while it is being fetched the user may already have
+  // switched over to look at another scan.
+  // Without checking for that, A's title, parameters and coverage notice get written onto B's page.
   const scanId = state.scanId;
   const stale = () => state.scanId !== scanId || state.view !== 'live';
 
@@ -395,14 +406,15 @@ function viewLive() {
     $('#lvSub').textContent = new Date(s.started).toLocaleString();
     live.scan = s;
     (s.capHits || []).forEach((k) => live.caps.add(k));
-    // 参数和覆盖面提示是附加信息: 它们出任何问题都不能连累下面发现列表的绘制。
+    // the parameters and the coverage notice are extra information: whatever goes wrong with them must not drag the drawing of the findings list below down with it.
     try {
       $('#lvOpts').innerHTML = optsChips(s.opts);
       renderCover(live);
     } catch (e) { console.error(e); }
     setState(s.state);
-    // 进度事件不落盘 (一次大扫描几万条), 所以看历史扫描时实时计数是空的。
-    // 用留档的摘要补上, 否则会显示成"页面 0 注入点 0", 像是什么都没做。
+    // progress events are not written to disk (tens of thousands of them in one big scan), so the
+    // live counters are empty when looking at a past scan.
+    // Fill them in from the recorded summary, otherwise it shows as "pages 0 injection points 0", as if nothing had been done.
     if (s.summary) {
       live.pages = s.summary.pages || 0;
       live.probes = s.summary.injection_points || 0;
@@ -418,14 +430,14 @@ function viewLive() {
     let ev; try { ev = JSON.parse(m.data); } catch { return; }
     const d = ev.data || {};
     if (ev.kind === 'log') {
-      // 提示/警告/注意开头的是引擎的上限提醒, 用醒目的颜色: 满屏进度里它很容易被滚走。
-      // 提醒都是"抬头一行 + 缩进的几行说明", 说明行跟着抬头一起变色。
+      // the lines that start with Hint / Warning / Caution are the engine's cap reminders, in a conspicuous colour: in a screen full of progress they scroll away very easily.
+      // A reminder is always "one heading line + a few indented explanation lines", and the explanation lines change colour along with the heading.
       const txt = ev.text || '';
-      if (/^(提示|警告|注意)[:：]/.test(txt)) warnRun = true;
+      if (/^(Hint|Warning|Caution):/.test(txt)) warnRun = true;
       else if (!(warnRun && /^\s{4,}\S/.test(txt))) warnRun = false;
       if (txt) line(con, 'log ' + (warnRun ? 'warn' : ''), '', txt, '', pinned);
     } else if (ev.kind === 'cap') {
-      // 上限撞顶了: 控制台里那句会被冲走, 这里在页面顶部留一块不会滚走的提示。
+      // a cap was reached: that line in the console gets flushed away, so leave a notice at the top of the page here that cannot scroll away.
       live.caps.add(ev.text);
       try { renderCover(live); } catch (e) { console.error(e); }
     } else if (ev.kind === 'crawl') {
@@ -433,11 +445,12 @@ function viewLive() {
       line(con, '', t('tag_crawl'), `${d.done}/${d.queued}  ${d.url}`, tResult(d.note), pinned);
       markStats(() => drawStats(live));
     } else if (ev.kind === 'probe') {
-      // 取最大值而不是直接赋值: 检测分好几个阶段 (逐参数侦察、多参数组合、DOM),
-      // 每个阶段的计数都从一重新数。直接赋值的话, 扫到最后会显示成
-      // 最后那个阶段的两三个, 看起来像是白扫了一场。
+      // take the maximum instead of assigning directly: detection runs in several stages
+      // (per-parameter reconnaissance, multi-parameter combos, DOM), and each stage counts again
+      // from one. With a direct assignment, the end of the scan would show the two or three of
+      // that last stage, which looks as if the whole scan had been for nothing.
       if (d.done > live.probes) live.probes = d.done;
-      const hit = /可注入|发现|已确认|injectable|combinable/.test(d.result || '');
+      const hit = /injectable|combinable|confirmed/.test(d.result || '');
       line(con, '', d.stage || t('tag_probe'),
         `${d.done}/${d.total || '?'}  ${d.url}  ${d.param || ''}`, tResult(d.result), pinned, hit);
       markStats(() => drawStats(live));
@@ -448,14 +461,14 @@ function viewLive() {
       setState(ev.text);
       if (ev.text !== 'running') {
         es.close(); state.es = null; settleConsole(ev.text);
-        // 结束时引擎才汇总出完整的覆盖情况 (哪道上限截断了多少), 重取一次记录来画。
-        // 打开时就已经是结束状态的历史扫描不用再取: 详情里本来就有, 白白多传一份全部发现。
+        // only at the end does the engine total up the full coverage picture (which cap truncated how much), so fetch the record once more to draw it.
+        // A past scan that was already finished when it was opened does not need another fetch: the detail carries it anyway, and it would send one more whole copy of every finding for nothing.
         if (!live.scan || live.scan.state === 'running') {
           api('/api/scans/' + scanId).then((s) => {
             if (stale()) return;
             live.scan = s;
             try { renderCover(live); } catch (e) { console.error(e); }
-          }).catch(() => { /* 取不到就保留进行中那份提示 */ });
+          }).catch(() => { /* if it cannot be fetched, keep the in-progress notice */ });
         }
       }
     }
@@ -469,18 +482,19 @@ function viewLive() {
         <span class="spin"></span>${esc(t('waiting'))}</div>`;
     }
   }
-  // settleConsole 处理"扫描已结束但控制台是空的"。
+  // settleConsole handles "the scan has finished but the console is empty".
   //
-  // 进度事件不落盘, 翻看历史扫描时控制台什么都没有。留着一个高框看着像界面坏了,
-  // 说清楚为什么空比空着强。同时把等待占位换成"没有发现"。
+  // Progress events are not written to disk, so the console holds nothing when paging back
+  // through past scans. Leaving a tall box there looks like a broken UI; saying plainly why it is
+  // empty beats leaving it empty. It also swaps the waiting placeholder for "no findings".
   function settleConsole(st) {
     if (st === 'running') return;
     if (!con.querySelector('.ln')) {
       con.classList.add('settled');
       con.innerHTML = `<div class="muted" style="padding:20px;text-align:center">${t('no_console')}</div>`;
     }
-    // 这个函数会被调两次: 详情接口判定"已结束"一次, SSE 的状态事件再一次。
-    // 所以必须可重入 —— 直接写 textContent 就够了, 它会把转圈那个元素一并清掉。
+    // this function gets called twice: once when the detail endpoint decides "finished", and again on the SSE state event.
+    // So it has to be re-entrant -- writing textContent directly is enough, and it clears the spinner element along with it.
     const w = $('#lvWait');
     if (w) w.textContent = t('no_findings');
   }
@@ -488,13 +502,15 @@ function viewLive() {
     $('#lvState').innerHTML = statePill(st);
     $('#lvStop').style.display = st === 'running' ? '' : 'none';
   }
-  // 统计只在第一次建结构, 之后逐个改数字。
+  // the stats build their structure only the first time, and change the numbers one by one afterwards.
   //
-  // 原来每帧重建一次 innerHTML, 实测 1.76 毫秒 —— 扫描期间每帧都跑,
-  // 白白吃掉整帧预算的十分之一, 而六个数字里通常只有一两个变了。
+  // It used to rebuild innerHTML once per frame, measured at 1.76 ms -- running every frame
+  // during a scan, that eats a tenth of the whole frame budget for nothing, while usually only
+  // one or two of the six numbers have changed.
   //
-  // 缓存挂在 live 上而不是用局部 let: 函数声明会提升, 但 let 不会,
-  // 而 drawStats 在声明这一行之前就被调用了 —— 那样会抛"初始化前无法访问"。
+  // The cache hangs off live rather than a local let: function declarations are hoisted but let
+  // is not, and drawStats is called before this very line -- that would throw "cannot access
+  // before initialization".
   function drawStats(l) {
     const box = $('#lvStats');
     if (!box) return;
@@ -514,10 +530,11 @@ function viewLive() {
     const txt = l.findings ? t('count_n', l.findings) : '';
     if (c && c.textContent !== txt) c.textContent = txt;
   }
-  // 发现也攒到同一帧再插。
+  // findings are batched into the same frame before being inserted too.
   //
-  // 一条一条 insertAdjacentHTML 会让整个列表重新布局, 实测每次 3.5 毫秒;
-  // 发现成批到达时 (比如批量探测完一个端点) 就是连续几十次重排。
+  // Calling insertAdjacentHTML one at a time relays out the whole list, measured at 3.5 ms each
+  // time; when findings arrive in batches (after probing a whole endpoint, say) that is dozens of
+  // reflows in a row.
   function addFinding(f, seq, l, isNew) {
     if (!f || l.seen.has(seq)) return;
     l.seen.add(seq);
@@ -535,12 +552,13 @@ function viewLive() {
 const stat = (k, v, cls) =>
   `<div class="stat ${cls || ''}"><div class="k">${esc(k)}</div><div class="v">${v || 0}</div></div>`;
 
-// ---------- 这次扫描用的参数 / 覆盖面提示 ----------
+// ---------- the parameters this scan used / the coverage notice ----------
 
-// optsChips 把这次扫描实际用的参数列在标题下面。
+// optsChips lists the parameters this scan actually used below the title.
 //
-// 参数只在点开始的那一刻读一次, 之后没法改; 要是界面上不显示, 使用者就没法
-// 确认"我改的那个数到底有没有带进去"。后端留档的是引擎实际采用的值。
+// The parameters are read once, at the moment Start is clicked, and cannot be changed afterwards;
+// if the UI did not show them, the user would have no way to confirm "did the number I changed
+// actually make it in". What the backend records is the value the engine actually adopted.
 function optsChips(o) {
   if (!o) return '';
   const chip = (k, v) => `<span class="chip">${k ? `<i>${esc(k)}</i>` : ''}${esc(v)}</span>`;
@@ -552,7 +570,7 @@ function optsChips(o) {
   if (o.rate > 0) bits.push(chip(t('f_rate'), o.rate));
   if (o.concurrency > 0) bits.push(chip(t('f_conc'), o.concurrency));
   if (o.wildcard && o.pagesPerHost > 0) bits.push(chip(t('f_pph'), o.pagesPerHost));
-  // 五个固定上限只列改过的 (默认值不占地方); 留档里的是使用者填的值。
+  // only the five fixed caps that were changed are listed (the defaults take up no room); what is recorded is the value the user typed.
   CAP_KEYS.forEach((k) => {
     if (o[k] > 0 && o[k] !== DEFAULTS[k]) bits.push(chip(t(ADV_LABEL[k]), fmt(o[k])));
   });
@@ -560,10 +578,12 @@ function optsChips(o) {
   return bits.join('');
 }
 
-// coverageOf 取出这次扫描被哪些上限截断了, 没有就返回 null。
+// coverageOf takes out which caps truncated this scan, and returns null when none did.
 //
-// 三种来源, 可信度依次递减: 结束后引擎留档的确切统计; 老记录 (加这个统计之前跑的)
-// 只能凭页数和请求数粗推; 进行中只有引擎实时报过的"撞顶了"。
+// Three sources, in decreasing order of trust: the exact statistics the engine recorded after
+// finishing; an old record (one run before these statistics existed) can only be inferred roughly
+// from the page count and the request count; while it is running there is only the "cap reached"
+// the engine reported live.
 function coverageOf(s, caps) {
   const sm = s.summary;
   const o = s.opts || {};
@@ -587,13 +607,19 @@ function coverageOf(s, caps) {
   return any ? c : null;
 }
 
-// suggest 给出建议调整的参数。只是建议, 填进表单之后由使用者决定点不点开始。
+// suggest returns the parameters to adjust. They are suggestions only: once they have been filled
+// into the form, it is up to the user whether to click Start.
 //
-// 页数撞顶时, 请求预算是探测和抓取共用的一池: 放开页数会让抓取多花预算,
-// 已经用掉一半以上的话得一起调大, 否则页数放开了, 预算先见底, 反而把后面的侦察饿死。
-// 建议值的天花板。一路点"按建议调大重扫"会每次都乘 4 乘 3, 几轮下来就是几十万页、
-// 上百万请求 —— 而页面和请求越多, 一次扫描占的内存越大 (这个项目出过单进程提交
-// 48 GB 的事故)。到了天花板就不再建议更大的, 真要更大使用者自己在表单里填。
+// When the page cap is reached, the request budget is one pool shared by probing and crawling:
+// opening up the pages makes the crawl spend more budget, and if more than half of it has already
+// been used it has to be raised along with them, otherwise the pages are opened up, the budget
+// runs dry first, and the reconnaissance that comes afterwards is starved instead.
+// The ceiling on suggested values. Clicking "raise as suggested and rescan" all the way through
+// multiplies by 4 and by 3 every time, and a few rounds of that is hundreds of thousands of pages
+// and millions of requests -- and the more pages and requests there are, the more memory one scan
+// takes (this project has had an incident with a single process committing 48 GB). Once the
+// ceiling is reached nothing larger is suggested; a user who really wants more types it into the
+// form themselves.
 const SUG_MAX = { maxPages: 50000, maxRequests: 300000, pagesPerHost: 2000, depth: 10, ...CAP_MAX };
 
 function suggest(cov, o, sm) {
@@ -601,7 +627,7 @@ function suggest(cov, o, sm) {
   const nice = (n) => Number(Number(n).toPrecision(2));
   const s = {};
   let needBudget = false;
-  // 后到的归档种子的页数预算是最多页数的四分之一, 调大最多页数会一起放宽它。
+  // the page budget for the late archive seeds is a quarter of Max pages, so raising Max pages widens it along with them.
   if (cov.pages_capped || cov.late_seeds_capped) {
     s.maxPages = nice(cur('maxPages') * 4);
     if (sm && sm.requests > cur('maxRequests') * 0.5) needBudget = true;
@@ -612,13 +638,19 @@ function suggest(cov, o, sm) {
       cov.deep_over_quota || needBudget) {
     s.maxRequests = nice(cur('maxRequests') * 3);
   }
-  // 可调的固定上限: 引擎留档的撞顶分账 (cap_advice) 里有"想全部采纳需要多大", 直接建议那个数。
-  // 受请求预算 / 页数压着的取"当前设置下最多生效的值" —— 填更大的数也不会多生效, 那时面板文字
-  // 会另外说明要同时加大预算或页数。老记录没有分账就不建议这几项, 只在文字里指路。
+  // the adjustable fixed caps: the cap-reached breakdown the engine recorded (cap_advice) carries
+  // "how large it would have to be to adopt everything", so suggest that number directly.
+  // Where the request budget / the pages hold it down, take "the largest value that takes effect
+  // under the current settings" -- typing a larger number would not make any more of it take
+  // effect, and the panel text then says separately that the budget or the pages have to be
+  // raised at the same time. An old record has no breakdown, so these few are not suggested and
+  // the text only points the way.
   const adv = (cov && cov.cap_advice) || {};
   if (adv.deep) {
-    // need_global 只在"全局配额挡了人"或"调大每主机份额会吃光全局名额"时才有 (引擎算好的):
-    // 后一种情形要和每主机份额一起建议, 否则单调每主机份额会把排在后面的主机挤掉。
+    // need_global is only there (the engine works it out) when "the global quota got in the way"
+    // or when "raising the per-host share would eat up the global slots": in the latter case it
+    // has to be suggested together with the per-host share, otherwise raising the per-host share
+    // on its own squeezes out the hosts further down the queue.
     if (adv.deep.need_global > 0) {
       s.deepFetches = Math.min(adv.deep.need_global, adv.deep.max_effective_global || adv.deep.need_global);
     }
@@ -629,34 +661,34 @@ function suggest(cov, o, sm) {
   }
   if (adv.host_entries) {
     const h = adv.host_entries;
-    // 受「每主机页数」一半压着的取"当前设置下最多生效的值": 填更大的也不会多生效 (面板文字另外说明要同时加大每主机页数)。
+    // where half of "Pages per host" holds it down, take "the largest value that takes effect under the current settings": typing a larger one would not make any more of it take effect (the panel text says separately that Pages per host has to be raised at the same time).
     if (h.per_host_dropped > 0 && !h.per_host_bound_by_pages && h.need_per_host > 0) {
       s.hostEntries = Math.min(h.need_per_host, h.max_effective_per_host || h.need_per_host);
     }
-    // need_total 是按"每主机调到建议值之后"重算的合计需求; 合计比现在大才建议 (每主机上限调大会让合计撞顶时也算)。
+    // need_total is the total requirement recomputed for "after each host is raised to the suggested value"; it is only suggested when the total is larger than it is now (raising the per-host cap makes it count when the total reaches its cap too).
     if (h.need_total > 0 && h.need_total > h.total) {
       s.hostEntriesTotal = Math.min(h.need_total, h.max_effective_total || h.need_total);
     }
   }
-  // 超过天花板的压到天花板; 已经不比现在大的就不建议了。
+  // anything over the ceiling is pressed down to the ceiling; anything that is no longer larger than it is now is not suggested.
   for (const k of Object.keys(s)) {
     s[k] = Math.min(s[k], SUG_MAX[k]);
     if (s[k] <= cur(k)) delete s[k];
   }
-  // 目标在限速时是反方向的建议 (调小速率和并发), 不能走上面那道"只许调大"的筛子。
+  // when the target is rate limiting the suggestion runs the other way (lower the rate and the concurrency), so it must not go through the "raise only" filter above.
   Object.assign(s, rateLimitSuggest(cov, cur));
   return s;
 }
 
-// ---------- 限速提示 (RL1L) ----------
+// ---------- rate limit notice (RL1L) ----------
 //
-// 目标限速 (HTTP 429, 或带 Retry-After 的 503) 时, 扫描器没有等待、重试或降速, 发出的请求与以前一样;
-// 被拒的页面没有引出链接和参数, 被拒的探测点既不是"没有回显"也不是"防护有效", 都不能被读成"干净"。
-// 主机名来自目标站点, 是不可信输入; 这里只拼文字, 渲染时由调用方统一过 esc()。
+// When the target rate limits (HTTP 429, or a 503 carrying Retry-After), the scanner does not wait, retry or slow down, and the requests it sends are the same as before;
+// the refused pages led to no links and no parameters, and the refused probe points are neither "no reflection" nor "protection holds" -- none of it may be read as "clean".
+// The host name comes from the target site and is untrusted input; this only assembles text, and the caller passes it all through esc() when rendering.
 
 const rlNum = (x) => { const n = Number(x); return Number.isFinite(n) && n > 0 ? n : 0; };
 
-// rateLimitInfo 从覆盖留档里取出限速的摘要; 没有值得说的限速 (偶发的不会被留档) 返回 null。
+// rateLimitInfo takes the rate limit summary out of the coverage record; it returns null when there is no rate limiting worth mentioning (the occasional one is not recorded).
 function rateLimitInfo(cov) {
   const inc = rlNum(cov.probes_inconclusive);
   const aux = rlNum(cov.aux_inconclusive);
@@ -681,7 +713,7 @@ function rateLimitItem(cov) {
   return i ? t('cv_rl', i.n, i.host, i.pct, i.inc, i.aux, i.pages, i.passive, i.wait) : '';
 }
 
-// rateLimitSuggest: 每秒请求数降到 3、并发降到 3; 已经不比它大的不建议。没有值得说的限速时什么都不建议。
+// rateLimitSuggest: lower requests per second to 3 and concurrency to 3; anything that is no longer larger than that is not suggested. Nothing is suggested at all when there is no rate limiting worth mentioning.
 function rateLimitSuggest(cov, cur) {
   if (!rateLimitInfo(cov)) return {};
   const s = {};
@@ -690,15 +722,18 @@ function rateLimitSuggest(cov, cur) {
   return s;
 }
 
-// ---------- 抓取账目 (summary.diagnostics) ----------
+// ---------- crawl ledger (summary.diagnostics) ----------
 //
-// 它回答"没看到的东西为什么没看到": 入口有没有进站点、发现的地址为什么没抓、抓取健不健康、
-// 浏览器渲染花了多少。和上面的覆盖提示是两回事 —— 折叠、站外链接这类计数几乎每次扫描都非零,
-// 不是"被上限截断", 所以单独成块, 没有任何上限撞顶时也照样显示。
-// 老记录没有这一项: 一律按没有处理, 什么都不画。
+// It answers "why was what I did not see not seen": whether the entry got into the site, why
+// discovered URLs were not fetched, whether the crawl was healthy, and how much the browser
+// render cost. It is a different matter from the coverage notice above -- counts like folds and
+// off-site links are non-zero on almost every scan and are not "truncated by a cap", so this is
+// its own block and it is shown even when no cap was reached at all.
+// An old record does not have this item: it is treated throughout as absent and nothing is drawn.
 //
-// 这几个函数都是纯函数 (只返回字符串, 不碰 DOM); 文案由 t() 拼好, 最后统一过 esc(),
-// 站点上来的主机名、地址、错误文本都当不可信输入对待。
+// These few functions are all pure functions (they only return strings and never touch the DOM);
+// the copy is assembled by t() and passed through esc() at the end, and the host names, URLs and
+// error text that come from the site are all treated as untrusted input.
 
 const DG_CLASSES = ['dns', 'refused', 'reset', 'timeout', 'tls', 'budget', 'skipped_scope', 'skipped_dangerous'];
 const dgArr = (x) => (Array.isArray(x) ? x : []);
@@ -706,9 +741,12 @@ const dgNum = (x) => Number(x) || 0;
 const dgStr = (x) => (x == null ? '' : String(x));
 const dgClass = (c) => t('dg_c_' + (DG_CLASSES.includes(c) ? c : 'other'));
 
-// dgNoUsable 与 Go 端 Diagnostics.NoUsablePage 同一个判据: 抓取有过结果, 但拿到的响应全是跳到站外的
-// 3xx 存根或被拦的 (其余是失败), 一个正常页面都没有。这时页数、端点数多少都不能说明扫描进过站点
-// (入口带查询串 302 到单点登录也会登记一个端点; 一批页面全是同一个站外的存根时页数也不止 1)。
+// dgNoUsable uses the same criterion as the Go side's Diagnostics.NoUsablePage: the crawl did
+// produce results, but every response obtained was either a 3xx stub redirecting off-site or
+// blocked (the rest being failures), and not one normal page. Here no page count and no endpoint
+// count can show that the scan got into the site (an entry with a query string that 302s to
+// single sign-on registers an endpoint too; and when a batch of pages are all stubs for the same
+// off-site host, the page count is more than 1 as well).
 function dgNoUsable(d) {
   const f = d && d.fetch && typeof d.fetch === 'object' ? d.fetch : null;
   if (!f) return false;
@@ -717,8 +755,8 @@ function dgNoUsable(d) {
   return st.length > 0 || dgNum(f.failures) > 0;
 }
 
-// dgStopped: 扫描是被中断 / 被请求预算截断的 (账目里有排队中的地址, 或预算用尽) 时返回说明, 否则空串。
-// 这时再说"纯接口主机、加大深度没有用"就是错的 (与 Go 端 Summary.stoppedCause 同一个判据)。
+// dgStopped: returns an explanation when the scan was interrupted / truncated by the request budget (the ledger holds URLs still queued, or the budget is exhausted), and an empty string otherwise.
+// Saying "API-only host / a larger depth will not help" at that point would be wrong (the same criterion as the Go side's Summary.stoppedCause).
 function dgStopped(d, sm) {
   const c = d.crawl && typeof d.crawl === 'object' ? d.crawl : null;
   const parts = [];
@@ -729,7 +767,7 @@ function dgStopped(d, sm) {
   return parts.join(' ');
 }
 
-// diagEntry 返回"扫描没能进入站点"的整段说明, 入口正常 (或抓到了不止一页) 时返回空串。
+// diagEntry returns the whole explanation of "the scan could not get into the site", and an empty string when the entry was normal (or more than one page was fetched).
 function diagEntry(d, sm) {
   const pages = dgNum(sm.pages);
   const pageOnly = pages <= 1 && dgNum(sm.endpoints) === 0;
@@ -737,7 +775,7 @@ function diagEntry(d, sm) {
   if (!pageOnly && !unusable) return '';
   const entries = dgArr(d.entry).filter((e) => e && typeof e === 'object');
   if (pages === 0) {
-    // 只有所有入口都被挡在门外才说"一个请求都没发"; 有入口真的发过请求时看抓取失败的主要原因。
+    // only say "no request was sent" when every entry was blocked at the door; when an entry really did send a request, look at the main reason the fetch failed.
     const isSkip = (e) => e.error_class === 'skipped_scope' || e.error_class === 'skipped_dangerous';
     const skipped = entries.find(isSkip);
     if (skipped && !entries.some((e) => !isSkip(e))) return t('dg_zero') + ' ' + dgClass(skipped.error_class);
@@ -747,7 +785,7 @@ function diagEntry(d, sm) {
   }
   const off = entries.find((e) => e.redirect_host);
   if (!pageOnly) {
-    // 抓到了页面 (甚至登记了端点), 但一个正常页面都没有。
+    // pages were fetched (endpoints were even registered), but not one normal page.
     const stopped = dgStopped(d, sm);
     return t('dg_unusable', pages) + (off ? ' ' + t('dg_unusable_host', dgNum(off.status), dgStr(off.redirect_host), dgStr(off.url)) : '') +
       (stopped ? ' ' + stopped : '');
@@ -759,13 +797,13 @@ function diagEntry(d, sm) {
   if (bad) return t('dg_entry_status', dgNum(bad.status), dgStr(bad.url));
   const jump = entries.find((e) => dgNum(e.status) >= 300 && dgNum(e.status) < 400);
   if (jump) return t('dg_entry_3xx', dgNum(jump.status), dgStr(jump.url));
-  // 被中断 / 被预算截断的扫描不是"纯接口主机" (与 Go 端同序: 先看入口自己的落点, 再看这个)。
+  // a scan that was interrupted / truncated by the budget is not an "API-only host" (the same order as the Go side: look at the entry's own landing first, then at this).
   const stopped = dgStopped(d, sm);
   if (stopped) return stopped;
   return t('dg_entry_only');
 }
 
-// diagLines 把账目拆成界面上的几行说明, 没有可说的就是空数组。
+// diagLines breaks the ledger into the few explanation lines on the UI, and is an empty array when there is nothing to say.
 function diagLines(d, sm) {
   const out = [];
   const fmt = (n) => Number(n).toLocaleString();
@@ -773,7 +811,7 @@ function diagLines(d, sm) {
   const f = d.fetch && typeof d.fetch === 'object' ? d.fetch : null;
   const r = d.render && typeof d.render === 'object' ? d.render : null;
 
-  // 抓取健康度: 有失败, 或只抓到入口页时才说 (正常扫描里每次都说一遍只是噪声)。
+  // crawl health: only said when there were failures, or when only the entry page was fetched (saying it once on every normal scan would be nothing but noise).
   if (f && (dgNum(f.failures) > 0 || dgNum(sm.pages) <= 1 || dgNoUsable(d))) {
     const errs = dgArr(f.errors).map((e) => `${dgClass(e && e.class)} ${fmt(dgNum(e && e.count))}`).join(', ');
     out.push(t('dg_fetch', fmt(dgNum(f.attempts)), fmt(dgNum(f.failures)), errs));
@@ -811,7 +849,7 @@ function diagLines(d, sm) {
   return out;
 }
 
-// diagHtml 画抓取账目: 入口没进站点时是一条始终展开的醒目提示, 其余折叠成一个可展开的小块。
+// diagHtml draws the crawl ledger: when the entry did not get into the site it is a conspicuous notice that is always expanded, and the rest is folded into one small expandable block.
 function diagHtml(sm) {
   const d = sm && sm.diagnostics;
   if (!d || typeof d !== 'object') return '';
@@ -830,7 +868,7 @@ function renderCover(live) {
   const s = live.scan;
   if (!box || !s) return;
   const cov = coverageOf(s, live.caps);
-  // 账目与覆盖提示互不依赖: 没有任何上限撞顶时也要能看到"地址为什么没抓"。
+  // the ledger and the coverage notice do not depend on each other: "why the URLs were not fetched" has to be visible even when no cap was reached at all.
   const diag = diagHtml(s.summary);
   if (!cov) { box.innerHTML = diag; return; }
 
@@ -841,7 +879,7 @@ function renderCover(live) {
   const items = [];
   if (cov.pages_capped) {
     let x = t('cv_pages', fmt(cur('maxPages')), cov.pages_capped);
-    // 预算还剩多少直接说出来, 使用者才知道该调页数还是预算。
+    // say outright how much budget is left, so the user knows whether to adjust the pages or the budget.
     if (sm && o.maxRequests > 0 && sm.requests < o.maxRequests * 0.9) {
       x += ' ' + t('cv_pages_room', fmt(sm.requests), fmt(o.maxRequests));
     }
@@ -853,7 +891,7 @@ function renderCover(live) {
     items.push(t('cv_host', cur('pagesPerHost'), cov.host_pages_capped, names));
   }
   if (cov.hosts_dropped) {
-    // 具体是哪些主机没扫: 列前几个, 使用者可以把它们当具体子域单独扫。
+    // which hosts exactly were not scanned: list the first few, so the user can scan them separately as specific subdomains.
     const dn = (cov.hosts_dropped_names || []).filter((h) => typeof h === 'string' && h);
     const shown = dn.slice(0, 10).join(', ') + (cov.hosts_dropped > 10 && dn.length ? ' …' : '');
     items.push(t('cv_hosts', cov.hosts_dropped, shown));
@@ -862,12 +900,12 @@ function renderCover(live) {
   if (cov.passive_dropped) items.push(t('cv_passive', cov.passive_dropped));
   if (cov.scripts_over_quota) items.push(t('cv_scripts', cov.scripts_over_quota));
   if (cov.deep_over_quota) {
-    // 点名该调哪个选项、建议多大 (cap_advice); 老记录没有分账, 只指路到高级参数。
+    // name which option to adjust and how large it is suggested to be (cap_advice); an old record has no breakdown, so it only points the way to the advanced parameters.
     const d = cov.cap_advice && cov.cap_advice.deep;
     items.push(t('cv_deep', cov.deep_over_quota) + ' ' + (d ? t('cv_deep_adv', d) : t('cv_cap_old')));
   }
   if (cov.late_seeds_capped) items.push(t('cv_late', cov.late_seeds_capped));
-  // 两半分开说: 只有一半非零时不要把另一半印成"0 个"。
+  // the two halves are said separately: when only one half is non-zero, do not print the other half as "0".
   if (cov.well_known_dropped) {
     const a = cov.cap_advice || {};
     const extra = [];
@@ -880,14 +918,14 @@ function renderCover(live) {
   const rlItem = rateLimitItem(cov);
   if (rlItem) items.push(rlItem);
   if (cov.query_probe_off_count) {
-    // 按主机停掉的 DOM 查询串探测: 列前几个主机名, 其余只给总数。
+    // the DOM query string probe switched off per host: list the first few host names, and give only the total for the rest.
     const qn = (cov.query_probe_off_hosts || []).filter((h) => typeof h === 'string' && h);
     const qshown = qn.slice(0, 10).join(', ') + (cov.query_probe_off_count > 10 && qn.length ? ' …' : '');
     items.push(t('cv_qp_off', cov.query_probe_off_count, qshown));
   }
 
   const sug = suggest(cov, o, sm);
-  // 深挖全局配额的默认是"自动", 当前生效值引擎留档在分账里; 没有就写"自动"。
+  // the deep-mining global quota defaults to "auto", and the engine records the value currently in effect in the breakdown; when there is none, write "auto".
   const curShown = (k) => {
     if (k === 'deepFetches' && !(o[k] > 0)) {
       const lim = cov.cap_advice && cov.cap_advice.deep && cov.cap_advice.deep.limit;
@@ -900,9 +938,9 @@ function renderCover(live) {
     cov.budget_exhausted || cov.passive_dropped || cov.scripts_over_quota || cov.deep_over_quota ||
     cov.late_seeds_capped || cov.well_known_dropped || cov.sitemaps_unread || cov.query_probe_off_count;
   const running = !!cov.live;
-  // 建议里只有「降速率 / 降并发」(限速的反方向建议) 时, 代价的说法不同: 越低越慢, 但被拒的请求越少。
+  // when the suggestions hold nothing but "lower the rate / lower the concurrency" (the reverse-direction suggestion for rate limiting), the cost is put differently: the lower it goes the slower it is, but the fewer requests are refused.
   const onlyLowering = !!rateLimitInfo(cov) && sugKeys.length > 0 && sugKeys.every((k) => k === 'rate' || k === 'concurrency');
-  // 只有限速、而且没有任何探测因此无法判断时, 没有丢东西: 用中性的标题和副标题, 不声称"有内容没能取到"。
+  // when there is only rate limiting, and not one probe is inconclusive because of it, nothing was lost: use a neutral title and subtitle, and do not claim "some content could not be fetched".
   const rl = rateLimitInfo(cov);
   const rlOnly = !!rl && !capped && !running && !rl.inc && !rl.aux && !cov.scripts_unread && !cov.scripts_over_quota;
   const title = rlOnly ? t('cv_title_rl') : t(!capped ? 'cv_title_unread' : running ? 'cv_title_live' : 'cv_title');
@@ -916,7 +954,7 @@ function renderCover(live) {
     ${cov.inferred ? `<div class="cs">${esc(t('cv_inferred'))}</div>` : ''}
     ${sugKeys.length ? `<div class="sug">
       <span>${esc(t('cv_sug'))}${sugKeys.map((k) =>
-        `<b>${esc(t(ADV_LABEL[k]))}</b> ${esc(curShown(k))} → <b>${esc(fmt(sug[k]))}</b>`).join('；')}</span>
+        `<b>${esc(t(ADV_LABEL[k]))}</b> ${esc(curShown(k))} → <b>${esc(fmt(sug[k]))}</b>`).join('; ')}</span>
       <span class="muted">${esc(t(onlyLowering ? 'cv_sug_cost_rl' : 'cv_sug_cost'))}</span>
       <button class="btn" id="cvGo">${esc(t(running ? 'cv_btn_live' : 'cv_btn'))}</button>
     </div>` : ''}
@@ -925,9 +963,11 @@ function renderCover(live) {
   if (b) b.addEventListener('click', () => rerunWith(s, sug));
 }
 
-// rerunWith 把上一次的配置连同建议值填进新建表单, 由使用者确认后再开始。
+// rerunWith fills the previous configuration, together with the suggested values, into the
+// new-scan form, and only starts once the user has confirmed it.
 //
-// 不自动开扫: 调大意味着更久、更多内存和更多请求打到目标上, 这个决定得由人来做。
+// It does not start the scan by itself: raising the limits means longer, more memory and more
+// requests landing on the target, and that decision has to be made by a person.
 function rerunWith(s, sug) {
   const o = s.opts || {};
   draft.target = s.target;
@@ -944,14 +984,17 @@ function rerunWith(s, sug) {
   go('new');
 }
 
-// ---------- 控制台: 按帧批量写入 ----------
+// ---------- console: batched writes, one batch per frame ----------
 //
-// 实测过一版"来一条插一行"的写法: 单行要 3.3 毫秒, 2000 行要 6.6 秒。
-// 瓶颈不在创建节点, 在每行末尾那句 `con.scrollTop = con.scrollHeight` ——
-// 读 scrollHeight 会强制浏览器立刻重排一次。一次大扫描每秒几百条事件,
-// 光这一项就能把主线程占满, 页面点什么都没反应。
+// A version that "inserts a line as each one arrives" was measured: 3.3 ms for a single line,
+// 6.6 s for 2000 lines.
+// The bottleneck is not creating the nodes, it is the `con.scrollTop = con.scrollHeight` at the
+// end of every line -- reading scrollHeight forces the browser to reflow immediately. With
+// several hundred events per second in one big scan, this one thing alone can fill up the main
+// thread, and nothing on the page responds to a click.
 //
-// 改成把待写的行攒起来, 下一帧一次性插进去: 重排从"每条一次"变成"每帧一次"。
+// It was changed to accumulate the lines waiting to be written and insert them all at once on the
+// next frame: the reflow goes from "once per line" to "once per frame".
 const CONSOLE_MAX = 600;
 let conBuf = [];
 let conEl = null;
@@ -962,15 +1005,17 @@ let fdBuf = [];
 function line(con, cls, tag, text, right, pinned, hit) {
   conEl = con;
   conBuf.push({ cls, tag, text, right, hit, pinned });
-  // 缓冲本身也要封顶。标签页切到后台时 requestAnimationFrame 不会触发,
-  // 扫描却还在推进度 —— 不封顶的话几十分钟下来就是几十万条堆在内存里。
-  // 反正超出上限的行最终也会被裁掉, 早丢晚丢一样。
+  // the buffer itself has to be capped too. requestAnimationFrame does not fire when the tab is
+  // switched to the background, yet the scan keeps pushing progress -- without a cap, a few dozen
+  // minutes of that is hundreds of thousands of entries piled up in memory.
+  // The lines beyond the cap get trimmed in the end anyway, so dropping them early is the same as
+  // dropping them late.
   if (conBuf.length > CONSOLE_MAX * 2) conBuf = conBuf.slice(-CONSOLE_MAX);
   schedule();
 }
 
-// markStats 记下统计需要重画, 同样攒到下一帧。
-// 每条进度都重画一次统计卡片是另一处无谓的重排。
+// markStats notes that the stats need redrawing, batched to the next frame in the same way.
+// Redrawing the stat cards once per progress event is another pointless reflow.
 function markStats(fn) {
   statsDirty = fn;
   schedule();
@@ -979,12 +1024,14 @@ function markStats(fn) {
 function schedule() {
   if (framePending) return;
   framePending = true;
-  // rAF 负责平滑, 定时器负责兜底。
+  // rAF takes care of the smoothness, the timer takes care of the fallback.
   //
-  // 只用 rAF 是错的: 窗口被遮挡、最小化, 或者处在不绘制的环境里时它可能
-  // 一直不触发 —— 那样界面会永远空着, 一条发现都看不到。实测过一次
-  // document.hidden 是 false、rAF 却始终不来, 十八条发现全卡在缓冲里。
-  // 渲染的正确性不能押在"浏览器一定会绘制"这个前提上。
+  // Using rAF alone is wrong: when the window is covered or minimised, or when it sits in an
+  // environment that does not paint, it may never fire -- and then the UI stays empty forever and
+  // not one finding is seen. One run was measured where document.hidden was false yet rAF never
+  // came, and all eighteen findings were stuck in the buffer.
+  // The correctness of the rendering cannot be staked on the premise that "the browser is bound
+  // to paint".
   let ran = false;
   const run = () => { if (ran) return; ran = true; flush(); };
   requestAnimationFrame(run);
@@ -996,14 +1043,17 @@ function flush() {
 
   if (conBuf.length && conEl) {
     const con = conEl;
-    // 详情接口可能先判定"已结束"把控制台收成一句说明, 而 SSE 随后才重放历史。
-    // 这时要把说明撤掉、高度收回去, 否则 height:auto 会被几百行撑到几千像素。
+    // the detail endpoint may decide "finished" first and collapse the console into a single
+    // explanation, while SSE only replays the history afterwards.
+    // The explanation then has to be withdrawn and the height pulled back in, otherwise
+    // height:auto gets stretched to a few thousand pixels by a few hundred lines.
     if (con.classList.contains('settled')) {
       con.classList.remove('settled');
       con.innerHTML = '';
     }
-    // 超过上限的部分连 DOM 都不用建。翻到很久以前的进度没有意义,
-    // 真正要留的结果在下面的发现列表里。
+    // the part beyond the cap does not even need DOM built for it. Paging back to progress from
+    // long ago is pointless; the results that really have to be kept are in the findings list
+    // below.
     if (conBuf.length > CONSOLE_MAX) conBuf = conBuf.slice(-CONSOLE_MAX);
 
     const frag = document.createDocumentFragment();
@@ -1018,7 +1068,7 @@ function flush() {
     }
     conBuf = [];
     con.appendChild(frag);
-    // 裁剪和滚动各做一次, 不是每行一次。
+    // trim once and scroll once, not once per line.
     let over = con.children.length - CONSOLE_MAX;
     while (over-- > 0) con.removeChild(con.firstChild);
     if (pinned) con.scrollTop = con.scrollHeight;
@@ -1029,7 +1079,7 @@ function flush() {
     if (box) {
       const w = document.querySelector('#lvWait');
       if (w) w.remove();
-      // 新的排在前面, 所以缓冲要倒过来拼再整体插到最前。
+      // the new ones go at the front, so the buffer has to be assembled in reverse and inserted at the very front as a whole.
       box.insertAdjacentHTML('afterbegin', fdBuf.reverse().join(''));
     }
     fdBuf = [];
@@ -1038,19 +1088,20 @@ function flush() {
   if (statsDirty) { const fn = statsDirty; statsDirty = null; fn(); }
 }
 
-// pendFinding 把一张卡片排进本帧的待插队列。
+// pendFinding queues one card into this frame's pending-insert queue.
 function pendFinding(html) {
   fdBuf.push(html);
   schedule();
 }
 
-// ---------- 发现卡片 ----------
+// ---------- finding cards ----------
 //
-// 折叠状态下只建标题行, 详情等展开时再建。
+// While folded only the title row is built; the detail is built when it is expanded.
 //
-// 一张完整卡片有几十个节点 (键值表、载荷列表、证据、修复建议), 几百条发现
-// 就是上万个节点常驻 DOM —— 而绝大多数根本不会被展开。惰性建之后,
-// 列表长度对页面流畅度几乎没有影响。
+// A complete card has dozens of nodes (the key-value table, the payload list, the evidence, the
+// remediation advice), so a few hundred findings mean tens of thousands of nodes resident in the
+// DOM -- and the vast majority of them are never expanded at all. Once they are built lazily, the
+// length of the list has almost no effect on how smooth the page feels.
 const FINDINGS = new Map();
 
 function findingHTML(f, seq) {
@@ -1070,10 +1121,10 @@ function findingHTML(f, seq) {
   </div>`;
 }
 
-const ctxName = (c) => (CTX_NAMES[LANG] || CTX_NAMES.en)[c] || c || '';
-const locName = (l) => (LOC_NAMES[LANG] || LOC_NAMES.en)[l] || l || '';
+const ctxName = (c) => CTX_NAMES.en[c] || c || '';
+const locName = (l) => LOC_NAMES.en[l] || l || '';
 
-// findingBody 生成详情。只在第一次展开时调用一次, 之后复用。
+// findingBody generates the detail. It is called once, on the first expansion, and reused afterwards.
 function findingBody(f) {
   const ctx = ctxName(f.context);
   const row = (k, v) => v ? `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>` : '';
@@ -1101,7 +1152,7 @@ function findingBody(f) {
     ${f.remediation ? `<div class="note">${esc(f.remediation)}</div>` : ''}`;
 }
 
-// 展开与折叠走事件委托, 顺便负责惰性建详情。
+// expanding and folding go through event delegation, which also takes care of building the detail lazily.
 document.addEventListener('click', (e) => {
   const top = e.target.closest('.finding > .top');
   if (!top) return;
@@ -1133,7 +1184,7 @@ document.addEventListener('click', (e) => {
   }).catch(() => toast(t('copy_fail'), true));
 });
 
-// ---------- 历史 ----------
+// ---------- history ----------
 async function viewHistory() {
   main.innerHTML = `<div class="head"><div><h1>${esc(t('h_title'))}</h1>
     <div class="sub">${esc(t('h_sub'))}</div></div></div><div id="hist"></div>`;
@@ -1171,24 +1222,27 @@ const emptyBox = (a, b) =>
   `<div class="empty"><div class="big">◌</div><div>${esc(a)}</div>
    <div class="muted" style="margin-top:6px">${esc(b)}</div></div>`;
 
-// ---------- 启动 ----------
+// ---------- startup ----------
 async function loadMeta() {
   try {
     state.meta = await api('/api/meta');
     $('#ver').textContent = 'v' + (state.meta.version || '');
     state.locked = null;
   } catch (e) {
-    // 几乎只有一种原因: 地址里没带 token。界面壳子是静态文件, 不走凭据,
-    // 所以这时候页面能打开但每个接口都是 401 —— 必须明说, 否则就是个点什么都没反应的空壳。
+    // there is almost only one reason for this: the URL carried no token. The UI shell is a static
+    // file and does not go through the credential, so at that point the page opens but every
+    // endpoint returns 401 -- it has to be said plainly, otherwise it is an empty shell where
+    // clicking anything does nothing.
     state.locked = e.message;
   }
 }
 
-// viewLocked 是凭据不对时的落地页。
+// viewLocked is the landing page for when the credential is wrong.
 //
-// 这道凭据不是授权, 是防跨站: 服务只听回环地址, 但本机浏览器里任何一个页面
-// 都能往回环发请求。没有凭据的话, 你随手打开的某个网站就能驱动这台扫描器
-// 去扫任意目标, 而且用的是你自己的 IP。
+// This credential is not authorisation, it is cross-site defence: the service listens on the
+// loopback address only, but any page in the browser on this machine can send a request to
+// loopback. Without the credential, some website you happened to open could drive this scanner
+// into scanning an arbitrary target, and do it from your own IP.
 function viewLocked() {
   main.innerHTML = `
   <div class="head"><div><h1>${esc(t('lk_title'))}</h1>
@@ -1199,25 +1253,14 @@ function viewLocked() {
 (function wireChrome() {
   document.querySelectorAll('nav button').forEach((b) =>
     b.addEventListener('click', () => go(b.dataset.v)));
-  $('#langSwitch').querySelectorAll('button').forEach((b) =>
-    b.addEventListener('click', () => {
-      if (b.dataset.lang === LANG) return;
-      setLang(b.dataset.lang);
-      loadMeta();
-      // 走 go() 而不是直接 render(): 实时页每次渲染都会新开一条推送连接,
-      // 不先关掉旧的, 旧连接的回调还在往同一块页面里写 —— 切一次语言,
-      // 别的扫描的发现就可能出现在当前页面上。
-      go(state.view);
-    }));
 })();
 
 (async function init() {
-  setLang(LANG);
   paintChrome();
   await loadMeta();
   try {
     const running = (await api('/api/scans')).find((s) => s.state === 'running');
     if (running) { go('live', running.id); return; }
-  } catch { /* 首次启动没有历史, 忽略 */ }
+  } catch { /* on first start there is no history; ignore it */ }
   render();
 })();

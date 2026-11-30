@@ -1,10 +1,14 @@
-// Package passive 从历史归档与被动情报源收集目标的已知 URL 和子域。
+// Package passive collects a target's known URLs and subdomains from historical
+// archives and passive intelligence sources.
 //
-// 这些地址是真实被访问过、被归档下来的, 不是猜出来的。价值在两处:
-// 一是归档里常有已经下线、但服务端其实还能访问的老接口;
-// 二是每条历史 URL 都带着真实的参数名, 而参数名恰恰是主动爬虫最难拿全的东西。
+// These URLs were really visited and really archived, they are not guessed. The value
+// lies in two places: first, the archives often hold old endpoints that are already
+// retired but that the server can in fact still reach; second, every historical URL
+// carries real parameter names, and parameter names are exactly the thing an active
+// crawler finds hardest to collect in full.
 //
-// 全程不向目标发一个请求, 目标侧完全无感。
+// Not a single request is sent to the target throughout, so the target side notices
+// nothing at all.
 package passive
 
 import (
@@ -22,50 +26,56 @@ import (
 	"time"
 )
 
-// Source 是一个被动情报源。
+// Source is one passive intelligence source.
 type Source interface {
 	Name() string
-	// Fetch 返回该源掌握的地址。域名为裸域, 不带协议。
+	// Fetch returns the URLs this source holds. The domain is a bare domain, without
+	// a scheme.
 	Fetch(ctx context.Context, client *http.Client, domain string) ([]string, error)
 }
 
-// Result 是一次收集的结果。
+// Result is the result of one collection run.
 type Result struct {
-	URLs       []string          // 收集到的地址
-	Subdomains []string          // 收集到的子域
-	PerSource  map[string]int    // 每个源各贡献了多少条
-	Errors     map[string]string // 失败的源及原因
-	// URL 与 Sub 分别记录两类源的查询成败。
+	URLs       []string          // the URLs collected
+	Subdomains []string          // the subdomains collected
+	PerSource  map[string]int    // how many entries each source contributed
+	Errors     map[string]string // the sources that failed, and why
+	// URL and Sub record the query successes and failures of the two kinds of source
+	// separately.
 	//
-	// 这两个计数存在的唯一理由, 是让调用方能分清两件完全不同的事:
-	// "归档里确实没有这个站" 和 "我们一个源都没连上"。
-	// 原来 Errors 是写了没人看的, 于是四个源全部超时的时候,
-	// 用户看到的提示是"该域名在各大归档里没有留下足迹" ——
-	// 一句完全错误、而且会让人就此收手的话。
+	// The only reason these two counts exist is to let the caller tell apart two
+	// completely different things:
+	// "the archives really do not have this site" and "we could not connect to a single source".
+	// Errors used to be written and never read, so when all four sources timed out,
+	// the message the user saw was "this domain left no footprint in the major archives" --
+	// a sentence that is completely wrong, and that makes people stop right there.
 	//
-	// 这正是 Wayback 内部那个"全页失败返回空切片"的老毛病,
-	// 只不过换到了源与源之间这一层。
+	// This is exactly the old Wayback problem of "every page failed, return an empty slice",
+	// only moved up to the level between one source and another.
 	URL SourceTally
 	Sub SourceTally
 }
 
-// SourceTally 是一类情报源的查询成败统计。
+// SourceTally is the query success and failure tally for one class of intelligence source.
 type SourceTally struct {
-	Tried  int               // 查了几个源
-	Failed int               // 其中几个失败了
-	Why    map[string]string // 失败的源各自的原因
+	Tried  int               // how many sources were queried
+	Failed int               // how many of them failed
+	Why    map[string]string // the reason for each source that failed
 }
 
-// AllFailed 表示这类源全军覆没: 查了, 而且没有一个成功。
+// AllFailed means this class of source was wiped out: it was queried, and not one
+// query succeeded.
 //
-// 一个源都没查 (Tried 为零) 不算全军覆没 —— 那是"没开这个功能",
-// 跟"查了但都连不上"是两回事, 提示语也该不一样。
+// Not querying a single source (Tried is zero) does not count as being wiped out --
+// that is "the feature was not switched on", which is a different thing from
+// "we queried but could not connect to any of them", and the message should differ too.
 func (t SourceTally) AllFailed() bool { return t.Tried > 0 && t.Failed == t.Tried }
 
-// Degraded 表示成功了一部分, 但有源掉队, 覆盖面是打过折的。
+// Degraded means part of it succeeded, but some sources fell behind, so the coverage
+// is discounted.
 func (t SourceTally) Degraded() bool { return t.Failed > 0 && t.Failed < t.Tried }
 
-// Reasons 按源名排序返回失败原因, 便于稳定输出。
+// Reasons returns the failure reasons sorted by source name, for stable output.
 func (t SourceTally) Reasons() []string {
 	names := make([]string, 0, len(t.Why))
 	for n := range t.Why {
@@ -79,7 +89,7 @@ func (t SourceTally) Reasons() []string {
 	return out
 }
 
-// Collector 负责并发查询各个源并汇总结果。
+// Collector queries each source concurrently and aggregates the results.
 type Collector struct {
 	client     *http.Client
 	Log        func(format string, args ...any)
@@ -87,21 +97,25 @@ type Collector struct {
 	SubSources []Source
 }
 
-// browserUA 是查第三方情报源时用的标识。
+// browserUA is the identifier used when querying third-party intelligence sources.
 //
-// 用普通浏览器标识, 不是客气 —— 部分归档服务会拒绝空 UA 或明显的脚本 UA。
+// Using an ordinary browser identifier is not politeness -- some archive services
+// reject an empty UA or an obviously scripted UA.
 const browserUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
 	"(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
 
-// maxBodyBytes 限制单个源的响应体积。
-// Wayback 对大站点能返回几百 MB, 不设上限会直接把内存吃光。
+// maxBodyBytes caps the response size of a single source.
+// Wayback can return several hundred MB for a large site, and without a cap that eats
+// the memory outright.
 const maxBodyBytes = 64 << 20
 
-// New 构造收集器。
+// New builds the collector.
 //
-// 这里刻意不用扫描器那个受作用域约束的客户端: 归档服务是第三方主机,
-// 本来就不在授权扫描范围内, 走那条路会被作用域闸门拦掉。
-// 两者的职责必须分开 —— 一个是"对目标发起请求", 一个是"向第三方查资料"。
+// It deliberately does not use the scanner's scope-constrained client: archive services
+// are third-party hosts, they were never inside the authorised scan scope in the first
+// place, and going that way gets them stopped by the scope gate.
+// The two responsibilities must stay apart -- one is "send requests at the target", the
+// other is "look things up with a third party".
 func New() *Collector {
 	return &Collector{
 		client: &http.Client{
@@ -120,26 +134,32 @@ func New() *Collector {
 	}
 }
 
-// Client 暴露内部的 HTTP 客户端, 供逐主机查询复用。
+// Client exposes the internal HTTP client, so the per-host queries can reuse it.
 //
-// 复用是要紧的: 这个客户端是专门为查第三方情报源配的 (超时更长、
-// 不受扫描作用域约束)。用扫描器那个客户端去查归档会被作用域闸门直接拦掉。
+// Reuse matters: this client is configured specifically for querying third-party
+// intelligence sources (longer timeouts, not constrained by the scan scope). Using the
+// scanner's client to query the archives gets it stopped outright by the scope gate.
 func (c *Collector) Client() *http.Client { return c.client }
 
-// Collect 并发查询全部源。includeSubdomains 决定是否同时收集子域。
-// Query 描述一次被动情报查询的范围。
+// Collect queries every source concurrently. includeSubdomains decides whether
+// subdomains are collected at the same time.
+// Query describes the scope of one passive intelligence query.
 //
-// 地址源和子域源必须用不同的范围。归档接口都有返回条数上限, 而且是按 URL 排序
-// 截断的: 拿注册域去查, 配额会被访问量最大的那个兄弟子域吃光, 剩下的又全部
-// 会被作用域挡掉。实测扫 dg.example.net 时按 example.net 查, 60000 条返回里
-// 属于目标主机的是 0 条 —— 全被 bbs.example.net 占满了。
-// 子域源则相反, 必须查注册域, 否则一个兄弟子域都发现不了。
+// URL sources and subdomain sources must use different scopes. Every archive API has a
+// cap on how many entries it returns, and it truncates them in URL sort order: query
+// with the registrable domain and the quota is eaten up by whichever sibling subdomain
+// has the most traffic, while all of the rest is then blocked by the scope. Measured
+// while scanning dg.example.net, querying by example.net: of the 60000 entries returned,
+// 0 belonged to the target host -- bbs.example.net had filled every one of them.
+// Subdomain sources are the opposite: they must query the registrable domain, or not a
+// single sibling subdomain is discovered.
 type Query struct {
-	// URLScope 查历史地址时用的范围, 取扫描作用域覆盖到的最宽主机后缀。
+	// URLScope is the scope used when querying historical URLs: the widest host suffix
+	// the scan scope reaches.
 	URLScope string
-	// Domain 查子域时用的注册域。
+	// Domain is the registrable domain used when querying subdomains.
 	Domain string
-	// Subdomains 为 true 时才查子域源。
+	// Subdomains queries the subdomain sources only when it is true.
 	Subdomains bool
 }
 
@@ -165,12 +185,12 @@ func (c *Collector) Collect(ctx context.Context, q Query) Result {
 				tally.Why = map[string]string{}
 			}
 			tally.Why[s.Name()] = err.Error()
-			c.Log("  %-14s 失败: %v", s.Name(), err)
+			c.Log("  %-14s failed: %v", s.Name(), err)
 			return
 		}
 		res.PerSource[s.Name()] = len(got)
 		*into = append(*into, got...)
-		c.Log("  %-14s %d 条, 耗时 %s", s.Name(), len(got), time.Since(start).Round(time.Millisecond))
+		c.Log("  %-14s %d items, took %s", s.Name(), len(got), time.Since(start).Round(time.Millisecond))
 	}
 
 	res.URL.Tried = len(c.URLSources)
@@ -192,29 +212,36 @@ func (c *Collector) Collect(ctx context.Context, q Query) Result {
 	return res
 }
 
-// statusError 带上状态码, 让调用方能分清"这次不行"和"别再试了"。
+// statusError carries the status code, so the caller can tell apart "this one did not
+// work" and "do not try again".
 type statusError struct{ Code int }
 
-func (e statusError) Error() string { return fmt.Sprintf("状态码 %d", e.Code) }
+func (e statusError) Error() string { return fmt.Sprintf("status code %d", e.Code) }
 
-// Transient 判断这个状态码值不值得再试一次。
+// Transient judges whether this status code is worth one more attempt.
 //
-// 429 和 503 是归档服务限流时给的, 它们说的是"现在太挤", 不是"你不该来"。
-// 实测把并发从四提到八, 整个 Wayback 源就被 503 掐断, 一条都没拿到 ——
-// 这种失败等一等就能好, 而放弃的代价是整个历史地址源归零。
-// 4xx 里的其余状态是请求本身的问题, 重试只是白费。
+// 429 and 503 are what the archive services give when they are rate limiting; what
+// they say is "too busy right now", not "you should not have come".
+// Measured by raising concurrency from four to eight: the whole Wayback source was cut
+// off by 503 and not one entry came back -- this kind of failure heals if you wait a
+// little, and the price of giving up is the entire historical URL source dropping to zero.
+// The remaining statuses in the 4xx range are a problem with the request itself, so a
+// retry is only wasted effort.
 func (e statusError) Transient() bool {
 	return e.Code == 429 || e.Code == 503 || e.Code == 502 || e.Code == 504
 }
 
-// retryDelays 是重试前的等待时长。递增而不是等间隔:
-// 限流通常要几秒才松开, 第一次失败就等很久没必要, 一直等同样的短间隔又没用。
+// retryDelays are the waits before a retry. Increasing rather than evenly spaced:
+// rate limiting usually takes a few seconds to let go, waiting a long time after the
+// very first failure is unnecessary, and waiting the same short interval over and over
+// is no use either.
 var retryDelays = []time.Duration{2 * time.Second, 6 * time.Second, 15 * time.Second}
 
-// getTextRetry 在遇到限流类错误时退避重试。
+// getTextRetry backs off and retries when it meets a rate-limit class error.
 //
-// 只对限流重试, 并且次数有限。归档服务是别人的免费资源, 被拒之后还猛敲
-// 既不礼貌也会换来更长的封禁。
+// It retries only for rate limiting, and a limited number of times. The archive
+// services are someone else's free resource, and hammering them after being refused is
+// both impolite and earns a longer ban.
 func getTextRetry(ctx context.Context, client *http.Client, rawURL string) (string, error) {
 	var lastErr error
 	for attempt := 0; ; attempt++ {
@@ -236,13 +263,14 @@ func getTextRetry(ctx context.Context, client *http.Client, rawURL string) (stri
 	}
 }
 
-// getText 发起一次 GET 并读回文本, 带体积上限。
+// getText sends one GET and reads the text back, with a size cap.
 func getText(ctx context.Context, client *http.Client, rawURL string) (string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return "", err
 	}
-	// 用普通浏览器标识。部分归档服务会拒绝空 UA 或明显的脚本 UA。
+	// Use an ordinary browser identifier. Some archive services reject an empty UA or
+	// an obviously scripted UA.
 	req.Header.Set("User-Agent", browserUA)
 	req.Header.Set("Accept", "*/*")
 
@@ -275,20 +303,21 @@ func dedupe(in []string) []string {
 	return out
 }
 
-// IsPublicDomain 判断一个目标是否是公网域名。
+// IsPublicDomain judges whether a target is a public-internet domain.
 //
-// 内网资产不应该被送去查归档: 那些服务查不到任何东西, 而"我们正在扫这个域名"
-// 这件事本身反倒泄露给了第三方。企业内网域名尤其敏感。
+// Internal assets must not be sent off to the archives: those services can find nothing
+// at all about them, while the very fact that "we are scanning this domain" is instead
+// leaked to a third party. Corporate intranet domains are especially sensitive.
 func IsPublicDomain(host string) bool {
 	host = strings.ToLower(strings.TrimSpace(host))
 	if host == "" {
 		return false
 	}
 	if ip := net.ParseIP(host); ip != nil {
-		return false // 纯 IP 查归档没有意义
+		return false // querying the archives for a bare IP is pointless
 	}
 	if !strings.Contains(host, ".") {
-		return false // 单段主机名, 一定是内网
+		return false // a single-label hostname is certainly internal
 	}
 	for _, suffix := range []string{
 		".local", ".internal", ".intranet", ".lan", ".corp", ".home",
@@ -301,9 +330,11 @@ func IsPublicDomain(host string) bool {
 	return true
 }
 
-// RegistrableDomain 从主机名取出可注册域, 例如 a.b.example.com 得到 example.com。
+// RegistrableDomain takes the registrable domain out of a hostname, for example
+// a.b.example.com gives example.com.
 //
-// 归档服务按域名组织数据, 用完整主机名去查会漏掉同一站点的其他子域。
+// Archive services organise their data by domain, so querying with the full hostname
+// misses the other subdomains of the same site.
 func RegistrableDomain(host string) string {
 	host = strings.ToLower(strings.TrimSpace(host))
 	if i := strings.IndexByte(host, ':'); i > 0 {
@@ -313,7 +344,7 @@ func RegistrableDomain(host string) string {
 	if len(parts) <= 2 {
 		return host
 	}
-	// 处理 co.uk、com.au 这类两段式后缀
+	// handle two-label suffixes such as co.uk, com.au
 	twoLevel := map[string]bool{
 		"co.uk": true, "org.uk": true, "ac.uk": true, "gov.uk": true,
 		"com.au": true, "net.au": true, "org.au": true,
@@ -327,7 +358,7 @@ func RegistrableDomain(host string) string {
 	return last2
 }
 
-// hostOf 取出 URL 的主机名。
+// hostOf takes the hostname out of a URL.
 func hostOf(raw string) string {
 	u, err := url.Parse(raw)
 	if err != nil {

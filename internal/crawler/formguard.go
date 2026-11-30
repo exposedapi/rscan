@@ -9,61 +9,80 @@ import (
 	"golang.org/x/net/html"
 )
 
-// 这个文件收的是"表单自己说它是删除类操作"这一面。
+// This file covers the side where "the form itself says it is a destructive action".
 //
-// 破坏性端点的禁令原来只看 action 的地址 (config.IsDangerous)。但 Rails/Laravel 的删除按钮
-// 是 <form method=post action=/posts/5> + 隐藏字段 _method=delete + 一个有效的 CSRF 令牌,
-// 地址里一个危险词都没有; 后台的批量操作则常常是隐藏字段 action=remove_all。
-// 侦察阶段把这种表单变成注入点, 发出去的请求带着字段原有的默认值 —— 登录态扫描 (--cookie) 下,
-// 那就是一个带着合法令牌的真实删除。这里只做收紧: 认出来的表单不再登记, 不放松 IsDangerous 的任何一条。
+// The ban on destructive endpoints originally looked only at the action URL (config.IsDangerous). But a
+// Rails/Laravel delete button is <form method=post action=/posts/5> + the hidden field _method=delete +
+// a valid CSRF token, and there is not one dangerous word in the URL; a bulk operation in an admin
+// backend is often the hidden field action=remove_all.
+// The reconnaissance stage turns such a form into an injection point, and the request it sends carries
+// the fields' own default values -- under a logged-in scan (--cookie) that is a real deletion carrying a
+// valid token. All this does is tighten: a form that is recognised is no longer registered, and not one
+// of IsDangerous's rules is relaxed.
 
-// skipMethodOverrideWrites 控制 _method=put / patch 要不要也算"写入类"而被丢掉。
-// 默认 false: 更新 (PUT/PATCH) 是改数据而不是毁数据, 丢掉会让整类编辑表单失去探测; 这是产品取舍, 留给负责人决定,
-// 想收紧时把它改成 true 即可 (一行)。_method=delete 不受它影响, 永远算破坏性。
+// skipMethodOverrideWrites controls whether _method=put / patch is also counted as a "write" and dropped.
+// Default false: an update (PUT/PATCH) changes data rather than destroys it, and dropping it would lose
+// probing for a whole class of edit forms; this is a product trade-off, left for the owner to decide,
+// and tightening it is just a matter of changing it to true (one line). _method=delete is unaffected by
+// it and always counts as destructive.
 const skipMethodOverrideWrites = false
 
-// maxSubmitLabel 是判断按钮语义时最多看按钮标签的前多少字节。
-// 标签只用来认删除类词, 前几十个字节足够; 封顶是为了让一个塞满文字的按钮不拖慢解析。
+// maxSubmitLabel is how many leading bytes of a button label are looked at at most when judging the
+// button's meaning.
+// The label is only used to recognise destructive words, so the first few dozen bytes are enough; the
+// cap is there so that a button stuffed with text does not slow the parsing down.
 const maxSubmitLabel = 256
 
-// verbFieldNames 是"取值决定要做什么"的字段名 (小写)。
-// 只放这些名字: 普通字段 (评论正文里写了 delete) 不能因为取值里有个词就被当成删除表单。
+// verbFieldNames are the field names (lowercase) whose "value decides what to do".
+// Only these names go in here: an ordinary field (a comment body that writes delete in it) must not be
+// taken for a delete form just because its value contains the word.
 var verbFieldNames = map[string]bool{
 	"_method": true, "action": true, "act": true, "do": true, "op": true, "cmd": true,
 	"command": true, "task": true, "mode": true, "func": true, "operation": true,
 }
 
-// deleteVerbs 是删除类动词的原形 (祈使句, 按钮上写的就是这个形式)。匹配按"整词"做 (见 destructiveText), 所以 dropdown、banner 不会误中。
-// cancel / clear 也算: 点下去是取消订单、清空购物车 / 缓存, 都是改数据的操作。
-// drop 不在这里: 它有 "Drop us a line" / "Price drops" 这类正常用法, 单独判断 (见 dropObjects)。
+// deleteVerbs are the base forms of the destructive verbs (the imperative, which is the form written on
+// a button). Matching is done by "whole word" (see destructiveText), so dropdown and banner are not
+// matched by mistake.
+// cancel / clear count too: clicking them cancels an order or empties the shopping cart / the cache, all
+// of them operations that change data.
+// drop is not here: it has ordinary uses such as "Drop us a line" / "Price drops", and is judged
+// separately (see dropObjects).
 //
-// 只收原形, 不收过去式 / 进行式 (deleted / cancelled / removing ……): 按钮是祈使句,
-// "Search deleted items"、"Show cancelled orders"、hide_cancelled 说的是"看已删除的东西", 是正常的搜索 / 筛选表单,
-// 丢掉它们等于白白少探测最值得测的 GET 搜索表单。
+// Only base forms are taken, no past or progressive forms (deleted / cancelled / removing ...): a button
+// is an imperative, and "Search deleted items", "Show cancelled orders" and hide_cancelled are about
+// "looking at the things that have been deleted" -- they are ordinary search / filter forms, and
+// dropping them means needlessly probing less of the GET search forms most worth testing.
 var deleteVerbs = []string{
 	"delete", "remove", "destroy", "purge", "wipe", "erase", "truncate", "terminate",
 	"uninstall", "deactivate", "unsubscribe", "logout", "logoff", "signout", "signoff", "revoke",
 	"cancel", "clear",
-	// 其它语种的整词 (小写; 德语 ö 的 ASCII 写法 loeschen 在字段名里常见)。
-	// 这张词表只是"最便宜的几个", 需要负责人按目标站点的语种复核增删。
+	// Whole words in other languages (lowercase; loeschen, the ASCII spelling of the German ö, is common
+	// in field names).
+	// This word list is only "the cheapest few"; the owner needs to review it and add or remove entries
+	// according to the languages of the target site.
 	"löschen", "loeschen", "supprimer",
 }
 
-// pluralVerbs 是会展开第三人称 (+s) 的动词: 只收"几乎不会当名词用"的。
-// wipe / clear / purge 的复数是名词 ("Baby wipes"、"Shop wipes" 是良性的商品按钮), 不在其内 ——
-// 它们的祈使原形 (Wipe / Clear / Purge) 仍在 deleteVerbs 里照旧算删除类。
-// 带够长词干的动词 (delete / remove / destroy ……) 本来就由 deleteStems 认出 Deletes / Removes, 这里再登记一份只是明确契约。
+// pluralVerbs are the verbs that get expanded to the third person (+s): only those that "are almost
+// never used as a noun" are taken.
+// The plurals of wipe / clear / purge are nouns ("Baby wipes" and "Shop wipes" are benign product
+// buttons), so they are not in here -- their imperative base forms (Wipe / Clear / Purge) still count as
+// destructive in deleteVerbs as before.
+// Verbs with a long enough stem (delete / remove / destroy ...) already have Deletes / Removes
+// recognised by deleteStems; registering one more copy here only makes the contract explicit.
 var pluralVerbs = []string{
 	"delete", "remove", "destroy", "erase", "truncate", "terminate", "uninstall", "deactivate", "unsubscribe", "revoke", "cancel",
 }
 
-// deleteNouns 是上面动词的名词写法, 用词形表展开不到。
+// deleteNouns are the noun spellings of the verbs above, which the word-form tables cannot expand to.
 var deleteNouns = []string{
 	"deletion", "removal", "cancellation", "deactivation", "termination", "revocation",
 }
 
-// dropObjects 是 drop 后面跟着什么才算删除: Drop table / Drop database 是, "Drop us a line"、"Drop down" 不是。
-// drop 单独成词 (整段文字只有它) 也算。
+// dropObjects is what has to follow drop for it to count as a deletion: Drop table / Drop database do,
+// "Drop us a line" and "Drop down" do not.
+// drop standing on its own as a single word (it is the whole of the text) counts too.
 var dropObjects = map[string]bool{
 	"table": true, "tables": true, "database": true, "databases": true, "db": true, "schema": true,
 	"collection": true, "collections": true, "index": true, "indexes": true, "indices": true,
@@ -71,37 +90,48 @@ var dropObjects = map[string]bool{
 	"all": true, "everything": true, "data": true, "cache": true, "account": true, "record": true, "records": true,
 }
 
-// deleteStems 是够长、不会和别的词撞车的前缀: removeall、deleteall、purgecache 这种
-// 全小写连写 (没有分隔符也没有驼峰边界) 靠它认出来。短词 (drop / clear / wipe / cancel) 不做前缀匹配:
-// dropdown、clearance、clearfix 是正常的页面词。
+// deleteStems are the prefixes that are long enough not to collide with other words: all-lowercase
+// run-together forms such as removeall, deleteall and purgecache (with no separator and no camel-case
+// boundary) are recognised by them. Short words (drop / clear / wipe / cancel) are not prefix-matched:
+// dropdown, clearance and clearfix are ordinary page words.
 var deleteStems = []string{
 	"delete", "remove", "destroy", "purge", "terminate", "truncate", "uninstall", "deactivate",
 	"unsubscribe", "revoke", "logout", "logoff", "signout", "signoff",
 }
 
-// pastTails 是动词词干后面接上去就成了过去式 / 进行式的尾巴: deleted、removed、destroyed、destroying ……
-// 带这种尾巴的词是描述 ("已删除的"), 不是祈使句, 不按词干前缀判成删除类 (和 deleteVerbs 不收过去式一致)。
+// pastTails are the tails that, appended to a verb stem, turn it into a past or progressive form:
+// deleted, removed, destroyed, destroying ...
+// A word with such a tail is a description ("the deleted one"), not an imperative, so it is not classed
+// destructive by stem prefix (consistent with deleteVerbs taking no past forms).
 var pastTails = map[string]bool{"d": true, "ed": true, "ing": true}
 
-// deleteCJK 是不分词、直接按子串找的中日韩写法 (含繁体 / 日文 / 韩文的删除、登出、注销、取消)。
-// 同样需要负责人复核。
+// deleteCJK are the CJK spellings, searched directly as substrings with no word splitting (including the
+// Traditional Chinese / Japanese / Korean forms of delete, log out, deregister and cancel).
+// It likewise needs the owner's review.
 var deleteCJK = []string{
 	"删除", "移除", "清空", "注销", "退出登录", "取消", "卸载", "停用", "销毁", "清除", "作废", "삭제",
 	"刪除", "登出", "註銷", "削除", "ログアウト", "로그아웃", "취소",
 }
 
-// cjkBenignPhrases 是"含有删除类词的子串、说的却是别的事"的日常词组。CJK 没有空格分词, deleteCJK 只能按子串找,
-// 短词 (登出 / 取消 / 停用 / 注销 / 作废) 会在日常词里误中: 刊登出租 (发布房源)、获取消息、领取消费券、备注销售价、
-// 暂停用餐、制作废料 ……。一个良性的发布 / 获取表单被当成登出或取消丢掉, 是比改动前更差的漏扫。
-// 判断前先把这些词组整段抹掉 (换成空格), 剩下的再按 deleteCJK 找 —— 紧挨着的真删除词 ("刊登出租 登出") 仍然认得出。
+// cjkBenignPhrases are the everyday phrases that "contain a destructive word as a substring but are
+// talking about something else". CJK does not split words on spaces, so deleteCJK can only search by
+// substring, and the short words (登出 log out / 取消 cancel / 停用 deactivate / 注销 deregister /
+// 作废 void) are matched by mistake inside everyday words: 刊登出租 (advertise a rental),
+// 获取消息 (fetch a message), 领取消费券 (claim a voucher), 备注销售价 (note the sale price),
+// 暂停用餐 (pause dining), 制作废料 (production scrap) ... A benign publish / fetch form taken for a log
+// out or a cancel and dropped is a worse under-scan than before the change.
+// Before the judgement these phrases are erased whole (replaced with a space), and deleteCJK then
+// searches what is left -- a real destructive word right beside one ("刊登出租 登出") is still recognised.
 //
-// 逐个复核过 deleteCJK 的结果 (2026-10-01):
-//   - 登出: 刊登出租 / 刊登出售 / 刊登出來, 以及 登 + 出租 / 出售 / 出讓 / 出賣 / 出來 / 出生 的连写; 不抹 "登出現有裝置" (那是真登出);
-//   - 取消: 获取消息 / 领取消费券 / 采取消极 / 吸取消化 / 提取消耗 / 获取消毒液 / 争取消防;
-//   - 注销: 备注销售 / 备注销量; 停用: 停用词 / 暂停用餐; 作废: 制作废 / 工作废 / 操作废 / 创作废 / 著作废 / 耕作废 / 动作废;
-//   - 删除 / 移除 / 清空 / 清除 / 卸载 / 销毁 / 退出登录 / 日韩写法: 没找到日常词里的子串用法, 不动。
+// Result of reviewing deleteCJK word by word (2026-10-01):
+//   - 登出 (log out): 刊登出租 / 刊登出售 / 刊登出來, and the run-together forms of 登 + 出租 / 出售 / 出讓 / 出賣 / 出來 / 出生; "登出現有裝置" is not erased (that one is a real log out);
+//   - 取消 (cancel): 获取消息 / 领取消费券 / 采取消极 / 吸取消化 / 提取消耗 / 获取消毒液 / 争取消防;
+//   - 注销 (deregister): 备注销售 / 备注销量; 停用 (deactivate): 停用词 / 暂停用餐; 作废 (void): 制作废 / 工作废 / 操作废 / 创作废 / 著作废 / 耕作废 / 动作废;
+//   - 删除 / 移除 / 清空 / 清除 / 卸载 / 销毁 / 退出登录 and the Japanese and Korean spellings: no substring use inside an everyday word was found, left alone.
 //
-// 只抹得准的词组, 不扩大成"前后字符"的泛规则: 抹多了会让真正的登出 / 取消漏过去 (登出帳號、取消订单必须仍然丢)。
+// Only phrases that can be erased precisely are taken, and this is not widened into a general rule about
+// "the characters before and after": erasing too much would let a real 登出 / 取消 slip through
+// (登出帳號 and 取消订单 must still be dropped).
 var cjkBenignPhrases = []string{
 	"刊登出", "登出租", "登出售", "登出讓", "登出让", "登出賣", "登出卖", "登出來", "登出来", "登出生",
 	"取消息", "取消费", "取消費", "取消化", "取消极", "取消極", "取消耗", "取消毒", "取消防",
@@ -109,14 +139,17 @@ var cjkBenignPhrases = []string{
 	"制作废", "工作废", "操作废", "创作废", "著作废", "耕作废", "动作废", "動作废",
 }
 
-// cjkStateMarks 是放在动词前面表示"已经发生 / 被怎样"的字: 已取消订单、被删除的评论、未注销。
-// 这是描述, 不是祈使句, 与英文只收原形、不收 deleted / cancelled 一致 (见 deleteVerbs)。
+// cjkStateMarks are the characters placed in front of a verb to say "has already happened / was done
+// to": 已取消订单 (a cancelled order), 被删除的评论 (a deleted comment), 未注销 (not deregistered).
+// This is a description, not an imperative, consistent with English taking only base forms and not
+// deleted / cancelled (see deleteVerbs).
 var cjkStateMarks = []string{"已", "被", "未"}
 
-// cjkStateSuffixes 是日韩文里"……済み / ……된"这类已完成的写法。
+// cjkStateSuffixes are the completed forms in Japanese and Korean, such as "...済み / ...된".
 var cjkStateSuffixes = []string{"削除済", "삭제된", "삭제됨", "취소된", "취소됨", "ログアウト済"}
 
-// cjkBenign 把上面三张表合成一个替换器 (strings.Replacer 同一位置按参数先后取第一个命中的, 各词组之间不会互相吞掉对方)。
+// cjkBenign merges the three tables above into one replacer (at the same position strings.Replacer takes
+// the first match in argument order, so the phrases never swallow one another).
 var cjkBenign = buildCJKBenign()
 
 func buildCJKBenign() *strings.Replacer {
@@ -135,8 +168,10 @@ func buildCJKBenign() *strings.Replacer {
 	return strings.NewReplacer(pairs...)
 }
 
-// deleteWordSet 是动词原形及 pluralVerbs 的第三人称 (+s) 展开出来的整词表, 外加名词写法。
-// 没有 +es: 这些动词没有一个以 s / x / ch / sh 结尾, es 形式 (deletees ……) 不是任何真实的词。
+// deleteWordSet is the whole-word table expanded from the verb base forms and the third person (+s) of
+// pluralVerbs, plus the noun spellings.
+// There is no +es: not one of these verbs ends in s / x / ch / sh, and the es form (deletees ...) is not
+// a real word at all.
 var deleteWordSet = buildDeleteWordSet()
 
 func buildDeleteWordSet() map[string]bool {
@@ -153,8 +188,9 @@ func buildDeleteWordSet() map[string]bool {
 	return m
 }
 
-// splitWords 把一段文字拆成小写的词: 非字母 (空格、下划线、横线、点、数字) 是分隔,
-// 小写接大写的位置 (btnDelete) 也切开。
+// splitWords splits a piece of text into lowercase words: a non-letter (space, underscore, hyphen, dot,
+// digit) is a separator, and the position where lowercase is followed by uppercase (btnDelete) is cut
+// as well.
 func splitWords(s string) []string {
 	var out []string
 	var cur []rune
@@ -181,7 +217,8 @@ func splitWords(s string) []string {
 	return out
 }
 
-// deleteWord 判断一个词是不是删除类动词: 整词命中, 或以够长的动词词干开头 (过去式 / 进行式的尾巴除外)。
+// deleteWord decides whether a word is a destructive verb: a whole-word match, or it starts with a long
+// enough verb stem (a past or progressive tail excepted).
 func deleteWord(w string) bool {
 	if deleteWordSet[w] {
 		return true
@@ -194,8 +231,8 @@ func deleteWord(w string) bool {
 	return false
 }
 
-// destructiveText 判断一段名字 / 取值 / 按钮文字是不是在说删除类操作。
-// 按词判断, 不做子串匹配: dropdown、banner、clearance 都不算。
+// destructiveText decides whether a name / value / button text is talking about a destructive action.
+// It judges by word and does no substring matching: dropdown, banner and clearance none of them count.
 func destructiveText(s string) bool {
 	if s == "" {
 		return false
@@ -212,7 +249,7 @@ func destructiveText(s string) bool {
 		if i+1 < len(toks) {
 			next = toks[i+1]
 		}
-		if t == "drop" { // drop 要看它丢的是什么: Drop table 是, Drop down / "Drop us a line" 不是
+		if t == "drop" { // for drop, look at what it drops: Drop table does, Drop down / "Drop us a line" do not
 			if dropObjects[next] || (next == "" && len(toks) == 1) {
 				return true
 			}
@@ -221,7 +258,7 @@ func destructiveText(s string) bool {
 		if deleteWord(t) {
 			return true
 		}
-		// "sign out" / "log out" / "log off" 拆成了两个词, 并回去再看一次
+		// "sign out" / "log out" / "log off" were split into two words, join them back and look again
 		if next != "" && deleteWordSet[t+next] {
 			return true
 		}
@@ -229,15 +266,20 @@ func destructiveText(s string) bool {
 	return false
 }
 
-// hasVisibleLabel 判断一段文字是不是"看得见的标签": 去空白后多于一个字符。
-// 单个字符 (x / × / ✕ / 🗑) 是图标按钮的字形, 不说明按钮是干什么的, 这时还要看 title / aria-label。
+// hasVisibleLabel decides whether a piece of text is "a visible label": more than one character once
+// whitespace is trimmed.
+// A single character (x / × / ✕ / 🗑) is the glyph of an icon button and says nothing about what the
+// button does, so in that case title / aria-label must be consulted as well.
 func hasVisibleLabel(s string) bool {
 	return utf8.RuneCountInString(strings.TrimSpace(s)) > 1
 }
 
-// submitLabel 把一个提交控件的名字、取值和可见文字 (按钮内文字、图片按钮的 alt) 拼成一段话。
-// title / aria-label 只在控件没有可见文字时才看: 它们常是一句话的提示 ("Search or clear filters"),
-// 夹带一个删除类词不说明按钮会删东西; 图标按钮 (没有文字) 才靠它们认出是 Delete。
+// submitLabel joins a submit control's name, value and visible text (the text inside a button, the alt
+// of an image button) into one piece of text.
+// title / aria-label are consulted only when the control has no visible text: they are often a
+// sentence-long hint ("Search or clear filters"), and carrying a destructive word along does not mean
+// the button will delete anything; only an icon button (with no text) relies on them to be recognised
+// as a Delete.
 func submitLabel(x *html.Node, name string) string {
 	var b strings.Builder
 	b.WriteString(name)
@@ -246,7 +288,7 @@ func submitLabel(x *html.Node, name string) string {
 		if v, ok := attr(x, k); ok && v != "" {
 			b.WriteByte(' ')
 			b.WriteString(v)
-			if !strings.EqualFold(x.Data, "button") && hasVisibleLabel(v) { // button 的 value 不显示在界面上
+			if !strings.EqualFold(x.Data, "button") && hasVisibleLabel(v) { // a button's value is not displayed in the interface
 				visible = true
 			}
 		}
@@ -272,14 +314,16 @@ func submitLabel(x *html.Node, name string) string {
 	return s
 }
 
-// formIsDestructive 判断一个表单按默认值提交会不会是一次删除类操作。
+// formIsDestructive decides whether submitting a form with its default values would be a destructive
+// action.
 //
-//	a. 动作字段 (_method / action / op / cmd ……) 的取值里有删除类词 —— 这是字段自己说的;
-//	b. 表单有可点的提交按钮, 而且每一个的名字 + 取值 + 文字都是删除类 —— 用户唯一能做的就是删。
+//	a. the value of an action field (_method / action / op / cmd ...) contains a destructive word -- this is the field saying so itself;
+//	b. the form has clickable submit buttons, and the name + value + text of every one of them is destructive -- all the user can do is delete.
 //
-// 有一个正常的提交按钮 (保存、搜索、发表) 就不算: 表单照常探测, 删除按钮的名字不并进默认字段 (见 parseForm),
-// 所以 Save + Delete 两个具名按钮的表单发出去的是 action=save, 不是最后一个按钮的 delete。
-// 没有任何提交控件的表单 (靠脚本提交) 只看 a。
+// One normal submit button (save, search, post) and it does not count: the form is probed as usual, and
+// the name of a delete button is not merged into the default fields (see parseForm), so a form with the
+// two named buttons Save + Delete sends action=save, not the delete of the last button.
+// A form with no submit control at all (submitted by script) is judged by a only.
 func formIsDestructive(f *Form) bool {
 	if f == nil {
 		return false
@@ -300,32 +344,40 @@ func formIsDestructive(f *Form) bool {
 			}
 		}
 	}
-	// 一个"能点的提交控件"都没有的表单, 只可能由 JS 提交。
-	// 这时上面那条计数判据恒不成立 (submitTotal == 0), 于是在加这一条之前,
-	// 批量删除表单只要把按钮写成 disabled / type=button / 干脆用 <a>, 就会被当成良性表单登记,
-	// 探测阶段真的往它发 POST, 报文体还带着表单自己那个有效的 CSRF 令牌。
-	// 2026-10-09 实测四种形状全部漏过 (见 formguard_deadbtn_test.go)。
+	// A form with not one "clickable submit control" can only be submitted by JS.
+	// The counting criterion above then never holds (submitTotal == 0), so before this rule was added a
+	// bulk-delete form only had to write its button as disabled / type=button / simply use an <a>, and
+	// it would be registered as a benign form; the probing stage really did POST to it, with the form's
+	// own valid CSRF token still in the body.
+	// On 2026-10-09 all four shapes were measured slipping through (see formguard_deadbtn_test.go).
 	//
-	// 两道收口, 为的是只盖住真正有危害的那一类, 不动既有行为:
+	// Two restrictions, there to cover only the genuinely harmful class and to leave existing behaviour
+	// alone:
 	//
-	// 1. 只看非 GET 的表单。GET 表单按默认值提交删不掉东西 (整个爬虫也只跟进 GET),
-	//    而"按钮文字里带 remove/clear"在搜索表单上极常见 —— `<button type=button>Remove filter</button>`
-	//    删的是一个筛选条件, 不是数据。不收这一道会丢掉一片正常的搜索框 (既有守门
-	//    TestBenignFormsKept 的 only-type-button-remove 就是这个形状, 实测会被误丢)。
-	// 2. 只在 submitTotal == 0 时才看这条证据。带着能点提交按钮的表单 (包括
-	//    "Save + 灰着的 Delete"、"Save + type=button 的 Delete") 行为与加这一条之前逐字一致 ——
-	//    那类表单按默认值提交走的是 Save, 已经由 submit() 不并入删除类按钮的名字保证了。
+	// 1. Only non-GET forms are looked at. A GET form submitted with its default values cannot delete
+	//    anything (and the whole crawler only follows GET), while "remove/clear in the button text" is
+	//    extremely common on search forms -- `<button type=button>Remove filter</button>` removes a
+	//    filter condition, not data. Without this restriction a whole swathe of normal search boxes
+	//    would be dropped (only-type-button-remove in the existing guard TestBenignFormsKept is exactly
+	//    this shape, and it was measured being dropped by mistake).
+	// 2. This evidence is only looked at when submitTotal == 0. Forms carrying a clickable submit button
+	//    (including "Save + a greyed-out Delete" and "Save + a type=button Delete") behave word for word
+	//    as they did before this rule was added -- such a form submitted with its default values goes
+	//    through Save, which is already guaranteed by submit() not merging in the name of a destructive
+	//    button.
 	if f.Method != "GET" && f.submitTotal == 0 && f.deadDestructive {
 		return true
 	}
 	return f.submitTotal > 0 && f.submitBenign == 0
 }
 
-// deadClickLabel 取一个"看着能点、但不是提交控件"的元素的文字 (<a>、role=button 的 div/span)。
-// 不是这两类就返回空串。
+// deadClickLabel takes the text of an element that "looks clickable but is not a submit control" (<a>,
+// or a div/span with role=button).
+// Anything outside those two kinds returns an empty string.
 //
-// title / aria-label 只在没有可见文字时才看, 口径同 submitLabel: 它们常是一句话的提示,
-// 夹带一个删除类词不说明这个东西会删数据; 图标按钮 (没有文字) 才靠它们认出来。
+// title / aria-label are consulted only when there is no visible text, the same rule as submitLabel:
+// they are often a sentence-long hint, and carrying a destructive word along does not mean this thing
+// will delete data; only an icon button (with no text) relies on them to be recognised.
 func deadClickLabel(x *html.Node) string {
 	tag := strings.ToLower(x.Data)
 	if tag != "a" {
@@ -345,16 +397,18 @@ func deadClickLabel(x *html.Node) string {
 	return ""
 }
 
-// formIsDialog 判断表单是不是 method=dialog: 它只是关弹窗, 浏览器不会发任何请求。
+// formIsDialog decides whether a form is method=dialog: it only closes the dialog, and the browser sends
+// no request at all.
 func formIsDialog(n *html.Node) bool {
 	v, ok := attr(n, "method")
 	return ok && strings.EqualFold(strings.TrimSpace(v), "dialog")
 }
 
-// extractForm 把一个 <form> 节点登记进页面信息: 弹窗表单不登记, 破坏性表单丢掉并计数,
-// 其余的连同 formaction 变体一起登记。
+// extractForm registers a <form> node into the page info: a dialog form is not registered, a destructive
+// form is dropped and counted, and the rest are registered together with their formaction variants.
 //
-// 丢弃发生在这里, 不在抓取器后面: 变体也一并不生成, pointsFromForm 照旧原样。
+// The dropping happens here, not later in the crawler: the variants are not generated either, and
+// pointsFromForm stays exactly as it was.
 func extractForm(info *PageInfo, docURL, base *url.URL, n *html.Node, own *formOwn) {
 	if formIsDialog(n) {
 		return
@@ -365,8 +419,8 @@ func extractForm(info *PageInfo, docURL, base *url.URL, n *html.Node, own *formO
 		return
 	}
 	info.Forms = append(info.Forms, f)
-	// 带 formaction 的提交按钮会顶掉表单自己的 action。
-	// 同一组字段能打到好几个接口, 只认 form.action 就只看到其中一个。
+	// A submit button carrying formaction overrides the form's own action.
+	// One set of fields can hit several endpoints; recognising only form.action sees just one of them.
 	for _, ov := range formOverrides(base, n, own) {
 		info.Forms = append(info.Forms, applyOverride(f, ov))
 	}

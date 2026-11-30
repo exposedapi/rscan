@@ -6,12 +6,15 @@ import (
 	"testing"
 )
 
-// 这组测试守的是"表单按默认值提交就是删除类操作 → 不登记"。
+// This group of tests guards "submitting the form with its default values is a destructive action ->
+// do not register it".
 //
-// 破坏性端点的禁令原来只看 action 的地址; 表单自己的默认字段 (_method=delete、action=remove_all)
-// 和唯一的提交按钮 (Sign out / 删除) 不在其内, 登录态扫描下会发出带合法令牌的真实删除。
-// 失败的方向写在用例名里: Dropped 是有意不再探测的 (损失只限于"唯一能点的就是删除"的表单),
-// Kept 是必须原样保留的 (覆盖面一个都不能少)。
+// The ban on destructive endpoints originally looked only at the action URL; a form's own default fields
+// (_method=delete, action=remove_all) and a sole submit button (Sign out / Delete) were not covered by
+// it, and under a logged-in scan they would send a real deletion carrying a valid token.
+// The direction of a failure is written into the case names: Dropped is what is deliberately no longer
+// probed (the loss is limited to forms where "the only thing you can click is Delete"), and Kept is what
+// must be preserved exactly as it is (not one bit of coverage may be lost).
 
 func guardForms(t *testing.T, body string) *PageInfo {
 	t.Helper()
@@ -48,12 +51,13 @@ func TestDestructiveFormsDropped(t *testing.T) {
 	for name, body := range cases {
 		info := guardForms(t, body)
 		if len(info.Forms) != 0 {
-			t.Errorf("%s: 按默认值提交就是删除类操作, 不该登记, 实际 %v", name, formActions(info))
+			t.Errorf("%s: submitting with the default values is a destructive action, it should not be registered, got %v", name, formActions(info))
 		}
 	}
 }
 
-// 对照: 这些必须原样保留。尤其是"词只是子串"的 (dropdown / banner) 和"不提交"的 (type=button / reset)。
+// control: these must be preserved exactly as they are. Especially the ones where "the word is only a
+// substring" (dropdown / banner) and the ones that "do not submit" (type=button / reset).
 func TestBenignFormsKept(t *testing.T) {
 	cases := map[string]string{
 		"search":                    `<form action="/search"><input name=q><button>Search</button></form>`,
@@ -77,21 +81,22 @@ func TestBenignFormsKept(t *testing.T) {
 	for name, body := range cases {
 		info := guardForms(t, body)
 		if len(info.Forms) != 1 {
-			t.Errorf("%s: 正常表单必须保留, 实际 %v", name, formActions(info))
+			t.Errorf("%s: a normal form must be kept, got %v", name, formActions(info))
 		}
 	}
 }
 
-// Save + Delete 两个具名按钮: 浏览器只带被点的那个。以前同名字段取最后一个, 发出去的是 delete。
+// The two named buttons Save + Delete: the browser carries only the one that was clicked. Previously a
+// same-named field took the last one, so what was sent was delete.
 func TestSaveDeleteSameNamedButtonsKeepSave(t *testing.T) {
 	info := guardForms(t, `<form method=post action="/e"><input name=title value=t>
 		<button name=action value=save>Save</button><button name=action value=delete>Delete</button></form>`)
 	if len(info.Forms) != 1 {
-		t.Fatalf("应保留这个表单, 实际 %v", formActions(info))
+		t.Fatalf("this form should be kept, got %v", formActions(info))
 	}
 	f := info.Forms[0]
 	if f.Fields["action"] != "save" {
-		t.Errorf("同名按钮应取正常的 save, 实际 %q", f.Fields["action"])
+		t.Errorf("same-named buttons should take the normal save, got %q", f.Fields["action"])
 	}
 	n := 0
 	for _, name := range f.Order {
@@ -100,56 +105,60 @@ func TestSaveDeleteSameNamedButtonsKeepSave(t *testing.T) {
 		}
 	}
 	if n != 1 {
-		t.Errorf("提交按钮只该留一个字段, 实际顺序 %v", f.Order)
+		t.Errorf("the submit buttons should leave only one field, got order %v", f.Order)
 	}
 }
 
-// 名字不同的 Save / Delete: 删除按钮的名字绝不能并进默认字段 (以前两个都带上, 请求里同时有 delete=Delete)。
+// Save / Delete with different names: the name of the delete button must never be merged into the
+// default fields (previously both were carried, so the request had delete=Delete in it as well).
 func TestDeleteNamedButtonNotMergedIntoDefaults(t *testing.T) {
 	info := guardForms(t, `<form method=post action="/e"><input name=title value=t>
 		<button name=save value=Save>Save</button><button name=delete value=Delete>Delete</button>
 		<input type=submit name=btnRemove value="Remove"></form>`)
 	if len(info.Forms) != 1 {
-		t.Fatalf("应保留这个表单, 实际 %v", formActions(info))
+		t.Fatalf("this form should be kept, got %v", formActions(info))
 	}
 	f := info.Forms[0]
 	for _, bad := range []string{"delete", "btnRemove"} {
 		if _, has := f.Fields[bad]; has {
-			t.Errorf("删除类按钮 %s 的名字不该进默认字段: %v", bad, f.Order)
+			t.Errorf("the name of destructive button %s should not go into the default fields: %v", bad, f.Order)
 		}
 	}
 	if f.Fields["save"] != "Save" || f.Fields["title"] != "t" {
-		t.Errorf("正常字段丢了: %v", f.Fields)
+		t.Errorf("a normal field was lost: %v", f.Fields)
 	}
 }
 
-// 对照: 两个名字不同的正常按钮, 名字都留着 (每个都是服务端会读的参数名, 不能让探测面变小)。
+// control: two normal buttons with different names, both names are kept (each is a parameter name the
+// server will read, and the probing surface must not shrink).
 func TestDistinctBenignNamedSubmitsBothKept(t *testing.T) {
 	info := guardForms(t, `<form action="/s"><input name=q>
 		<button name=search value=1>Search</button><button name=export value=1>Export</button></form>`)
 	if len(info.Forms) != 1 {
-		t.Fatalf("实际 %v", formActions(info))
+		t.Fatalf("got %v", formActions(info))
 	}
 	f := info.Forms[0]
 	if _, a := f.Fields["search"]; !a {
-		t.Errorf("search 丢了: %v", f.Order)
+		t.Errorf("search was lost: %v", f.Order)
 	}
 	if _, a := f.Fields["export"]; !a {
-		t.Errorf("export 丢了: %v", f.Order)
+		t.Errorf("export was lost: %v", f.Order)
 	}
 }
 
-// 同名的两个正常按钮: 取第一个 (以前取最后一个)。只是对齐浏览器"一次只带一个", 不影响登记的名字。
+// Two normal buttons with the same name: the first one is taken (previously the last one). This only
+// aligns with the browser "carrying one at a time" and does not affect the names that are registered.
 func TestSameNamedBenignSubmitsFirstWins(t *testing.T) {
 	info := guardForms(t, `<form method=post action="/e"><input name=t>
 		<button name=do value=preview>Preview</button><button name=do value=publish>Publish</button></form>`)
 	if len(info.Forms) != 1 || info.Forms[0].Fields["do"] != "preview" {
-		t.Errorf("同名正常按钮应取第一个, 实际 %v", info.Forms)
+		t.Errorf("same-named normal buttons should take the first one, got %v", info.Forms)
 	}
 }
 
-// formaction 变体: 按钮标签是删除类的, 它打的是删除接口 (地址里碰巧没有危险词), 不产生变体;
-// 正常按钮的 formaction 变体照旧。
+// formaction variants: when the button label is destructive it is hitting a delete endpoint (the URL
+// happens to carry no dangerous word), so no variant is produced; the formaction variants of normal
+// buttons are unchanged.
 func TestDestructiveLabelFormactionVariantSkipped(t *testing.T) {
 	info := guardForms(t, `<form method=post action="/posts/5">
 		<input name=title value=t>
@@ -160,26 +169,27 @@ func TestDestructiveLabelFormactionVariantSkipped(t *testing.T) {
 	</form>`)
 	got := strings.Join(formActions(info), " | ")
 	if !hasForm(info, "POST https://ex.com/posts/5") || !hasForm(info, "GET https://ex.com/posts/5/preview") && !hasForm(info, "POST https://ex.com/posts/5/preview") {
-		t.Errorf("正常表单和正常变体必须保留, 实际 %s", got)
+		t.Errorf("the normal form and the normal variant must be kept, got %s", got)
 	}
 	if strings.Contains(got, "/x1") || strings.Contains(got, "/x2") {
-		t.Errorf("删除类按钮的 formaction 不该产生变体, 实际 %s", got)
+		t.Errorf("the formaction of a destructive button should not produce a variant, got %s", got)
 	}
 }
 
-// 整个表单被丢弃时, 它的 formaction 变体也不生成。
+// When the whole form is dropped, its formaction variants are not generated either.
 func TestDroppedFormHasNoVariants(t *testing.T) {
 	info := guardForms(t, `<form method=post action="/posts/5">
 		<input type=hidden name=_method value=delete>
 		<button formaction="/posts/5/other">Go</button>
 	</form>`)
 	if len(info.Forms) != 0 {
-		t.Errorf("被丢弃的表单不该留下任何变体, 实际 %v", formActions(info))
+		t.Errorf("a dropped form should not leave any variant behind, got %v", formActions(info))
 	}
 }
 
-// 单选组取 checked 的那个; 没人选中和改动前一样取最后一个 (见 formfix_test.go);
-// 复选框未选中的也照旧登记名字 (探测面不缩小)。
+// A radio group takes the one that is checked; when none is selected the last one is taken, as before
+// the change (see formfix_test.go);
+// an unchecked checkbox still has its name registered as before (the probing surface does not shrink).
 func TestChoiceDefaults(t *testing.T) {
 	info := guardForms(t, `<form action="/s">
 		<input type=radio name=sort value=a><input type=radio name=sort value=b checked><input type=radio name=sort value=c>
@@ -191,12 +201,13 @@ func TestChoiceDefaults(t *testing.T) {
 	want := map[string]string{"sort": "b", "size": "m", "opt": "1", "flag": "1"}
 	for k, v := range want {
 		if f.Fields[k] != v {
-			t.Errorf("%s 应为 %q, 实际 %q (字段 %v)", k, v, f.Fields[k], f.Fields)
+			t.Errorf("%s should be %q, got %q (fields %v)", k, v, f.Fields[k], f.Fields)
 		}
 	}
 }
 
-// type=button / reset / file 不提交, 名字不登记; disabled 的普通字段照旧登记 (页面脚本常在提交前启用它们)。
+// type=button / reset / file do not submit, so their names are not registered; a disabled ordinary field
+// is still registered as before (page scripts often enable them just before submitting).
 func TestNonSubmittedControlsSkippedDisabledFieldsKept(t *testing.T) {
 	info := guardForms(t, `<form method=post action="/s">
 		<input type=button name=b1 value=x><input type=reset name=r1><input type=file name=up>
@@ -206,12 +217,12 @@ func TestNonSubmittedControlsSkippedDisabledFieldsKept(t *testing.T) {
 	f := info.Forms[0]
 	for _, bad := range []string{"b1", "r1", "up", "b2"} {
 		if _, has := f.Fields[bad]; has {
-			t.Errorf("%s 不提交, 不该登记: %v", bad, f.Order)
+			t.Errorf("%s does not submit, it should not be registered: %v", bad, f.Order)
 		}
 	}
 	for _, good := range []string{"ro", "dis", "q"} {
 		if _, has := f.Fields[good]; !has {
-			t.Errorf("%s 应登记 (只读 / 禁用的字段名仍是服务端参数): %v", good, f.Order)
+			t.Errorf("%s should be registered (a read-only / disabled field name is still a server parameter): %v", good, f.Order)
 		}
 	}
 }

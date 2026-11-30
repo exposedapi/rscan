@@ -8,9 +8,10 @@ import (
 	"testing"
 )
 
-// 提取阶段的两种降级 (危险表单被丢弃、超深嵌套页改用后备树读取) 要进"为什么没抓/少了"的账:
-// 否则使用者看到的只是"这页的表单比预期少", 不知道是扫描器有意丢掉的。
-// 这里只验证接线: 计数从 PageInfo 到账本; 抓取结果本身不受影响。
+// The two degradations in the extraction stage (a dangerous form being dropped, an extremely deeply nested page falling back to
+// the fallback tree) have to go into the "why it was not fetched / why there is less" ledger:
+// otherwise all the user sees is "this page has fewer forms than expected", with no idea the scanner dropped them on purpose.
+// Only the wiring is verified here: the counts travel from PageInfo to the ledger; the crawl result itself is unaffected.
 func TestLedgerCountsDroppedFormsAndFallbackParses(t *testing.T) {
 	deep := strings.Repeat("<div>", 600) + `<a href="/deep-link">x</a>` + strings.Repeat("</div>", 600)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -37,16 +38,17 @@ func TestLedgerCountsDroppedFormsAndFallbackParses(t *testing.T) {
 	c := ldRun(t, srv.URL+"/", nil)
 	d := c.Diagnostics(nil)
 	if d == nil || d.Render == nil {
-		t.Fatalf("账本里应当有提取阶段的记录, 实际 %+v", d)
+		t.Fatalf("the ledger should hold the extraction-stage record, got %+v", d)
 	}
 	if d.Render.DroppedForms != 1 {
-		t.Errorf("被丢弃的危险表单数 = %d, 想要 1 (Rails 删除表单)", d.Render.DroppedForms)
+		t.Errorf("dropped dangerous forms = %d, want 1 (the Rails delete form)", d.Render.DroppedForms)
 	}
 	if d.Render.FallbackParses != 1 {
-		t.Errorf("改用后备树读取的页数 = %d, 想要 1 (/deep 嵌套 600 层)", d.Render.FallbackParses)
+		t.Errorf("pages that fell back to the fallback tree = %d, want 1 (/deep nested 600 levels deep)", d.Render.FallbackParses)
 	}
 
-	// 对照: 计数只是记账, 站点上真有的东西照抓 (搜索表单的点在, 超深页里的链接被读出)。
+	// control: the counts are only bookkeeping, what really is on the site is still fetched (the search form's point is there,
+	// and the link in the extremely deep page is read out).
 	foundSearch := false
 	for _, p := range c.Points() {
 		if strings.Contains(p.Base.URL, "/search") {
@@ -54,7 +56,7 @@ func TestLedgerCountsDroppedFormsAndFallbackParses(t *testing.T) {
 		}
 	}
 	if !foundSearch {
-		t.Error("无害的搜索表单应当照常登记为注入点")
+		t.Error("the harmless search form should still be registered as an injection point")
 	}
 	deepLinkSeen := false
 	for _, p := range c.Pages() {
@@ -63,6 +65,6 @@ func TestLedgerCountsDroppedFormsAndFallbackParses(t *testing.T) {
 		}
 	}
 	if !deepLinkSeen {
-		t.Error("超深嵌套页里的链接应当被后备树读出并抓取")
+		t.Error("the link in the extremely deeply nested page should be read out by the fallback tree and fetched")
 	}
 }

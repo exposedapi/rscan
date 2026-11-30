@@ -10,28 +10,34 @@ import (
 	"github.com/r1s1226/rscan/internal/model"
 )
 
-// 批量试探时单次请求携带的候选参数个数。
+// How many candidate parameters one request carries during batch discovery.
 //
-// 不能太大: 往 URL 里一次塞十几个陌生参数容易被 WAF 判成扫描行为。
-// 也不能太小, 否则请求数会成倍上涨。八个是实测下来比较稳的折中。
+// It must not be too large: stuffing a dozen-odd unknown parameters into a URL at once is easily
+// judged to be scanning behaviour by a WAF.
+// It must not be too small either, or the request count multiplies. Eight is the compromise that
+// proved reasonably stable in practice.
 const paramBatchSize = 8
 
-// 单个端点最多试探的候选参数数量。
+// The maximum number of candidate parameters probed on a single endpoint.
 const maxParamsPerEndpoint = 120
 
-// ParamDiscovery 对已知端点批量试探候选参数, 找出那些确实会回显的。
+// ParamDiscovery probes candidate parameters on known endpoints in batches and finds the ones that
+// really do reflect.
 //
-// 为什么需要这一步: 爬虫只能发现"页面上写出来的"参数, 而很多参数既不在链接里
-// 也不在表单里, 只在前端脚本拼 URL 时出现。真实案例里那个漏洞参数就是如此 ——
-// bundle 里只有 "&ark=/ark:/" 这一处痕迹, 站点上没有任何一个链接带着它。
-// 挖出名字还不够, 还得确认它在具体端点上有没有回显, 否则会凭空造出大量
-// 根本不存在的注入点。
+// Why this step is needed: the crawler can only discover the parameters "written out on the page",
+// while many parameters are in neither a link nor a form, they appear only where a front-end script
+// assembles a URL. That is exactly how it was for the vulnerable parameter in the real case --
+// the bundle held the single trace "&ark=/ark:/", and not one link on the site carried it.
+// Mining the name out is still not enough, it also has to be confirmed whether it reflects on a
+// concrete endpoint, otherwise a great many injection points that do not exist at all are invented
+// out of thin air.
 type ParamDiscovery struct {
 	Endpoint *model.Request
 	Found    []string
 }
 
-// DiscoverParams 对一批端点做参数试探, 返回新发现的注入点。
+// DiscoverParams runs param discovery on a batch of endpoints and returns the newly found injection
+// points.
 func (s *Scanner) DiscoverParams(ctx context.Context, endpoints []*model.Request, candidates []string) []*model.InjectionPoint {
 	if len(candidates) == 0 || len(endpoints) == 0 {
 		return nil
@@ -79,7 +85,7 @@ func (s *Scanner) DiscoverParams(ctx context.Context, endpoints []*model.Request
 	return out
 }
 
-// discoverOne 对单个端点分批试探候选参数。
+// discoverOne probes the candidate parameters on a single endpoint in batches.
 func (s *Scanner) discoverOne(ctx context.Context, ep *model.Request, candidates []string) []string {
 	known := map[string]bool{}
 	for k := range ep.Params {
@@ -120,7 +126,7 @@ func (s *Scanner) discoverOne(ctx context.Context, ep *model.Request, candidates
 			continue
 		}
 		if resp.RateLimited {
-			s.noteAuxInconclusive(req.URL) // 这一批候选参数没有结论, 不是"整批都没回显"
+			s.noteAuxInconclusive(req.URL) // this batch of candidate parameters has no verdict, it is not "the whole batch did not reflect"
 		}
 		if resp.Blocked {
 			s.noteBlocked(req.URL)
@@ -131,7 +137,7 @@ func (s *Scanner) discoverOne(ctx context.Context, ep *model.Request, candidates
 		}
 		body := resp.Text()
 		if !strings.Contains(body, prefix) {
-			continue // 整批都没回显, 省去逐个比对
+			continue // the whole batch did not reflect, which saves comparing one by one
 		}
 		for name, m := range marks {
 			if strings.Contains(body, m) {
@@ -142,7 +148,7 @@ func (s *Scanner) discoverOne(ctx context.Context, ep *model.Request, candidates
 	return found
 }
 
-// taintLetters 生成纯字母后缀, 保证标记整体只含字母数字。
+// taintLetters produces a letters-only suffix, which keeps the mark as a whole alphanumeric.
 func taintLetters(i int) string {
 	const letters = "abcdefghijklmnopqrstuvwxyz"
 	if i < len(letters) {
@@ -151,14 +157,15 @@ func taintLetters(i int) string {
 	return string(letters[i/len(letters)%len(letters)]) + string(letters[i%len(letters)])
 }
 
-// maxEndpointsForFuzz 限制参与参数试探的端点数量。
-// 试探的请求量是 端点数 乘以 批次数, 不设上限会迅速吃光请求预算。
+// maxEndpointsForFuzz limits how many endpoints take part in param discovery.
+// The request volume of discovery is the endpoint count times the batch count; with no cap it eats
+// up the request budget fast.
 const maxEndpointsForFuzz = 30
 
-// EndpointsForFuzz 从抓取结果里整理出去重后的端点。
+// EndpointsForFuzz collects the deduplicated endpoints out of the crawl results.
 //
-// 只保留无请求体的 GET 端点: 往 POST 接口上试探陌生参数, 既容易破坏业务数据,
-// 回显判断也不可靠。
+// Only GET endpoints with no request body are kept: probing unknown parameters against a POST
+// endpoint both easily destroys business data and makes the reflection verdict unreliable.
 func EndpointsForFuzz(pages []string, points []*model.InjectionPoint) []*model.Request {
 	seen := map[string]bool{}
 	var out []*model.Request
@@ -189,10 +196,12 @@ func EndpointsForFuzz(pages []string, points []*model.InjectionPoint) []*model.R
 	return out
 }
 
-// ParamPool 汇总全站已知的参数名, 作为试探的候选集。
+// ParamPool gathers the parameter names known across the whole site as the candidate set for
+// discovery.
 //
-// 先放前端脚本挖出来的, 再放页面上已经出现过的。脚本里的名字更有价值:
-// 页面上出现过的参数, 爬虫本来就已经把它们变成注入点了, 不需要再试探一遍。
+// The ones mined out of the front-end scripts go first, then the ones that have already appeared on
+// a page. The names in the scripts are worth more: the parameters that appeared on a page have
+// already been turned into injection points by the crawler, there is no need to probe them again.
 func ParamPool(jsParams map[string][]string, points []*model.InjectionPoint, limit int) []string {
 	seen := map[string]bool{}
 	var out []string

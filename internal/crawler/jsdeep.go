@@ -12,18 +12,18 @@ import (
 
 // ---------- source map ----------
 
-// sourceMapRe 匹配打包产物末尾的 source map 声明。
+// sourceMapRe matches the source map declaration at the end of a bundle.
 //
-// 两种写法都要认: //# 是现行标准, //@ 是旧版 Chrome 和老工具链留下的。
+// Both spellings have to be recognised: //# is the current standard, //@ is what older Chrome and old toolchains left behind.
 var sourceMapRe = regexp.MustCompile(`[#@]\s*sourceMappingURL\s*=\s*([^\s'"*;]{1,512})`)
 
-// SourceMapURL 取出脚本声明的 source map 地址, 没有则返回空串。
+// SourceMapURL takes out the source map URL the script declares, or returns an empty string if there is none.
 //
-// 内联的 data: URI 直接忽略 —— 它的内容已经在手里这份脚本文本中,
-// 再当成地址去请求一遍没有意义。
+// An inline data: URI is ignored outright -- its content is already in this copy of the script text we hold,
+// and requesting it again as a URL would be pointless.
 func SourceMapURL(js string) string {
-	// 只看尾部: 声明按规范写在文件末尾, 而在几 MB 的 bundle 全文上跑正则
-	// 又慢又容易撞上代码里的字符串常量。
+	// Only look at the tail: by the spec the declaration is written at the end of the file, while running the regex
+	// over the whole text of a bundle of several MB is both slow and liable to run into string constants in the code.
 	tail := js
 	if len(tail) > 4096 {
 		tail = tail[len(tail)-4096:]
@@ -39,21 +39,22 @@ func SourceMapURL(js string) string {
 	return u
 }
 
-// sourceMap 是 source map 文件里我们关心的那两个字段。
+// sourceMap is the two fields in a source map file that we care about.
 type sourceMap struct {
 	Sources        []string `json:"sources"`
 	SourcesContent []string `json:"sourcesContent"`
 }
 
-// MineSourceMap 从 source map 里取出打包前的原始源码和源文件路径。
+// MineSourceMap takes the original pre-bundle source code and the source file paths out of a source map.
 //
-// 这是挖掘收益最高的一步。打包压缩后的产物里变量名全被改成单字母,
-// 路由表和接口常量混在一坨里, 正则能认出来的只是一部分; 而 sourcesContent
-// 装的是压缩前的原文 —— 参数名、路由定义、接口常量全部以人写的形式摆在那里,
-// 拿它去跑现有的挖掘逻辑, 结果比在压缩产物上跑干净得多。
+// This is the step with the highest yield of all. In the bundled and minified artifact every variable name has been
+// changed into a single letter, the route table and the API constants are mixed into one lump, and what the regexes
+// can recognise is only a part of it; sourcesContent, on the other hand, holds the text as it was before minification
+// -- parameter names, route definitions and API constants all sit there in the form a human wrote them, and running
+// the existing mining logic over that gives a far cleaner result than running it over the minified artifact.
 //
-// sources 里的文件路径本身也有用: src/views/admin/UserList.vue 这种路径
-// 直接说明了应用有哪些模块, 是判断还有什么没爬到的线索。
+// The file paths in sources are useful in themselves: a path like src/views/admin/UserList.vue says outright which
+// modules the application has, and is a clue for judging what else was not crawled.
 func MineSourceMap(body []byte) (sources []string, content string) {
 	var sm sourceMap
 	if err := json.Unmarshal(body, &sm); err != nil {
@@ -65,37 +66,39 @@ func MineSourceMap(body []byte) (sources []string, content string) {
 			continue
 		}
 		b.WriteString(c)
-		// 各文件之间插一个换行, 免得前一个文件的末尾和后一个的开头
-		// 粘成一个正则能匹配上的假串。
+		// Insert one newline between the files, so that the end of the previous file and the start of the next one
+		// do not stick together into a fake string that a regex could match.
 		b.WriteByte('\n')
 	}
 	return sm.Sources, b.String()
 }
 
-// ---------- 前端路由表 ----------
+// ---------- front-end route table ----------
 
-// routePathRe 匹配路由配置里的 path 字段。
+// routePathRe matches the path field in a route configuration.
 //
-// React Router、Vue Router、Angular Router 的配置写法不同, 但都收敛到
-// path: "..." 这一个形式上, 所以一条规则能覆盖三家。
+// React Router, Vue Router and Angular Router are configured differently, but they all converge on the single form
+// path: "...", so one rule covers all three.
 var routePathRe = regexp.MustCompile(`\bpath\s*:\s*["'` + "`" + `](/[^"'` + "`" + `\n]{0,160})["'` + "`" + `]`)
 
-// routeElemRe 匹配 JSX 里直接写在组件上的路由。
+// routeElemRe matches routes written directly on a component in JSX.
 var routeElemRe = regexp.MustCompile(`<Route[^>]{0,200}?\bpath\s*=\s*["'{]{1,2}(/[^"'}\n]{0,160})["'}]`)
 
-// routeParamRe 匹配路由里的占位段: :id、:slug? 这一类。
+// routeParamRe matches the placeholder segments in a route: :id, :slug? and the like.
 var routeParamRe = regexp.MustCompile(`:[A-Za-z_][A-Za-z0-9_]{0,40}\??`)
 
 const maxRoutesPerScript = 80
 
-// MineRoutes 从脚本里读出前端路由表, 并把占位段填成可以直接请求的具体路径。
+// MineRoutes reads the front-end route table out of a script and fills the placeholder segments in so the paths can
+// be requested directly.
 //
-// 单页应用的路由是路由器在浏览器里接管的, 页面上根本没有对应的 a 标签,
-// 靠爬链接永远到不了。但路由表就明写在打包产物里 —— 读它不是猜,
-// 是应用自己声明了"我有这些入口"。
+// A single-page application's routes are taken over by the router inside the browser, there is no corresponding <a>
+// tag on the page at all, and crawling links will never reach them. But the route table is written out plainly in the
+// bundle -- reading it is not guessing, it is the application declaring for itself "these are the entry points I have".
 //
-// 占位段要填成具体值才能请求。填 1 而不是随机串: 数字型 ID 最常见,
-// 而且真实存在的概率更高, 拿到的才是真实页面而不是错误页。
+// Placeholder segments have to be filled with concrete values to be requestable. Fill in 1 rather than a random
+// string: numeric IDs are the most common, and the odds of one really existing are higher, so what comes back is a
+// real page rather than an error page.
 func MineRoutes(js string) []string {
 	seen := map[string]bool{}
 	var out []string
@@ -119,13 +122,13 @@ func MineRoutes(js string) []string {
 	return out
 }
 
-// normalizeRoute 把一条路由定义变成可以直接请求的路径。
+// normalizeRoute turns one route definition into a path that can be requested directly.
 func normalizeRoute(raw string) string {
 	p := strings.TrimSpace(raw)
 	if p == "" || p == "/" || !strings.HasPrefix(p, "/") {
 		return ""
 	}
-	// 通配和可选段没有对应的真实页面, 填进去只会拿到错误页。
+	// Wildcard and optional segments have no corresponding real page, filling them in only gets an error page.
 	if strings.Contains(p, "(") || strings.Contains(p, "[") {
 		return ""
 	}
@@ -141,27 +144,29 @@ func normalizeRoute(raw string) string {
 	return p
 }
 
-// ---------- 惰性加载的分包 ----------
+// ---------- lazily loaded chunks ----------
 
-// chunkRe 匹配脚本里引用的其他脚本文件名。
+// chunkRe matches the file names of other scripts referenced in a script.
 var chunkRe = regexp.MustCompile(`["'` + "`" + `]([A-Za-z0-9_./\-]{1,200}\.js)(?:\?[^"'` + "`" + `]{0,80})?["'` + "`" + `]`)
 
 const maxChunksPerScript = 40
 
-// MineChunkURLs 从脚本里读出它会惰性加载的其他脚本。
+// MineChunkURLs reads out of a script the other scripts it will load lazily.
 //
-// 单页应用把绝大部分代码切成了按需加载的分包, 首页只加载入口那一个。
-// 剩下的分包里装着其余全部路由和接口调用 —— 不把它们取回来,
-// 相当于只看了应用的一个角。分包文件名就写在入口脚本里, 照着读就行。
+// A single-page application has cut the great majority of its code into chunks loaded on demand, and the home page
+// loads only the entry one. The remaining chunks hold all the other routes and API calls -- not fetching them back
+// amounts to having looked at only one corner of the application. The chunk file names are written right there in the
+// entry script, so just read them off.
 //
-// 相对路径按脚本自己所在的目录解析, 而不是按页面地址。打包产物里写的
-// "js/chunk-abc.js" 指的是 /static/js/chunk-abc.js, 按页面解析会算成
-// /js/chunk-abc.js, 全部取不到。
+// Relative paths are resolved against the directory the script itself sits in, rather than against the page URL. The
+// "js/chunk-abc.js" written in the bundle means /static/js/chunk-abc.js; resolving against the page would work out to
+// /js/chunk-abc.js, and none of them would be fetched.
 //
-// 两类必然 404 的假地址在这里就挡掉, 不让它们去占深挖名额 (每个名额都是一次真请求):
-// 一是文件名以点开头的 (CRA 运行时里单独写着的 ".chunk.js" 后缀片段),
-// 二是 webpack 运行时里相对 publicPath 写的 "static/chunks/x.js"
-// (见 webpackPublicPath), 按脚本目录解析会把目录叠一层。
+// Two kinds of fake URL that are certain to 404 are blocked right here, so they do not take up deep-mining slots
+// (every slot is one real request):
+// one is the ones whose file name starts with a dot (the ".chunk.js" suffix fragment written on its own in the CRA
+// runtime), the other is the "static/chunks/x.js" written relative to publicPath in the webpack runtime
+// (see webpackPublicPath), which resolving against the script directory would give an extra directory level.
 func MineChunkURLs(js string, scriptURL *url.URL) []string {
 	if scriptURL == nil {
 		return nil
@@ -181,12 +186,12 @@ func MineChunkURLs(js string, scriptURL *url.URL) []string {
 			break
 		}
 		name := m[1]
-		// 自引用没有意义, source map 也不是脚本。
+		// A self-reference is pointless, and a source map is not a script either.
 		if strings.HasSuffix(name, ".min.js.map") || name == "" {
 			continue
 		}
-		// 文件名以点开头的不是分包, 是拼接文件名时的后缀片段。
-		// 只看最后一段: 目录名以点开头 (.well-known/app.js) 是正常的。
+		// A file name starting with a dot is not a chunk, it is the suffix fragment used when concatenating a file name.
+		// Only look at the last segment: a directory name starting with a dot (.well-known/app.js) is normal.
 		if base := name[strings.LastIndexByte(name, '/')+1:]; base == "" || base[0] == '.' {
 			continue
 		}
@@ -194,8 +199,8 @@ func MineChunkURLs(js string, scriptURL *url.URL) []string {
 		if err != nil {
 			continue
 		}
-		// 带目录的裸写法 (static/chunks/x.js) 相对 publicPath, 不是相对脚本;
-		// ./ ../ / 开头的写法不受 publicPath 影响, 走原来的解析。
+		// A bare form with a directory in it (static/chunks/x.js) is relative to publicPath, not to the script;
+		// the forms starting with ./ ../ / are unaffected by publicPath and go through the original resolution.
 		root := &dir
 		if pubDir != nil && strings.Contains(name, "/") &&
 			!strings.HasPrefix(name, "./") && !strings.HasPrefix(name, "../") && !strings.HasPrefix(name, "/") {
@@ -214,37 +219,40 @@ func MineChunkURLs(js string, scriptURL *url.URL) []string {
 	return out
 }
 
-// publicPathNeedles 是 webpack 运行时里给 publicPath 赋值的几种写法的开头:
-// __webpack_require__.p = "/_next/" (未压缩), f.p="/_next/" (压缩之后属性名还是 .p),
-// 各有双引号和单引号两种。
+// publicPathNeedles is the start of the few ways the webpack runtime assigns publicPath:
+// __webpack_require__.p = "/_next/" (unminified), f.p="/_next/" (after minification the property name is still .p),
+// each with a double-quoted and a single-quoted variant.
 //
-// 用固定字符串而不是正则去找: 这一步对每个含 "webpack" 字样的入口脚本都要跑,
-// 而它们多半是几 MB 的打包产物 —— 正则在这类文件上是每 MB 几十毫秒, 固定字符串搜索
-// 快一个数量级, 而运行时里就这几种写法。
+// Fixed strings are used to find it rather than a regex: this step has to run for every entry script containing the
+// word "webpack", and those are mostly bundles of several MB -- a regex on files of that kind costs tens of
+// milliseconds per MB, a fixed-string search is an order of magnitude faster, and the runtime has only these few forms.
 var publicPathNeedles = [...]string{`.p="`, `.p='`, `.p = "`, `.p = '`}
 
-// maxPublicPathCandidates 是最多看几个 ".p=" 赋值。真的运行时里这个赋值只有一处,
-// 多看几个是给同一个包里混进别的 ".p=" 留余地; 设上界是不让它在大文件上白扫。
+// maxPublicPathCandidates is how many ".p=" assignments to look at at most. In a real runtime there is only one such
+// assignment; looking at a few more leaves room for another ".p=" mixed into the same bundle, and setting an upper
+// bound keeps it from scanning a large file for nothing.
 const maxPublicPathCandidates = 8
 
-// maxPublicPathLen 是 publicPath 字面量的长度上限, 再长的不是路径。
+// maxPublicPathLen is the length cap for the publicPath literal, anything longer is not a path.
 const maxPublicPathLen = 200
 
-// isPublicPathByte 判断一个字节能不能出现在 publicPath 字面量里: 可见字符, 且不是引号。
+// isPublicPathByte decides whether a byte can appear in a publicPath literal: a visible character, and not a quote.
 func isPublicPathByte(c byte) bool { return c > ' ' && c < 0x7f && c != '"' && c != '\'' }
 
 func isIdentByte(c byte) bool {
 	return c == '_' || c == '$' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
 
-// publicPathHit 是脚本里一处 "标识符.p = 字符串字面量" 的赋值: 字面量的内容和 ".p=" 所在的位置。
+// publicPathHit is one "identifier.p = string literal" assignment in a script: the content of the literal and the
+// position the ".p=" sits at.
 type publicPathHit struct {
 	pos int
 	lit string
 }
 
-// publicPathHits 按出现先后取出脚本里 "标识符.p = 字符串字面量" 的赋值, 至多
-// maxPublicPathCandidates 个。字面量里不含引号和空白, 长度 1 到 maxPublicPathLen。
+// publicPathHits takes the "identifier.p = string literal" assignments out of a script in order of appearance, at most
+// maxPublicPathCandidates of them. The literal contains no quotes and no whitespace, and its length is 1 to
+// maxPublicPathLen.
 func publicPathHits(js string) []publicPathHit {
 	var hits []publicPathHit
 	for _, nd := range publicPathNeedles {
@@ -257,8 +265,8 @@ func publicPathHits(js string) []publicPathHit {
 			}
 			pos := from + i
 			from = pos + len(nd)
-			// 点前面得是标识符的最后一个字符 (f.p= 、__webpack_require__.p = ),
-			// 而不是 "x".p= 或行首的 .p= 这类不是属性赋值的东西。
+			// What is in front of the dot has to be the last character of an identifier (f.p= , __webpack_require__.p = ),
+			// not something that is not a property assignment, such as "x".p= or a .p= at the start of a line.
 			if pos == 0 || !isIdentByte(js[pos-1]) {
 				continue
 			}
@@ -280,7 +288,7 @@ func publicPathHits(js string) []publicPathHit {
 	return hits
 }
 
-// publicPathLiterals 只要字面量的内容, 按出现先后。
+// publicPathLiterals wants only the content of the literals, in order of appearance.
 func publicPathLiterals(js string) []string {
 	hits := publicPathHits(js)
 	out := make([]string, len(hits))
@@ -290,26 +298,27 @@ func publicPathLiterals(js string) []string {
 	return out
 }
 
-// webpackRuntimeMarkers 是 webpack 运行时自己留下的标识: 未压缩的运行时里到处是
-// __webpack_require__, 分包加载的运行时里有全局的 webpackChunk<名字> (webpack 5) 或
-// webpackJsonp (webpack 4), 脚本加载器 (webpack 5 的 __webpack_require__.l) 会按
-// data-webpack 属性找已经插入过的 <script>。压缩之后变量名都没了, 这几个字符串是留得下来的;
-// data-webpack 是给自定义了全局名 (output.chunkLoadingGlobal) 的构建留的一条路。
+// webpackRuntimeMarkers are the markers the webpack runtime leaves behind itself: an unminified runtime is full of
+// __webpack_require__, a chunk-loading runtime has a global webpackChunk<name> (webpack 5) or webpackJsonp
+// (webpack 4), and the script loader (webpack 5's __webpack_require__.l) looks for an already inserted <script> by the
+// data-webpack attribute. After minification the variable names are all gone, but these few strings are the ones that
+// survive; data-webpack is a path left open for builds that customised the global name (output.chunkLoadingGlobal).
 //
-// 光有 "webpack" 这个词不算数: 注释、库的文档字符串、别人的字符串常量里都会出现它,
-// 跟 ".p=" 挨得上的才是运行时。
+// Having the word "webpack" alone does not count: it turns up in comments, in a library's doc strings and in other
+// people's string constants; only the one that sits close to a ".p=" is the runtime.
 var webpackRuntimeMarkers = [...]string{"__webpack_require__", "webpackChunk", "webpackJsonp", "data-webpack"}
 
-// webpackMarkerWindow 是 ".p=" 赋值前后各看多少字节找运行时标识。
+// webpackMarkerWindow is how many bytes on each side of the ".p=" assignment to look at for a runtime marker.
 //
-// 实测真实的 Next.js 运行时 (压缩后) 里 f.p="/_next/" 到 self.webpackChunk_N_E 只隔约 0.7KB;
-// webpack 4 压缩后 o.p="/" 后面几百字节就是 window.webpackJsonp; 未压缩的写法里
-// __webpack_require__.p 自己就带着标识。取 8KB 是这些间距的十倍以上, 放得下运行时里
-// 夹着的 css 加载器等模块, 又远小于一个打包产物, 挡得住"文件别处提到过 webpack、
-// 而 .p= 是另一段无关代码"的情况。每个候选至多扫 16KB, 候选至多 maxPublicPathCandidates 个。
+// Measured on a real Next.js runtime (minified), f.p="/_next/" is only about 0.7KB away from self.webpackChunk_N_E;
+// after minification webpack 4 has window.webpackJsonp a few hundred bytes after o.p="/"; in the unminified form
+// __webpack_require__.p carries the marker itself. Taking 8KB is more than ten times those distances, which leaves
+// room for the modules wedged into the runtime such as the css loader, yet is far smaller than one bundle, enough to
+// guard against the case of "the file mentioned webpack somewhere else, and the .p= is another unrelated piece of
+// code". Each candidate is scanned over at most 16KB, and there are at most maxPublicPathCandidates candidates.
 const webpackMarkerWindow = 8 << 10
 
-// nearWebpackRuntime 判断 pos 附近有没有 webpack 运行时的标识。
+// nearWebpackRuntime decides whether there is a webpack runtime marker near pos.
 func nearWebpackRuntime(js string, pos int) bool {
 	seg := js[max(0, pos-webpackMarkerWindow):min(len(js), pos+webpackMarkerWindow)]
 	for _, m := range webpackRuntimeMarkers {
@@ -320,31 +329,35 @@ func nearWebpackRuntime(js string, pos int) bool {
 	return false
 }
 
-// webpackPublicPath 读出脚本自己声明的 webpack publicPath, 解析成绝对地址。
-// 读不到、或不敢确定时返回 nil, 调用方回到按脚本所在目录解析的原有行为。
+// webpackPublicPath reads out the webpack publicPath the script declares for itself and resolves it into an absolute URL.
+// When it cannot be read, or we dare not be sure, it returns nil and the caller goes back to the original behaviour of
+// resolving against the directory the script sits in.
 //
-// webpack 运行时里的分包文件名是相对 publicPath 写的:
-// Next.js 的 f.p="/_next/" 加上 "static/chunks/2974-xxxx.js"。而运行时脚本自己
-// 就躺在 /_next/static/chunks/ 下面, 按脚本目录解析会得到
-// /_next/static/chunks/static/chunks/2974-xxxx.js, 目录叠了一层, 必然 404。
+// The chunk file names in the webpack runtime are written relative to publicPath:
+// Next.js's f.p="/_next/" plus "static/chunks/2974-xxxx.js". But the runtime script itself lies under
+// /_next/static/chunks/, so resolving against the script directory would give
+// /_next/static/chunks/static/chunks/2974-xxxx.js, one directory level too many, which is certain to 404.
 //
-// 采信的条件收得很紧, 宁可不认也不认错:
-//   - ".p=" 这处赋值前后 webpackMarkerWindow 字节内要有 webpack 运行时的标识
-//     (__webpack_require__ / webpackChunk / webpackJsonp, 见 webpackRuntimeMarkers),
-//     免得任何一个 x.p="/" 的普通赋值都被当成分包的根。只在文件别处出现 "webpack" 这个词不算:
-//     那样一个不相干的库里的 lib.p="/" 会把 "js/chunk-7.js" 从脚本所在目录
-//     错解成站点根, 而原来 (没有这条采信) 是解对的;
-//   - 只认绝对形态 (以 / 开头, 含 // 协议相对写法, 或以 http(s):// 开头) 且以斜杠结尾: webpack 是把
-//     publicPath 和文件名直接拼接的, 缺斜杠拼出来是另一个名字; 相对形态是相对
-//     页面而不是相对脚本, 这里确定不了。
+// The conditions for believing it are drawn very tight, better not to recognise it than to recognise it wrongly:
+//   - within webpackMarkerWindow bytes on either side of that ".p=" assignment there has to be a webpack runtime marker
+//     (__webpack_require__ / webpackChunk / webpackJsonp, see webpackRuntimeMarkers),
+//     so that not just any ordinary x.p="/" assignment is taken for the root of the chunks. The word "webpack" merely
+//     appearing somewhere else in the file does not count: that way a lib.p="/" in some unrelated library would
+//     mis-resolve "js/chunk-7.js" from the directory the script sits in to the site root, where before (without this
+//     belief rule) it resolved correctly;
+//   - only the absolute forms are accepted (starting with /, including the protocol-relative // form, or starting with
+//     http(s)://) and it has to end in a slash: webpack concatenates publicPath and the file name directly, and
+//     without the slash the concatenation gives a different name; a relative form is relative to the page rather than
+//     to the script, which cannot be determined here.
 //
-// 认不出运行时的时候返回 nil, 调用方回到按脚本所在目录解析的原有行为 —— 也就是说这道
-// 门槛最坏只是退回改动之前, 不会比改动之前更糟。
+// When the runtime is not recognised it returns nil and the caller goes back to the original behaviour of resolving
+// against the directory the script sits in -- which is to say that at worst this threshold only falls back to before
+// the change, it is never worse than before the change.
 //
-// publicPath 是 "auto" 的构建里没有这个字面量 (运行时按脚本地址现算),
-// 那种情况本来就等于脚本所在目录, 也就不需要特殊处理。
+// A build whose publicPath is "auto" does not have this literal (the runtime works it out from the script URL as it
+// goes), and that case already amounts to the directory the script sits in, so it needs no special handling.
 func webpackPublicPath(js string, scriptURL *url.URL) *url.URL {
-	// 三个标识都含 "webpack": 整个文件里连这个词都没有就不必再找 .p= 了 (大文件上这一步最便宜)。
+	// All three markers contain "webpack": if the whole file does not even have the word, there is no need to look for .p= any further (on a large file this step is the cheapest).
 	if !strings.Contains(js, "webpack") {
 		return nil
 	}
@@ -369,56 +382,64 @@ func webpackPublicPath(js string, scriptURL *url.URL) *url.URL {
 	return nil
 }
 
-// ---------- 深挖流程 ----------
+// ---------- deep-mining flow ----------
 
-// 深挖 (惰性分包与 source map) 的配额。
+// The quota for deep-mining (lazy chunks and source maps).
 //
-// 大型单页应用能切出几百个分包, 每个还带一份几 MB 的 source map。
-// 没有配额的话, 整轮扫描的请求会全花在下载脚本上, 一个注入点都测不到。
+// A large single-page application can be cut into several hundred chunks, each of them carrying a source map of
+// several MB as well.
+// Without a quota, the requests of a whole scan round would all be spent downloading scripts, and not one injection
+// point would be tested.
 //
-// 原来是一个写死的 30, 全轮扫描、所有主机共用, 撞顶时一声不吭:
-// 通配符扫描里排在前面的主机把 30 个名额吃光, 后面的主机连一个分包都读不到,
-// 使用者也看不到任何提示。现在分成三道, 每道都有数字可查:
+// It used to be one hard-coded 30, shared by the whole scan round and by all hosts, and it said nothing when it hit
+// the cap: in a wildcard scan the hosts that came first ate up all 30 slots, the hosts behind them could not read a
+// single chunk, and the user saw no notice of any kind either. Now it is split into three gates, each with a number
+// that can be looked up:
 //
-//	全局上限 deepBudgetFor  跟着请求预算走, 是总闸
-//	每主机份额 deepHostShare 保证一个主机吃不光别人的
-//	累计体积 maxDeepBytes   给"名额变多了"配一道体积上的底
+//	global cap deepBudgetFor    follows the request budget, it is the master gate
+//	per-host share deepHostShare makes sure one host cannot eat up everyone else's
+//	cumulative size maxDeepBytes gives "there are more slots now" a floor in terms of size
 const (
-	// minDeepBudget 是全局上限的下限, 也就是原来那个写死的 30。
-	// 预算再小也不比原来少, 这样小预算下的行为跟改动之前一字不差。
+	// minDeepBudget is the lower bound of the global cap, that is, the old hard-coded 30.
+	// However small the budget, it is never less than before, so that behaviour under a small budget is word for word
+	// the same as before the change.
 	minDeepBudget = 30
 
-	// maxDeepBudget 是全局上限的封顶。三百个已经是一个站点的量级了,
-	// 再多多半是撞上了带哈希文件名的无限分包, 该停下来。
+	// maxDeepBudget is the ceiling on the global cap. Three hundred is already the order of magnitude of one site;
+	// more than that is most likely running into endless chunks with hashed file names, and it should stop there.
 	maxDeepBudget = 300
 
-	// deepSharePermille 是深挖可以占请求预算的比例, 按千分之几写: 千分之二。
-	// 默认预算六万对应 120 个, 只占预算的 0.2%, 而且这些文件按地址去重、
-	// 不会被重复抓取。
+	// deepSharePermille is the proportion of the request budget deep-mining may take, written in parts per thousand:
+	// two per thousand. The default budget of sixty thousand corresponds to 120, only 0.2% of the budget, and these
+	// files are deduplicated by URL and will not be fetched twice.
 	deepSharePermille = 2
 
-	// deepHostShare 是单个主机最多分到几个名额。取原来的 30:
-	// 单主机扫描时行为跟原来完全一样, 多主机扫描时每个主机至少还能拿到
-	// 它以前独占时的那么多 (前提是全局上限够分, 默认 120 够四个主机)。
+	// deepHostShare is how many slots a single host gets at most. It takes the old 30:
+	// with a single-host scan the behaviour is exactly the same as before, and with a multi-host scan every host can
+	// still get at least as much as it used to have to itself (provided the global cap is enough to go round; the
+	// default 120 is enough for four hosts).
 	deepHostShare = 30
 
-	// maxDeepBytes 是深挖文件累计体积的上限。
+	// maxDeepBytes is the cap on the cumulative size of the deep-mining files.
 	//
-	// 名额从 30 放宽到最多 300, 而单个响应最多读 8MB (httpx.maxBodyBytes),
-	// 理论上会下载到两个多 GB。取 256MB: 不低于原来的理论最大值 30 x 8MB = 240MB,
-	// 所以凡是原来能取完的扫描它都不会截断, 只挡"每个文件都顶到 8MB"的极端站点。
-	// 这里数的是取回来的字节, 不是留在内存里的 —— 正文挖完就释放。
+	// The slots were loosened from 30 to at most 300, and a single response is read up to 8MB (httpx.maxBodyBytes),
+	// so in theory two-and-a-bit GB would be downloaded. 256MB was taken: it is not below the old theoretical maximum
+	// of 30 x 8MB = 240MB, so any scan that used to be able to fetch everything will not be truncated by it, and it
+	// only blocks the extreme sites where every single file runs right up to 8MB.
+	// What is counted here is the bytes fetched back, not the bytes kept in memory -- the body is released once it has
+	// been mined.
 	maxDeepBytes = 256 << 20
 
-	// maxDeepOverTracked 是"没轮到的地址"清单最多记多少条。
-	// 清单只为了按地址去重、报出准确的个数; 到顶之后不再记新的,
-	// 报出来的数字就停在这个值 —— 已经是"非常多"了, 精确到个位没有意义。
+	// maxDeepOverTracked is how many entries the list of "the URL that never got its turn" records at most.
+	// The list exists only to deduplicate by URL and to report an accurate count; once it is full no new ones are
+	// recorded, and the number reported stops at this value -- it is already "very many", and being accurate to the
+	// unit is pointless.
 	maxDeepOverTracked = 4096
 )
 
-// deepBudgetFor 按请求预算算出全轮扫描最多做多少次深挖请求。
+// deepBudgetFor works out from the request budget how many deep-mining requests a whole scan round may make at most.
 //
-// budget <= 0 表示没有预算限制, 这时用封顶值 (跟 distinctScriptBudget 的做法一致)。
+// budget <= 0 means there is no budget limit, and then the ceiling value is used (the same way distinctScriptBudget does it).
 func deepBudgetFor(budget int) int {
 	if budget <= 0 {
 		return maxDeepBudget
@@ -433,41 +454,44 @@ func deepBudgetFor(budget int) int {
 	return n
 }
 
-// maxSourceMapBytes 是单个 source map 的体积上限。
-// 它装着打包前的全部源码, 通常比产物本身还大一截。
+// maxSourceMapBytes is the size cap for a single source map.
+// It holds all of the source code from before bundling, and is usually a good deal bigger than the artifact itself.
 const maxSourceMapBytes = 32 << 20
 
-// deepMineResult 是深挖一个脚本得到的收获。
+// deepMineResult is the yield from deep-mining one script.
 type deepMineResult struct {
 	Params    []string
 	Paths     []string
 	Endpoints []MinedEndpoint
 }
 
-// merge 并入地址和端点。参数名不在这里并: 每个来源的名单是各自排好序的,
-// 要按名次轮流取 (mergeRanked), 直接首尾相接会让后面来源的头名排到几十名之外。
+// merge folds in the URLs and the endpoints. Parameter names are not folded in here: each source's list is sorted on
+// its own, and they have to be taken in turn by rank (mergeRanked); joining them straight end to end would push the
+// top name of a later source dozens of places down.
 func (r *deepMineResult) merge(o deepMineResult) {
 	r.Paths = append(r.Paths, o.Paths...)
 	r.Endpoints = append(r.Endpoints, o.Endpoints...)
 }
 
-// deepAccount 是深挖配额的细账, 由 c.mu 保护。
+// deepAccount is the detailed account of the deep-mining quota, guarded by c.mu.
 type deepAccount struct {
-	used   int             // 已放行的深挖请求数
-	byHost map[string]int  // 各主机已经用掉的份额
-	over   map[string]bool // 因配额没轮到的地址 (按地址去重)
-	bytes  int64           // 已取回的深挖文件累计字节数
+	used   int             // deep-mining requests already let through
+	byHost map[string]int  // the share each host has already used up
+	over   map[string]bool // URLs that never got their turn because of the quota (deduplicated by URL)
+	bytes  int64           // cumulative bytes of deep-mining files already fetched back
 
-	// 没轮到的地址按"卡住它的是哪道闸门"分账, 撞顶时据此告诉使用者该调哪个选项 (见 CapAdvice)。
-	// 只在地址第一次进入 over 时记一次, 与 over 同样按地址去重; 一个地址可能同时被两道闸门挡。
-	overGlobal int            // 被全局配额挡的 (调 --deep-fetches)
-	overHost   int            // 被每主机份额挡的 (调 --deep-per-host)
-	overUnion  int            // 被全局或每主机挡的 (放宽之后会来要全局名额的总数)
-	overBytes  int            // 被累计体积挡的 (没有选项: maxDeepBytes 是内存与流量的底线)
-	overByHost map[string]int // 各主机被份额挡的个数, 算建议的每主机份额用; 条数 <= maxDeepOverTracked
+	// The URLs that never got their turn are accounted for by "which gate held it up", so that when a cap is hit we can
+	// tell the user from it which option to adjust (see CapAdvice).
+	// It is recorded once only, the first time a URL enters over, deduplicated by URL in the same way as over; one URL
+	// may be held up by two gates at once.
+	overGlobal int            // held up by the global quota (adjust --deep-fetches)
+	overHost   int            // held up by the per-host share (adjust --deep-per-host)
+	overUnion  int            // held up by the global quota or the per-host share (the total that would come back for a global slot once it is loosened)
+	overBytes  int            // held up by the cumulative size (no option: maxDeepBytes is the floor set by memory and traffic)
+	overByHost map[string]int // how many were held up by the share for each host, used to work out the suggested per-host share; at most maxDeepOverTracked entries
 }
 
-// maxOverByHost 是被每主机份额挡得最多的那个主机挡了几个。
+// maxOverByHost is how many the host that had the most held up by the per-host share had held up.
 func (a *deepAccount) maxOverByHost() int {
 	m := 0
 	for _, n := range a.overByHost {
@@ -478,7 +502,8 @@ func (a *deepAccount) maxOverByHost() int {
 	return m
 }
 
-// deepHostKey 是份额记在哪个主机名下。带端口: 同一个 IP 上不同端口是不同的站点。
+// deepHostKey is the host name the share is recorded under. With the port: different ports on the same IP are
+// different sites.
 func deepHostKey(rawURL string) string {
 	u, err := url.Parse(rawURL)
 	if err != nil {
@@ -487,11 +512,11 @@ func deepHostKey(rawURL string) string {
 	return strings.ToLower(u.Host)
 }
 
-// takeDeep 申请一次深挖请求配额。同一个地址只放行一次。
+// takeDeep applies for one deep-mining request quota. The same URL is let through only once.
 //
-// 闸门任何一道关着都拒绝: 全局上限用完、这个主机的份额用完、累计体积到顶。
-// 被拒绝的地址记进"没轮到"的清单 (按地址去重), 扫描结束时如实报出来 ——
-// 覆盖面打了折而使用者不知道, 比覆盖面小本身更糟。
+// If any one of the gates is shut it refuses: the global cap used up, this host's share used up, the cumulative size
+// at its ceiling. A refused URL is recorded in the list of "never got its turn" (deduplicated by URL) and reported
+// truthfully when the scan ends -- coverage being cut without the user knowing it is worse than small coverage itself.
 func (c *Crawler) takeDeep(rawURL string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -507,7 +532,7 @@ func (c *Crawler) takeDeep(rawURL string) bool {
 			a.over = map[string]bool{}
 		}
 		if len(a.over) < maxDeepOverTracked {
-			if !a.over[rawURL] { // 第一次没轮到: 按闸门分账 (只记账, 不影响放行与否)
+			if !a.over[rawURL] { // first time it never got its turn: account for it by gate (bookkeeping only, it does not affect whether it is let through)
 				if globalFull {
 					a.overGlobal++
 				}
@@ -539,61 +564,65 @@ func (c *Crawler) takeDeep(rawURL string) bool {
 	return true
 }
 
-// noteDeepBytes 记下一次深挖取回的字节数, 给 maxDeepBytes 那道闸门用。
+// noteDeepBytes records the bytes one deep-mining request fetched back, for the maxDeepBytes gate to use.
 func (c *Crawler) noteDeepBytes(n int) {
 	c.mu.Lock()
 	c.deepAcct.bytes += int64(n)
 	c.mu.Unlock()
 }
 
-// DeepBudget 返回深挖的用量, 供扫描结束时如实报告。
+// DeepBudget returns the deep-mining usage, for truthful reporting when the scan ends.
 //
-// overQuota 是因配额 (全局上限、主机份额或累计体积) 没轮到取回的分包和 source map 个数,
-// 其中可能含本来就不存在的候选地址, 所以是个上界。
-// hostShare 是单个主机的份额 (deepHostShare)。全局上限按预算算出来, 默认 120 个只够四个
-// 满额的主机: 一个主机接着一个主机来的时候, 前面的吃光了后面的就没有 —— 没轮到的会计入
-// overQuota 如实报出来, 而不是悄悄丢掉。
+// overQuota is the number of chunks and source maps that never got their turn to be fetched back because of the quota
+// (the global cap, the host share or the cumulative size);
+// it may include candidate URLs that never existed in the first place, so it is an upper bound.
+// hostShare is a single host's share (deepHostShare). The global cap is worked out from the budget, and the default 120
+// is only enough for four hosts at full share: when one host comes after another, once the earlier ones have eaten it
+// up there is none left for the later ones -- the ones that never got their turn are counted into overQuota and
+// reported truthfully, rather than quietly dropped.
 func (c *Crawler) DeepBudget() (used, overQuota, limit, hostShare int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.deepAcct.used, len(c.deepAcct.over), c.effDeepLimit(), c.effDeepPerHost()
 }
 
-// deepMine 对一个已经取到手的脚本做深挖: 还原 source map, 取回惰性分包。
+// deepMine does the deep-mining on a script that has already been fetched: restoring the source map, fetching the lazy
+// chunks back.
 //
-// depth 为 0 表示这是页面直接引用的入口脚本, 会同时追 source map 和分包;
-// depth 为 1 表示这是一个分包, 只追它自己的 source map, 不再往下展开 ——
-// 分包之间常常互相引用, 不设边界会绕着圈把整个 chunk 图走完。
+// depth 0 means this is an entry script referenced directly by the page, and both the source map and the chunks are
+// followed; depth 1 means this is a chunk, and only its own source map is followed, with no further expansion --
+// chunks often reference one another, and without a boundary it would go round in circles until the whole chunk graph
+// had been walked.
 func (c *Crawler) deepMine(ctx context.Context, scriptURL, js string, depth int) deepMineResult {
 	var out deepMineResult
 	u, err := url.Parse(scriptURL)
 	if err != nil {
 		return out
 	}
-	// 各来源 (source map、每个分包) 挖出的参数名各成一份已排序的名单,
-	// 最后按名次并成一份。
+	// The parameter names mined from each source (the source map, each chunk) each form their own sorted list,
+	// and at the end they are folded into one by rank.
 	var paramLists [][]string
 	finish := func() deepMineResult {
 		out.Params = mergeRanked(paramLists...)
 		return out
 	}
 
-	// 1. 前端路由表。单页应用的入口全在这里, 页面上没有任何链接指向它们。
+	// 1. The front-end route table. A single-page application's entry points are all here, and nothing on the page links to them.
 	out.Paths = append(out.Paths, MineRoutes(js)...)
 
-	// 2. source map: 拿到打包前的原文, 在原文上挖比在压缩产物上挖干净得多。
+	// 2. source map: get the text from before bundling; mining the original text is far cleaner than mining the minified artifact.
 	if smRef := SourceMapURL(js); smRef != "" {
 		if ref, e := url.Parse(smRef); e == nil {
 			abs := u.ResolveReference(ref).String()
-			// IsDangerous 这一道不能漏: 脚本本体的下载有闸门, 从脚本正文里派生出去的下载
-			// (source map 引用、惰性分包地址) 以前没有 —— 一个指向 /logout 之类地址的
-			// sourceMappingURL 就能让扫描器真的 GET 过去。
+			// The IsDangerous gate must not be missed here: the download of the script body itself has a gate, while the
+			// downloads derived from the script's own text (the source map reference, the lazy chunk URLs) used to have
+			// none -- a sourceMappingURL pointing at a URL such as /logout was enough to make the scanner really GET it.
 			if c.cfg.InScope(abs) && !c.cfg.IsDangerous(abs) && c.takeDeep(abs) {
 				if resp, e := c.cli.Do(ctx, newRequest(http.MethodGet, abs)); e == nil {
 					c.noteDeepBytes(len(resp.Body))
 					if !resp.Blocked && resp.Status < 400 && len(resp.Body) <= maxSourceMapBytes {
 						if _, content := MineSourceMap(resp.Body); content != "" {
-							c.Log("source map 还原 %s (%d 字节原始源码)", shortenURL(abs), len(content))
+							c.Log("source map restored %s (%d bytes of original source code)", shortenURL(abs), len(content))
 							paramLists = append(paramLists, MineParamNames(content))
 							out.Paths = append(out.Paths, MinePaths(content)...)
 							out.Paths = append(out.Paths, MineRoutes(content)...)
@@ -607,7 +636,7 @@ func (c *Crawler) deepMine(ctx context.Context, scriptURL, js string, depth int)
 		}
 	}
 
-	// 3. 惰性分包: 首页只加载入口那一个, 其余路由和接口调用都在分包里。
+	// 3. Lazy chunks: the home page loads only the entry one, all the other routes and API calls are in the chunks.
 	if depth > 0 {
 		return finish()
 	}
@@ -615,7 +644,7 @@ func (c *Crawler) deepMine(ctx context.Context, scriptURL, js string, depth int)
 		if ctx.Err() != nil {
 			break
 		}
-		// 同上: 分包地址是从脚本正文里挖出来的, 同样要过破坏性端点闸门。
+		// Same as above: the chunk URLs are mined out of the script's own text, so they have to pass the destructive-endpoint gate just the same.
 		if !c.cfg.InScope(chunk) || c.cfg.IsDangerous(chunk) || !c.takeDeep(chunk) {
 			continue
 		}

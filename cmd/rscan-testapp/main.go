@@ -1,7 +1,7 @@
-// 命令 rscan-testapp 启动内置靶场, 用于验证扫描器的检出能力与误报率。
+// Command rscan-testapp starts the built-in practice target, used to verify the scanner's detection ability and its false-positive rate.
 //
-// 靶场里既有真实漏洞也有做对了防护的端点。扫描器应当把前者全部找出来,
-// 同时在后者上保持沉默。只看检出率不看误报率, 是没有意义的。
+// The practice target holds both real vulnerabilities and endpoints whose protection is done correctly. The scanner should find all of the former,
+// while staying silent on the latter. Looking at the detection rate without looking at the false-positive rate is meaningless.
 package main
 
 import (
@@ -15,7 +15,7 @@ import (
 )
 
 func main() {
-	addr := flag.String("addr", "127.0.0.1:18080", "监听地址")
+	addr := flag.String("addr", "127.0.0.1:18080", "listen address")
 	flag.Parse()
 
 	app := testapp.New()
@@ -25,18 +25,18 @@ func main() {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
-	fmt.Printf("靶场已启动: http://%s/\n\n", *addr)
-	fmt.Println("已知漏洞:")
+	fmt.Printf("practice target started: http://%s/\n\n", *addr)
+	fmt.Println("known vulnerabilities:")
 	for _, v := range testapp.Expected() {
-		fmt.Printf("  %-5s %-22s 参数 %-6s  %s\n", v.Method, v.Path, v.Param, v.Comment)
+		fmt.Printf("  %-5s %-22s parameter %-6s  %s\n", v.Method, v.Path, v.Param, v.Comment)
 	}
-	fmt.Println("  GET   /comments        存储型, 写入点在 POST /comment 的 text 参数")
-	fmt.Println("  GET   /dom             DOM 型, location.hash 流入 innerHTML")
-	fmt.Println("\n以下端点防护正确, 报出漏洞即为误报:")
+	fmt.Println("  GET   /comments        Stored, the write point is the text parameter of POST /comment")
+	fmt.Println("  GET   /dom             DOM, location.hash flows into innerHTML")
+	fmt.Println("\nthe following endpoints have correct protection, a vulnerability reported on them is a false positive:")
 	for _, p := range testapp.SafePaths() {
 		fmt.Printf("  %s\n", p)
 	}
-	fmt.Println("\n以下端点具有破坏性, 扫描器不应访问:")
+	fmt.Println("\nthe following endpoints are destructive, the scanner should not visit them:")
 	fmt.Println("  /logout, /account/delete")
 	fmt.Println()
 

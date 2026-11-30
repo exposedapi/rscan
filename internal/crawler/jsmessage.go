@@ -6,70 +6,74 @@ import (
 	"strings"
 )
 
-// MessageHandler 是脚本里一个 message 事件处理器的概况。
+// MessageHandler is an outline of one message event handler in a script.
 //
-// 挖它是为了回答一个字符探针和污点追踪都答不上来的问题: 这个页面有没有
-// 跨窗口通信的入口, 以及那个入口检不检查来源。
+// It is mined in order to answer a question that neither the character probe nor taint tracking can answer: does this
+// page have a cross-window communication entry point, and does that entry point check the origin.
 //
-// 检查来源的处理器, 外站发不进去, 再危险也打不通 —— 实测 bns.example.com 的
-// milo.js 里就是 eval("eData=" + e.data), 但前面有一道 *.example.com 白名单。
-// 不检查来源的, 任何网页都能往里投数据, 那才是真入口。
+// A handler that checks the origin cannot be posted into from another site, and however dangerous it is it cannot be
+// got through -- measured on bns.example.com, the milo.js there does exactly eval("eData=" + e.data), but in front of
+// it there is a *.example.com allow-list.
+// One that does not check the origin can have data posted into it by any web page, and that is a real entry point.
 type MessageHandler struct {
-	// ChecksOrigin 表示处理器体内引用了事件的 origin。
+	// ChecksOrigin means the body of the handler referenced the event's origin.
 	//
-	// 只看"有没有引用", 不判断判得对不对: 静态看代码没法确定一个
-	// indexOf("example.com") 到底拦不拦得住。引用了就交给跨源探针去实测,
-	// 没引用则基本可以断定谁都能发进去。
+	// It only looks at "whether it is referenced", it does not judge whether the judgement is correct: looking at the
+	// code statically cannot determine whether an indexOf("example.com") actually blocks anything.
+	// If it is referenced, it is handed to the cross-origin probe to be measured for real;
+	// if it is not referenced, it can be concluded with near certainty that anyone can post into it.
 	ChecksOrigin bool
-	// Sinks 是处理器体内出现的危险接收点。
+	// Sinks are the dangerous sinks appearing in the body of the handler.
 	Sinks []string
-	// Fields 是处理器读取的 e.data 字段名。
+	// Fields are the e.data field names the handler reads.
 	//
-	// 真实处理器常常要求特定的消息结构 (data.action == "done" 这类),
-	// 通用探针发一个字符串过去根本进不了那条分支, 数据流就测不出来。
-	// 知道它读哪些字段, 才谈得上构造出能被接住的消息。
+	// Real handlers often require a particular message structure (data.action == "done" and the like), and a generic
+	// probe posting a string over cannot get into that branch at all, so the data flow cannot be measured.
+	// Only by knowing which fields it reads can one begin to construct a message that will be caught.
 	Fields []string
-	// Guards 是进入处理器主体所需的字段取值, 键是字段名。
+	// Guards are the field values required to get into the body of the handler, keyed by field name.
 	//
-	// 挖它是因为光有字段名还不够。真实处理器普遍写成
-	// if (e.data.action !== "save") return; —— 通用探针发个字符串过去,
-	// 连那条分支都进不了, 后面的数据流自然一点都测不出来。
-	// 知道要求 action 等于 "save", 才谈得上构造一条能被接住的消息。
+	// It is mined because the field names alone are not enough. Real handlers are commonly written as
+	// if (e.data.action !== "save") return; -- a generic probe posting a string over
+	// cannot even get into that branch, and naturally none of the data flow behind it can be measured.
+	// Only by knowing that action has to equal "save" can one begin to construct a message that will be caught.
 	Guards map[string]string
-	// Snippet 是处理器开头的一小段原文, 供人核对。
+	// Snippet is a short piece of the original text from the start of the handler, for a human to check against.
 	Snippet string
 }
 
-// Risky 判断这个处理器值不值得单独提出来。
+// Risky decides whether this handler is worth singling out.
 //
-// 判据是"不检查来源, 而且体内有危险接收点"。两条缺一不可:
-// 检查了来源的打不通, 没有接收点的打通了也没用。
+// The criterion is "it does not check the origin, and there is a dangerous sink in its body". Neither of the two can
+// be missing: the ones that check the origin cannot be got through, and the ones with no sink are no use even when
+// they are got through.
 func (h MessageHandler) Risky() bool {
 	return !h.ChecksOrigin && len(h.Sinks) > 0
 }
 
-// messageEntry 匹配装处理器的几种写法。
+// messageEntry matches the several forms a handler is installed in.
 var messageEntry = regexp.MustCompile(
 	`(?i)(addEventListener\s*\(\s*["']message["']|\bonmessage\s*=|attachEvent\s*\(\s*["']onmessage["'])`)
 
-// originRef 匹配对事件来源的引用。
+// originRef matches a reference to the event's origin.
 //
-// 写法很多 (e.origin、event.origin、evt.origin、解构出来的 origin),
-// 所以只认 origin 这个词本身, 宁可把"检查了"判宽一点 ——
-// 判宽的后果是少报一条线索, 判窄的后果是把一堆打不通的入口报成机会。
+// There are many forms (e.origin, event.origin, evt.origin, an origin destructured out),
+// so only the word origin itself is recognised, judging "it checked" on the wide side if anything --
+// the consequence of judging wide is one clue fewer reported, the consequence of judging narrow is reporting a pile
+// of entry points that cannot be got through as opportunities.
 var originRef = regexp.MustCompile(`(?i)\borigin\b`)
 
-// dataField 匹配处理器读取的 e.data 字段。
+// dataField matches the e.data fields the handler reads.
 var dataField = regexp.MustCompile(`(?i)\b(?:e|ev|evt|event|msg|message)\.data\s*(?:\.\s*([A-Za-z_$][\w$]*)|\[\s*["']([^"']{1,40})["']\s*\])`)
 
-// guardPattern 匹配"字段和字符串字面量比较"的两种写法。
+// guardPattern matches the two forms of "a field compared with a string literal".
 //
-// 正反都要认: e.data.action === "save" 和 "save" == e.data.action
-// 在压缩代码里都很常见, 后者尤其多 (所谓 Yoda 写法)。
+// Both directions have to be recognised: e.data.action === "save" and "save" == e.data.action
+// are both very common in minified code, the latter especially so (the so-called Yoda form).
 var guardPattern = regexp.MustCompile(
 	`(?:([A-Za-z_$][\w$]*)\s*[!=]==?\s*["']([^"']{1,40})["']|["']([^"']{1,40})["']\s*[!=]==?\s*(?:[A-Za-z_$][\w$]*\.)*([A-Za-z_$][\w$]*))`)
 
-// msgSinks 是 message 处理器里值得警惕的接收点。
+// msgSinks are the sinks worth watching out for in a message handler.
 var msgSinks = []string{
 	"eval(", "Function(", "setTimeout(", "setInterval(",
 	"innerHTML", "outerHTML", "insertAdjacentHTML", "document.write",
@@ -77,14 +81,14 @@ var msgSinks = []string{
 	"execScript(",
 }
 
-// handlerBodyLimit 是从入口往后看多少字符。
+// handlerBodyLimit is how many characters to look at from the entry point onwards.
 //
-// 不做完整的花括号配平: 压缩脚本里一个处理器可以嵌很多层, 配平容易被
-// 字符串和正则里的花括号带偏, 反而不如截一段固定长度稳。
-// 两千字符足够覆盖绝大多数处理器的主体。
+// No full brace balancing is done: in a minified script a handler can be nested many levels deep, balancing is easily
+// led astray by the braces inside strings and regexes, and cutting a fixed length is in fact steadier than that.
+// Two thousand characters is enough to cover the body of the great majority of handlers.
 const handlerBodyLimit = 2000
 
-// MineMessageHandlers 从一段 JS 里挖出 message 事件处理器。
+// MineMessageHandlers mines the message event handlers out of a piece of JS.
 func MineMessageHandlers(js string) []MessageHandler {
 	locs := messageEntry.FindAllStringIndex(js, 40)
 	if len(locs) == 0 {
@@ -120,11 +124,11 @@ func MineMessageHandlers(js string) []MessageHandler {
 		}
 		sort.Strings(fields)
 
-		// 把"字段必须等于什么"也读出来。
+		// Read out "what the field must equal" as well.
 		//
-		// 只认已经确认是消息字段的那些名字 —— 处理器体内随便一个
-		// 局部变量和字符串比较, 和消息结构没关系, 收进来只会让
-		// 构造出的消息多带一堆无关的键。
+		// Only those names already confirmed to be message fields are recognised -- any random local variable in the
+		// body of the handler compared with a string has nothing to do with the message structure, and taking it in
+		// would only make the constructed message carry a pile of irrelevant keys.
 		guards := map[string]string{}
 		for _, m := range guardPattern.FindAllStringSubmatch(body, 30) {
 			name, val := m[1], m[2]
@@ -154,9 +158,10 @@ func MineMessageHandlers(js string) []MessageHandler {
 	return out
 }
 
-// dedupeHandlers 按"来源检查 + 接收点 + 字段"归并。
+// dedupeHandlers folds them together by "origin check + sinks + fields".
 //
-// 同一份脚本会被多个页面引用, 不归并的话报告里会出现几十条一模一样的线索。
+// The same script is referenced by several pages, and without folding there would be dozens of identical clues in the
+// report.
 func dedupeHandlers(in []MessageHandler) []MessageHandler {
 	seen := map[string]bool{}
 	out := make([]MessageHandler, 0, len(in))

@@ -5,14 +5,16 @@ import (
 	"testing"
 )
 
-// 同一个主机只报一条原型链污染。
+// Only one prototype-chain pollution report per host.
 //
-// 这条是拿三百零七条噪声换来的。实测 post.ch: 污染代码在
-// www.post.ch/api/headerjs 这个共用头部脚本里, 而每个加载这个头部的页面
-// 都会被判成"有污染", 于是一个库的问题报了三百零七次。
+// This one was bought with three hundred and seven pieces of noise. Measured on post.ch: the
+// polluting code sits in the shared header script www.post.ch/api/headerjs, and every page that
+// loads that header is judged "polluted", so one library's problem was reported three hundred and
+// seven times.
 //
-// 对使用者是灾难: 照着提三百零七份报告会被项目方直接封号,
-// 而真正要提的就一份 —— 一个停维护的库, 一处共用资产, 一个修复点。
+// For the user that is a disaster: filing three hundred and seven reports off that gets you banned
+// outright by the project, while what really has to be filed is a single one -- one unmaintained
+// library, one shared asset, one fix point.
 func TestPollutedHostReportedOnce(t *testing.T) {
 	s := &Scanner{}
 	base := "https://docucenter.post.ch/pi.php/it/Moduli/"
@@ -28,14 +30,16 @@ func TestPollutedHostReportedOnce(t *testing.T) {
 		}
 	}
 	if taken != 1 {
-		t.Errorf("同一个主机的 %d 个页面报了 %d 条, 应该只报 1 条", len(pages), taken)
+		t.Errorf("%d pages on the same host reported %d times, only 1 report should be made", len(pages), taken)
 	}
 }
 
-// 不同主机各报一条 —— 去重不能把真正不同的资产也合掉。
+// Different hosts each get a report -- deduplication must not merge away assets that really are
+// different.
 //
-// 实测 uniform.post.ch 和 docucenter.post.ch 是两套不同的前端
-// (jQuery 1.11 + purl vs jQuery 3.6 + 共用头部脚本), 各自要单独报。
+// Measured: uniform.post.ch and docucenter.post.ch are two different front ends
+// (jQuery 1.11 + purl vs jQuery 3.6 + the shared header script), and each has to be reported on
+// its own.
 func TestDifferentHostsEachReported(t *testing.T) {
 	s := &Scanner{}
 	hosts := []string{
@@ -50,42 +54,42 @@ func TestDifferentHostsEachReported(t *testing.T) {
 		}
 	}
 	if taken != len(hosts) {
-		t.Errorf("%d 个不同主机只报了 %d 条, 每个都该报", len(hosts), taken)
+		t.Errorf("%d different hosts reported only %d times, every one should be reported", len(hosts), taken)
 	}
 }
 
-// 端口不同算不同主机。
+// A different port counts as a different host.
 func TestHostDedupIncludesPort(t *testing.T) {
 	s := &Scanner{}
 	if !s.takePollutedHost("https://a.example.com/x") {
-		t.Fatal("第一次就被拒了")
+		t.Fatal("refused on the very first call")
 	}
 	if !s.takePollutedHost("https://a.example.com:8443/x") {
-		t.Error("不同端口应当分开算")
+		t.Error("a different port should be counted separately")
 	}
 }
 
-// 大小写不同是同一个主机。
+// Different case is the same host.
 func TestHostDedupIsCaseInsensitive(t *testing.T) {
 	s := &Scanner{}
 	s.takePollutedHost("https://A.Example.COM/x")
 	if s.takePollutedHost("https://a.example.com/y") {
-		t.Error("大小写不同应当算同一个主机")
+		t.Error("different case should count as the same host")
 	}
 }
 
-// 地址解析不出主机时不去重 —— 宁可多报也不要漏。
+// No deduplication when no host can be parsed out of the URL -- better to over-report than to miss.
 func TestUnparsableURLIsNotDeduped(t *testing.T) {
 	s := &Scanner{}
-	if !s.takePollutedHost("::: 不是地址") {
-		t.Error("解析不出主机时应当放行")
+	if !s.takePollutedHost("::: not a URL") {
+		t.Error("it should be let through when the host cannot be parsed out")
 	}
-	if !s.takePollutedHost("::: 不是地址") {
-		t.Error("解析不出主机时每次都该放行, 不能误当成同一个")
+	if !s.takePollutedHost("::: not a URL") {
+		t.Error("it should be let through every time the host cannot be parsed out, they must not be taken for the same one")
 	}
 }
 
-// 并发调用不能丢也不能重。扫描是多协程跑的。
+// Concurrent calls must neither lose nor duplicate. The scan runs on many goroutines.
 func TestHostDedupIsConcurrencySafe(t *testing.T) {
 	s := &Scanner{}
 	const n = 64
@@ -105,6 +109,6 @@ func TestHostDedupIsConcurrencySafe(t *testing.T) {
 	}
 	wg.Wait()
 	if taken != 1 {
-		t.Errorf("%d 个协程抢同一个主机, 放行了 %d 次, 应该只有 1 次", n, taken)
+		t.Errorf("%d goroutines raced for the same host, %d were let through, there should be only 1", n, taken)
 	}
 }

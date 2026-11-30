@@ -9,19 +9,21 @@ import (
 	"testing"
 )
 
-// 原始文本容器: noframes / noembed / iframe 回退内容 / iframe srcdoc。
+// Raw text containers: noframes / noembed / iframe fallback content / iframe srcdoc.
 //
-// x/net/html 把前三者的内容当纯文本收着 (和 noscript 一样), 里面的 a / form 一个都不会变成节点;
-// srcdoc 是属性里装着的一整份内嵌 HTML。老式 frameset 站点的整套无框架导航就藏在 noframes 里。
-// 复用 noscript 的重新解析 (noscriptDoc, 同一个嵌套深度上限), 每页最多 maxRawTextDocs 段、每段 64 KB。
+// x/net/html keeps the content of the first three as plain text (the same as noscript), so not a
+// single a / form inside them ever becomes a node; a srcdoc is a whole embedded HTML document packed
+// into an attribute. The entire frameless navigation of an old-style frameset site hides inside
+// noframes. This reuses noscript's re-parse (noscriptDoc, the same nesting depth cap), at most
+// maxRawTextDocs segments per page, 64 KB per segment.
 
 func TestRawTextContainersAreParsed(t *testing.T) {
-	// frameset 页面没有 body (frameset 出现在 body 内容之后会被解析器丢掉), 单独成一份文档
+	// a frameset page has no body (a frameset that appears after body content is dropped by the parser), so it becomes a document of its own
 	frames := `<html><frameset><frame src="/nav.html"><noframes><a href="/noframes/link">x</a></noframes></frameset></html>`
 	info0 := Extract(mustURLC2(t, "https://ex.com/"), []byte(frames))
 	for _, want := range []string{"https://ex.com/nav.html", "https://ex.com/noframes/link"} {
 		if !hasLink(info0.Links, want) {
-			t.Errorf("frameset 页面缺少 %s, Links=%v", want, info0.Links)
+			t.Errorf("frameset page missing %s, Links=%v", want, info0.Links)
 		}
 	}
 	body := `<html><body>
@@ -35,7 +37,7 @@ func TestRawTextContainersAreParsed(t *testing.T) {
 		"https://ex.com/iframe/fallback", "https://ex.com/sd/link?x=1",
 	} {
 		if !hasLink(info.Links, want) {
-			t.Errorf("缺少 %s, Links=%v", want, info.Links)
+			t.Errorf("missing %s, Links=%v", want, info.Links)
 		}
 	}
 	found := false
@@ -47,61 +49,61 @@ func TestRawTextContainersAreParsed(t *testing.T) {
 		}
 	}
 	if !found {
-		t.Errorf("srcdoc 里的表单 /sd/form(sdf) 丢了: %d 个表单", len(info.Forms))
+		t.Errorf("the form /sd/form(sdf) inside srcdoc was lost: %d forms", len(info.Forms))
 	}
 }
 
-// 对照: 回退内容是一句纯文字 (绝大多数页面), 什么也不多产出; 普通 noscript 照旧; 没有 '<' 的 srcdoc 不解析。
+// control: the fallback content is one line of plain text (the vast majority of pages), it produces nothing extra; an ordinary noscript works as before; a srcdoc without '<' is not parsed.
 func TestRawTextContainersPlainFallbackAddsNothing(t *testing.T) {
 	body := `<html><body>
-<iframe src="/fr">您的浏览器不支持 iframe</iframe>
+<iframe src="/fr">your browser does not support iframe</iframe>
 <iframe srcdoc="just some text, not markup"></iframe>
-<noembed>请安装插件 href=/not/a/link</noembed>
+<noembed>please install the plugin href=/not/a/link</noembed>
 <noscript><a href="/ns/link">n</a></noscript>
 </body></html>`
 	links := linksOf(t, "https://ex.com/", body)
 	want := []string{"https://ex.com/fr", "https://ex.com/ns/link"}
 	if strings.Join(links, " ") != strings.Join(want, " ") {
-		t.Errorf("Links=%v, 期望 %v", links, want)
+		t.Errorf("Links=%v, want %v", links, want)
 	}
 }
 
-// 上限: 每页最多 maxRawTextDocs 段; 每段最多 64 KB; 嵌套 (srcdoc 里再套 srcdoc) 受 noscriptDepthCap 限制。
+// Caps: at most maxRawTextDocs segments per page; at most 64 KB per segment; nesting (a srcdoc inside another srcdoc) is limited by noscriptDepthCap.
 func TestRawTextContainersAreBounded(t *testing.T) {
 	var b strings.Builder
 	b.WriteString("<html><body>")
-	for i := 0; i < 24; i++ { // 字面量 24 = 3 倍的每页上限 8, 不引用常量: 常量被改大时这条要失败
+	for i := 0; i < 24; i++ { // literal 24 = 3 times the per-page cap of 8, deliberately not referencing the constant: this case must fail when the constant is raised
 		fmt.Fprintf(&b, `<noframes><a href="/nf/%s">x</a></noframes>`, daName(i))
 	}
 	b.WriteString("</body></html>")
 	links := linksOf(t, "https://ex.com/", b.String())
 	if len(links) != 8 {
-		t.Errorf("每页最多重新解析 8 段, 实际读出 %d 条链接", len(links))
+		t.Errorf("at most 8 segments are re-parsed per page, got %d links", len(links))
 	}
 
 	big := `<a href="/big/link">x</a>` + strings.Repeat(" ", maxRawTextDocBytes)
 	links = linksOf(t, "https://ex.com/", "<html><body><noframes>"+big+"</noframes></body></html>")
 	if len(links) != 0 {
-		t.Errorf("超过 %d 字节的一段不该解析: %v", maxRawTextDocBytes, links)
+		t.Errorf("a segment over %d bytes should not be parsed: %v", maxRawTextDocBytes, links)
 	}
 	ok := `<a href="/small/link">x</a>` + strings.Repeat(" ", 1000)
 	links = linksOf(t, "https://ex.com/", "<html><body><noframes>"+ok+"</noframes></body></html>")
 	if len(links) != 1 {
-		t.Errorf("小于上限的一段应当照常解析: %v", links)
+		t.Errorf("a segment under the cap should be parsed as usual: %v", links)
 	}
 
-	// 嵌套: srcdoc 套 srcdoc 套 srcdoc …… 到 noscriptDepthCap 为止, 不会无限递归
+	// nesting: srcdoc inside srcdoc inside srcdoc ... up to noscriptDepthCap, never infinite recursion
 	inner := `<a href="/deep/leaf">x</a>`
 	for i := 0; i < 6; i++ {
 		inner = fmt.Sprintf(`<a href="/deep/l%d">x</a><iframe srcdoc="%s"></iframe>`, i, strings.NewReplacer("&", "&amp;", `"`, "&quot;", "<", "&lt;", ">", "&gt;").Replace(inner))
 	}
 	links = linksOf(t, "https://ex.com/", "<html><body>"+inner+"</body></html>")
 	if len(links) == 0 || len(links) > noscriptDepthCap+1 {
-		t.Errorf("srcdoc 嵌套应当在深度上限处停下 (最多 %d 层): 实际 %d 条 %v", noscriptDepthCap+1, len(links), links)
+		t.Errorf("srcdoc nesting should stop at the depth cap (at most %d levels): got %d links %v", noscriptDepthCap+1, len(links), links)
 	}
 }
 
-// 抓取层: noframes 里的链接真的被请求 (老 frameset 站点的无框架导航)。
+// Crawl layer: links inside noframes really are requested (the frameless navigation of old frameset sites).
 func TestNoframesLinksAreCrawled(t *testing.T) {
 	var mu sync.Mutex
 	var paths []string
@@ -121,6 +123,6 @@ func TestNoframesLinksAreCrawled(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	if !strings.Contains(strings.Join(paths, " "), "/noframes/page") {
-		t.Errorf("noframes 里的链接应当被请求, 实际 %v", paths)
+		t.Errorf("links inside noframes should be requested, got %v", paths)
 	}
 }

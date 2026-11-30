@@ -7,86 +7,112 @@ import (
 	"golang.org/x/net/html"
 )
 
-// 这个文件收的是"解析器罢工时的后备":页面字节明明下载回来了, 却一条链接都读不出来。
+// This file holds the "fallback for when the parser walks out": the page bytes clearly did come
+// back, and yet not one link can be read out of them.
 //
-// golang.org/x/net/html 的 Parse 在"同时打开的元素超过 512 层"时直接报错放弃整页
-// ("html: open stack of elements exceeds 512 nodes"), Extract 原来对这个错误的处理是返回空结果 ——
-// 整页的链接、表单、脚本全部静默归零, 报告里看不出任何异常, 读起来就是"这页没东西"。
-// 论坛的帖子列表、老 CMS 的循环模板里漏掉一个 </div> / </font> / </center> 就能触发
-// (实测 600 个没闭合的 div、700 个没闭合的 font、700 层 li>ul 嵌套都会)。
+// golang.org/x/net/html's Parse errors out and gives up on the whole page as soon as there are
+// more than 512 nested open elements ("html: open stack of elements exceeds 512 nodes"), and what
+// Extract used to do with that error was return an empty result -- every link, form and script on
+// the page silently went to zero, nothing looked wrong in the report, and it read as "nothing on
+// this page".
+// A forum thread list or an old CMS loop template only has to miss one </div> / </font> / </center>
+// to trigger it (measured: 600 unclosed div, 700 unclosed font and 700 levels of li>ul nesting all
+// do).
 //
-// 后备只在 Parse 报错时才走, 能正常解析的页面一个字节的行为都不变。
+// The fallback runs only when Parse errors out; for a page that parses normally not one byte of
+// behaviour changes.
 
 const (
-	// maxFallbackDepth 是后备树的嵌套深度上限。超过它的元素不再往下嵌, 当作叶子挂在上限那一层 ——
-	// 属性、文字一个都不丢, 只是不再有层级。取 400: 比 x/net/html 的 512 低, 留出余量,
-	// 而且后面所有递归 (walk / textOf / findBase / newFormOwn) 的栈深也因此有了硬上限。
+	// maxFallbackDepth is the nesting-depth cap of the fallback tree. An element beyond it is no
+	// longer nested any deeper, it is hung on the cap level as a leaf -- not one attribute and not
+	// one piece of text is lost, there is simply no more hierarchy. 400 was chosen: lower than
+	// x/net/html's 512, leaving headroom, and it also gives every recursion below (walk / textOf /
+	// findBase / newFormOwn) a hard stack-depth cap.
 	maxFallbackDepth = 400
 
-	// fallbackDepthReserve 是留给"必须带着子节点"的元素的额外层数: 表单和它的下拉框 / 文本域 / 按钮,
-	// 以及脚本 / 样式 / 标题这类原始文本元素 (文字是它们的子节点, 不带着就读不到内联脚本, 也读不到 select 的选项)。
-	// 它们超过 maxFallbackDepth 之后最多再多嵌这么多层, 所以总深度仍有硬上限 (400+32)。
+	// fallbackDepthReserve is the extra levels left for the elements that "must carry their
+	// children": a form and its select / textarea / button, plus raw-text elements like script /
+	// style / title (their text is a child node, and without it an inline script cannot be read,
+	// nor can a select's options).
+	// Past maxFallbackDepth they may nest at most this many levels further, so the total depth
+	// still has a hard cap (400+32).
 	fallbackDepthReserve = 32
 
-	// maxFallbackNodes 是后备树的节点总数上限, 用来封顶内存。
-	// 8 MB 的页面 (httpx 的体积上限) 里最坏有上百万个标签: 实测 100 万层 div 的 10.7 MB 页面,
-	// 不设上限要 132 MB 瞬时内存。30 万个节点放得下真实的巨型列表页, 超出的字节直接忽略 (见 FallbackTruncated)。
+	// maxFallbackNodes is the cap on the total node count of the fallback tree, there to cap
+	// memory.
+	// An 8 MB page (httpx's size cap) holds at worst over a million tags: measured, a 10.7 MB page
+	// of 1,000,000 nested div needs 132 MB of transient memory with no cap. 300,000 nodes is enough
+	// for a genuine giant list page; bytes beyond it are simply ignored (see FallbackTruncated).
 	maxFallbackNodes = 300000
 )
 
-// voidElems 是没有结束标签的元素, 开始标签之后不入栈。
+// voidElems are the elements with no end tag; they are not pushed onto the stack after their start
+// tag.
 var voidElems = map[string]bool{
 	"area": true, "base": true, "br": true, "col": true, "embed": true, "hr": true, "img": true,
 	"input": true, "keygen": true, "link": true, "meta": true, "param": true, "source": true,
 	"track": true, "wbr": true,
 }
 
-// textContainerElems 是内容被词法分析器当原始文本交出来的元素: 文字紧跟在开始标签后面, 要挂在它们自己下面。
+// textContainerElems are the elements whose content the tokenizer hands over as raw text: the text
+// follows immediately after the start tag and has to be hung underneath them.
 var textContainerElems = map[string]bool{
 	"script": true, "style": true, "textarea": true, "title": true, "noscript": true,
 	"noframes": true, "noembed": true, "iframe": true, "xmp": true, "plaintext": true,
 }
 
-// formPartElems 是表单及其"带内容的控件": 它们的子节点 (控件、选项、按钮文字) 决定表单读出什么。
+// formPartElems are forms and their "controls with content": their child nodes (controls, options,
+// button text) decide what the form reads as.
 var formPartElems = map[string]bool{
 	"form": true, "select": true, "optgroup": true, "option": true, "textarea": true, "button": true,
 }
 
-// fallbackResult 是后备解析的附带信息。
+// fallbackResult is the side information from the fallback parse.
 type fallbackResult struct {
-	truncated bool // 节点数到了 maxFallbackNodes, 后面的字节被忽略
+	truncated bool // the node count reached maxFallbackNodes, the bytes after that were ignored
 }
 
-// parseBounded 用词法分析器自己搭一棵深度和节点数都有上限的树。只在 html.Parse 报错时用。
+// parseBounded builds a tree with a cap on both depth and node count out of the tokenizer itself.
+// Used only when html.Parse errors out.
 //
-// 和标准解析器不一样的地方 (都是为了不再触发深度上限):
-//   - 不补 html/head/body, 所有顶层元素直接挂在文档节点下;
-//   - 不做 "隐含结束标签" (<p> 遇到 <p> 自动闭合) 之类的纠错, 只处理 <option> (不然一个没闭合的
-//     选项列表能一层层嵌下去) 和嵌套的 <form> (按规范直接忽略, 和标准解析器一致);
-//   - 孤立的结束标签忽略; 结束标签往上找最近的同名元素, 找到就把中间没闭合的一并弹出;
-//   - 自闭合写法 (<div/>) 当叶子, 不入栈 (标准解析器会当开始标签, 这里宁可少嵌一层)。
+// Where it differs from the standard parser (all of it so as not to trip the depth cap again):
+//   - it does not add html/head/body, every top-level element hangs directly under the document
+//     node;
+//   - it does no error recovery such as "implied end tags" (<p> closing automatically on the next
+//     <p>), only <option> (otherwise an unclosed option list can nest down level by level) and
+//     nested <form> (ignored outright per the spec, same as the standard parser);
+//   - an orphan end tag is ignored; an end tag searches upwards for the nearest element of the same
+//     name, and on finding it pops everything unclosed in between along with it;
+//   - the self-closing form (<div/>) is treated as a leaf and not pushed (the standard parser treats
+//     it as a start tag; here one level less nesting is the preferred mistake).
 func parseBounded(body []byte) (*html.Node, fallbackResult) {
 	var res fallbackResult
 	z := html.NewTokenizer(bytes.NewReader(body))
 	doc := &html.Node{Type: html.DocumentNode}
 	stack := []*html.Node{doc}
-	formAt := 0 // 当前打开的 <form> 在栈里的位置, 0 表示没有
+	formAt := 0 // the position in the stack of the currently open <form>, 0 means none
 	nodes := 0
-	// 因为太深而被当成叶子的元素, 按标签名记着个数: 它们的结束标签要成对吃掉,
-	// 不然一个多余的 </div> 会把栈里真正的某一层 (甚至包着表单的那层) 提前弹掉。
+	// Elements turned into leaves because they were too deep, counted per tag name: their end tags
+	// have to be eaten in pairs, otherwise one surplus </div> pops some real level off the stack
+	// early (possibly the very level wrapping the form).
 	leaves := map[string]int{}
-	// 栈里每个标签名当前打开了几个。结束标签先查它: 名字根本没打开过的孤立结束标签 O(1) 忽略,
-	// 不然每个都要把整个栈 (最多 432 层) 从头扫到尾 —— 恶意页面 200 万个 </x> 能拖 1.7 秒。
+	// How many of each tag name are currently open in the stack. An end tag checks this first: an
+	// orphan end tag whose name was never opened at all is ignored in O(1), otherwise every one of
+	// them would have to scan the whole stack (up to 432 levels) end to end -- a hostile page with
+	// 2,000,000 </x> can drag that out to 1.7 seconds.
 	open := map[string]int{}
 
 	push := func(n *html.Node) {
 		stack = append(stack, n)
 		open[n.Data]++
 	}
-	pop := func(to int) { // 栈截到 to 层 (保留 stack[:to])
+	pop := func(to int) { // cut the stack down to to levels (keep stack[:to])
 		for _, n := range stack[to:] {
-			// 计数归零就删键: 恶意页面里成千上万个互不相同的标签名 (<t1></t1><t2></t2> ……) 开了又关,
-			// 不删的话 map 只增不减, 一路涨到节点数上限 (实测多 14 MB)。读不到的键和 0 等价 (open[nm] <= 0 判断不变)。
+			// Delete the key once the count reaches zero: on a hostile page thousands upon thousands
+			// of mutually distinct tag names (<t1></t1><t2></t2> ...) are opened and closed again,
+			// and without the delete the map only ever grows, all the way up to the node cap
+			// (measured: 14 MB more). A key that is not there is equivalent to 0 (the open[nm] <= 0
+			// test is unchanged).
 			if open[n.Data]--; open[n.Data] <= 0 {
 				delete(open, n.Data)
 			}
@@ -110,7 +136,7 @@ func parseBounded(body []byte) (*html.Node, fallbackResult) {
 		case html.TextToken:
 			t := z.Text()
 			if len(bytes.TrimSpace(t)) == 0 {
-				continue // 纯空白不留: 省节点名额, 提取逻辑不看它
+				continue // pure whitespace is not kept: it saves node slots and the extraction logic never looks at it
 			}
 			cur.AppendChild(&html.Node{Type: html.TextNode, Data: string(t)})
 			nodes++
@@ -120,10 +146,11 @@ func parseBounded(body []byte) (*html.Node, fallbackResult) {
 		case html.StartTagToken, html.SelfClosingTagToken:
 			t := z.Token()
 			if t.Data == "form" && formAt != 0 {
-				continue // 嵌套的 <form>: 规范里忽略
+				continue // nested <form>: ignored per the spec
 			}
 			if t.Data == "option" || t.Data == "optgroup" {
-				// 选项的结束标签可以省略: 新选项出现就意味着上一个已经结束
+				// An option's end tag may be omitted: a new option appearing means the previous one
+				// has already ended
 				if top := stack[len(stack)-1]; top.Data == "option" && len(stack) > 1 {
 					pop(len(stack) - 1)
 					cur = stack[len(stack)-1]
@@ -138,7 +165,8 @@ func parseBounded(body []byte) (*html.Node, fallbackResult) {
 			if tt == html.SelfClosingTagToken && !textContainerElems[t.Data] {
 				continue
 			}
-			// 原始文本元素即使写成自闭合, 词法分析器接下来也会把它的内容当原始文本交出来, 所以照样入栈。
+			// Even when a raw-text element is written self-closing, the tokenizer will still hand
+			// over its content as raw text next, so it is pushed all the same.
 			depth := len(stack)
 			if depth < maxFallbackDepth ||
 				(depth < maxFallbackDepth+fallbackDepthReserve && (textContainerElems[t.Data] || formPartElems[t.Data])) {
@@ -155,7 +183,7 @@ func parseBounded(body []byte) (*html.Node, fallbackResult) {
 			if leaves[nm] > 0 {
 				leaves[nm]--
 				if leaves[nm] == 0 {
-					delete(leaves, nm) // 键不留: 敌意页面用几十万个不同标签名撑大这张表
+					delete(leaves, nm) // no key left behind: a hostile page pads this table out with hundreds of thousands of distinct tag names
 				}
 				continue
 			}
@@ -172,8 +200,10 @@ func parseBounded(body []byte) (*html.Node, fallbackResult) {
 	}
 }
 
-// parseDoc 解析一个页面: 标准解析器优先, 它报错 (嵌套超过 512 层) 才退到 parseBounded。
-// fallback 说明走了后备; truncated 说明后备树撞到了节点数上限、后面的字节被忽略。
+// parseDoc parses one page: the standard parser comes first, and only when it errors out (nesting
+// beyond 512 levels) does it fall back to parseBounded.
+// fallback says the fallback was taken; truncated says the fallback tree hit the node cap and the
+// bytes after that were ignored.
 func parseDoc(body []byte) (doc *html.Node, fallback, truncated bool) {
 	doc, err := html.Parse(bytes.NewReader(body))
 	if err == nil {

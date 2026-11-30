@@ -10,8 +10,10 @@ import (
 	"testing"
 )
 
-// 自定义地址属性 (ajaxurl、loadurl、_src ……) 这一档是新收的来源。取值里带动作词的地址不收,
-// 即使 IsDangerous 的 13 个英文关键词认不出 (clear2、close2、disable3 ……)。
+// Custom URL attributes (ajaxurl, loadurl, _src ...) are a newly collected
+// source. A URL whose value carries an action verb is not collected, even when
+// IsDangerous's 13 English keywords do not recognise it (clear2, close2,
+// disable3 ...).
 func TestCustomURLAttrValuesWithVerbsAreNotCollected(t *testing.T) {
 	body := `<html><body>
 <div ajaxurl="/cart/clear2?x=1"></div>
@@ -26,14 +28,14 @@ func TestCustomURLAttrValuesWithVerbsAreNotCollected(t *testing.T) {
 	for _, bad := range []string{"/cart/clear2", "/account/close2", "/panel/disable3", "/panel/disable4", "/ops/rm-all"} {
 		for _, l := range links {
 			if strings.Contains(l, bad) {
-				t.Errorf("取值里带动作词的自定义属性地址不该被收: %s", l)
+				t.Errorf("a custom-attribute URL whose value carries an action verb should not be collected: %s", l)
 			}
 		}
 	}
-	// 对照: 无害的接口地址照常收。
+	// control: harmless API URLs are still collected.
 	for _, want := range []string{"https://a.com/api/search?q=1", "https://a.com/items/list-more"} {
 		if !hasLink(links, want) {
-			t.Errorf("无害的自定义属性地址应当照常收: %s, 实际 %v", want, links)
+			t.Errorf("a harmless custom-attribute URL should still be collected: %s, got %v", want, links)
 		}
 	}
 }
@@ -46,19 +48,21 @@ func TestCustomValueHasVerbTable(t *testing.T) {
 		"/news/closed-captions": false, "/products?q=clear": false,
 	} {
 		if got := customValueHasVerb(v); got != want {
-			t.Errorf("customValueHasVerb(%q) = %v, 想要 %v", v, got, want)
+			t.Errorf("customValueHasVerb(%q) = %v, want %v", v, got, want)
 		}
 	}
 }
 
-// 敌意页面: 深嵌套没闭合,后面跟几十万对互不相同的标签名。leaves 这张表以前不删键,
-// 会随标签名种类线性变大 (和 open 表同样的问题)。
+// A hostile page: deep nesting left unclosed, followed by several hundred
+// thousand pairs of mutually distinct tag names. The leaves table used not to
+// delete keys, so it grew linearly with the number of distinct tag names (the
+// same problem as the open table).
 func TestFallbackLeavesMapIsCleanedUp(t *testing.T) {
 	const distinct = 290000
 	build := func(unique bool) []byte {
 		var b strings.Builder
 		b.WriteString("<html><body>")
-		b.WriteString(strings.Repeat("<div>", 520)) // 超过 512 层: 走后备树;不闭合
+		b.WriteString(strings.Repeat("<div>", 520)) // more than 512 levels: takes the fallback tree; not closed
 		for i := 0; i < distinct; i++ {
 			if unique {
 				fmt.Fprintf(&b, "<t%06d>x</t%06d>", i, i)
@@ -79,13 +83,14 @@ func TestFallbackLeavesMapIsCleanedUp(t *testing.T) {
 	}
 	same, uniq := alloc(build(false)), alloc(build(true))
 	if uniq > same+6<<20 {
-		t.Errorf("互不相同的标签名多分配了 %.1f MB (同名页面 %.1f MB, 不同名页面 %.1f MB), leaves 表的键没清",
+		t.Errorf("mutually distinct tag names allocated %.1f MB more (same-name page %.1f MB, distinct-name page %.1f MB), the keys of the leaves table were not cleared",
 			float64(uniq-same)/(1<<20), float64(same)/(1<<20), float64(uniq)/(1<<20))
 	}
 }
 
-// 落地地址只把主机名转小写, 路径、查询、片段的大小写必须原样保留 —— 区分大小写的服务器
-// (Linux 上的 /Page.aspx?ID=Abc) 靠这个才找得到页面。
+// The landing URL lowercases the hostname only; the case of the path, the query
+// and the fragment must be preserved exactly as it is -- a case-sensitive server
+// (/Page.aspx?ID=Abc on Linux) relies on this to find the page at all.
 func TestRedirectLandingFoldsOnlyTheHostCase(t *testing.T) {
 	var srv *httptest.Server
 	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -110,10 +115,10 @@ func TestRedirectLandingFoldsOnlyTheHostCase(t *testing.T) {
 			found = true
 		}
 		if strings.Contains(p, "LOCALHOST") || strings.Contains(p, "/page?id=abc") {
-			t.Errorf("页面地址里的主机应当小写、路径和查询保持原样, 实际 %s", p)
+			t.Errorf("the host in the page URL should be lowercase while the path and query stay as they are, got %s", p)
 		}
 	}
 	if !found {
-		t.Errorf("落地页应当登记为 %s, 实际 %v", want, c.Pages())
+		t.Errorf("the landing page should be registered as %s, got %v", want, c.Pages())
 	}
 }

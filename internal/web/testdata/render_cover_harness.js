@@ -1,5 +1,5 @@
-// 在 node 的 vm 里跑完整的 app.js (DOM 全部换成桩), 然后用不可信的主机名调用 renderCover, 把渲染出的 HTML 交回给 Go 测试检查。
-// 用法: node render_cover_harness.js <ui 目录> <覆盖留档 JSON>
+// Run the whole of app.js inside node's vm (the DOM is entirely replaced by stubs), then call renderCover with an untrusted hostname and hand the rendered HTML back to the Go test for checking.
+// Usage: node render_cover_harness.js <ui directory> <coverage record JSON>
 const fs = require('fs'), path = require('path'), vm = require('vm');
 const dir = process.argv[2];
 const cov = JSON.parse(process.argv[3]);
@@ -21,7 +21,7 @@ const doc = {
 };
 const store = { getItem() { return null; }, setItem() {}, removeItem() {} };
 const ctx = {
-  document: doc, localStorage: store, sessionStorage: store, navigator: { language: 'zh-CN' },
+  document: doc, localStorage: store, sessionStorage: store, navigator: { language: 'en' },
   fetch: () => Promise.reject(new Error('offline')), window: stub(), console, setTimeout, clearTimeout,
   requestAnimationFrame: () => 0, EventSource: function () { return stub(); },
   location: { hash: '', href: 'http://127.0.0.1/' }, history: stub(),
@@ -31,10 +31,7 @@ vm.createContext(ctx);
 vm.runInContext(i18n + '\n' + app, ctx);
 ctx.covInput = cov;
 vm.runInContext(`
-for (const lang of ['zh', 'en']) {
-  setLang(lang);
-  renderCover({ scan: { state: 'done', target: 'https://t.example.com', opts: {}, summary: { pages: 10, requests: 100, coverage: covInput } }, caps: new Set() });
-  out[lang] = document.querySelector('#lvCover').innerHTML;
-}
+renderCover({ scan: { state: 'done', target: 'https://t.example.com', opts: {}, summary: { pages: 10, requests: 100, coverage: covInput } }, caps: new Set() });
+out.en = document.querySelector('#lvCover').innerHTML;
 `, ctx);
 process.stdout.write(JSON.stringify(ctx.out));

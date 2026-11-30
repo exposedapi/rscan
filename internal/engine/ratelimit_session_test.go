@@ -13,8 +13,10 @@ import (
 	"github.com/r1s1226/rscan/internal/scanner"
 )
 
-// 登录凭据检查: 限速的错误页上看不出登录态, 不能得出「凭据没生效」的假结论。
-// 两次请求照旧都发 (第一次限速也不跳过第二次), 只是结论改成没有结论。
+// The login-credential check: a rate limited error page shows nothing of the login state, so the
+// false conclusion "the credentials did not work" must not be drawn from it.
+// Both requests are still sent as before (a rate limit on the first does not skip the second), only
+// the conclusion becomes no conclusion.
 func TestCheckSessionRateLimitedIsInconclusive(t *testing.T) {
 	run := func(handler func(n int, w http.ResponseWriter, r *http.Request)) (scanner.SessionState, int64, []string) {
 		var hits atomic.Int64
@@ -47,7 +49,8 @@ func TestCheckSessionRateLimitedIsInconclusive(t *testing.T) {
 		}
 	}
 
-	// 第一次限速: 仍发第二次 (请求序列不变), 结论是没有结论, 日志说明原因。
+	// The first one is rate limited: the second is still sent (the request sequence is unchanged),
+	// the conclusion is no conclusion, and the log explains why.
 	st, hits, logs := run(func(n int, w http.ResponseWriter, r *http.Request) {
 		if n == 1 {
 			limited(w)
@@ -55,10 +58,10 @@ func TestCheckSessionRateLimitedIsInconclusive(t *testing.T) {
 		}
 		page(w, r)
 	})
-	if st != scanner.SessionNone || hits != 2 || !strings.Contains(strings.Join(logs, "\n"), "无法验证登录凭据: 目标在限速 (HTTP 429)") {
-		t.Errorf("第一次限速: state=%v hits=%d logs=%q", st, hits, logs)
+	if st != scanner.SessionNone || hits != 2 || !strings.Contains(strings.Join(logs, "\n"), "could not verify the login credentials: the target is rate limiting (HTTP 429)") {
+		t.Errorf("first one rate limited: state=%v hits=%d logs=%q", st, hits, logs)
 	}
-	// 第二次限速。
+	// The second one is rate limited.
 	st, hits, logs = run(func(n int, w http.ResponseWriter, r *http.Request) {
 		if n == 2 {
 			limited(w)
@@ -67,16 +70,16 @@ func TestCheckSessionRateLimitedIsInconclusive(t *testing.T) {
 		page(w, r)
 	})
 	if st != scanner.SessionNone || hits != 2 || len(logs) != 1 {
-		t.Errorf("第二次限速: state=%v hits=%d logs=%q", st, hits, logs)
+		t.Errorf("second one rate limited: state=%v hits=%d logs=%q", st, hits, logs)
 	}
-	// 两次都限速: 只说一次。
+	// Both are rate limited: it is said only once.
 	st, hits, logs = run(func(n int, w http.ResponseWriter, r *http.Request) { limited(w) })
 	if st != scanner.SessionNone || hits != 2 || len(logs) != 1 {
-		t.Errorf("两次都限速: state=%v hits=%d logs=%q", st, hits, logs)
+		t.Errorf("both rate limited: state=%v hits=%d logs=%q", st, hits, logs)
 	}
-	// 对照: 没有限速, 凭据生效, 与以前一样。
+	// control: no rate limiting, the credentials work, same as before.
 	st, hits, logs = run(func(n int, w http.ResponseWriter, r *http.Request) { page(w, r) })
-	if st != scanner.SessionActive || hits != 2 || strings.Contains(strings.Join(logs, "\n"), "限速") {
-		t.Errorf("没有限速: state=%v hits=%d logs=%q", st, hits, logs)
+	if st != scanner.SessionActive || hits != 2 || strings.Contains(strings.Join(logs, "\n"), "rate limit") {
+		t.Errorf("no rate limiting: state=%v hits=%d logs=%q", st, hits, logs)
 	}
 }

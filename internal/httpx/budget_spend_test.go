@@ -10,12 +10,12 @@ import (
 	"github.com/r1s1226/rscan/internal/config"
 )
 
-// spend 的账: 被预算拒绝的调用不留下计数 (R5F)。
+// spend's ledger: a call refused by the budget leaves no count behind (R5F).
 //
-// 评审 R5 实测: 预算 200、八个协程并发时 Sent() 报告 208~212 (改动之前 200~201), 真实的传输调用数始终正好是 200。
-// 原因是"先加一再比较"——预算用尽的那一刻每个并发的调用方都先把计数加上去、再被拒绝。
-// 报告里的"已发请求数"因此会超过使用者设的上限, 看上去像预算被突破。放行的集合本来就是对的 (恰好前 budget 个),
-// 改成比较并交换之后被拒绝的调用不再留下计数。
+// Measured in review R5: with a budget of 200 and eight goroutines running concurrently, Sent() reported 208~212 (200~201 before the change), while the real number of transport calls was always exactly 200.
+// The cause is "increment then compare" -- at the moment the budget runs out, every concurrent caller first adds to the counter and is only then refused.
+// The "requests sent" in the report therefore exceeds the cap the user set, which looks as if the budget had been breached. The admitted set was right all along (exactly the first budget calls),
+// and after switching to compare-and-swap a refused call no longer leaves a count behind.
 
 func budgetClient(t *testing.T, budget int) *Client {
 	t.Helper()
@@ -24,32 +24,32 @@ func budgetClient(t *testing.T, budget int) *Client {
 	})
 }
 
-// 顺序调用也能确定地复现: 预算用尽之后再调用 spend, 计数不再往上走。
+// sequential calls reproduce it deterministically too: calling spend after the budget is exhausted no longer moves the counter up.
 func TestSpendDoesNotCountRejectedCalls(t *testing.T) {
 	const budget = 5
 	c := budgetClient(t, budget)
 	for i := 0; i < 20; i++ {
 		err := c.spend()
 		if i < budget && err != nil {
-			t.Fatalf("第 %d 次应放行: %v", i+1, err)
+			t.Fatalf("call %d should be admitted: %v", i+1, err)
 		}
 		if i >= budget && !errors.Is(err, ErrBudgetExhausted) {
-			t.Fatalf("第 %d 次应被预算拒绝, 实际 %v", i+1, err)
+			t.Fatalf("call %d should be refused by the budget, got %v", i+1, err)
 		}
 	}
 	if c.Sent() != budget {
-		t.Errorf("被拒绝的调用不该留下计数: Sent=%d, 期望 %d", c.Sent(), budget)
+		t.Errorf("a refused call should leave no count behind: Sent=%d, want %d", c.Sent(), budget)
 	}
 	if c.Remaining() != 0 {
-		t.Errorf("预算用尽后 Remaining 应为 0, 实际 %d", c.Remaining())
+		t.Errorf("Remaining should be 0 once the budget is exhausted, got %d", c.Remaining())
 	}
 }
 
-// 并发: 放行的恰好是 budget 个, Sent 恰好等于 budget (不是 budget 加并发数)。
+// concurrency: exactly budget calls are admitted, and Sent is exactly budget (not budget plus the concurrency).
 //
-// 协程从一个关着的通道上同时起跑, 并且多跑几轮: 没有起跑线时, 先起的协程在后起的还没开始之前就把预算花光了,
-// 比较并交换根本不会遇到竞争 (评审用变异证明过: 让 spend 忽略 CompareAndSwap 的结果直接放行, 无起跑线的版本照样全绿,
-// 有起跑线的版本第 6 轮就报 "放行 232、Sent 200")。
+// The goroutines all start at once off a closed channel, and several rounds are run: with no starting line the goroutines that start first spend the whole budget before the later ones even begin,
+// and compare-and-swap never meets any contention at all (proved in review by mutation: make spend ignore the result of CompareAndSwap and admit outright, and the version without a starting line still comes up all green,
+// while the version with one reports "admitted 232, Sent 200" by round 6).
 func TestSpendConcurrentAdmitsExactlyTheBudget(t *testing.T) {
 	const budget, workers, each, rounds = 200, 32, 100, 100
 	for round := 0; round < rounds; round++ {
@@ -72,25 +72,25 @@ func TestSpendConcurrentAdmitsExactlyTheBudget(t *testing.T) {
 		close(gate)
 		wg.Wait()
 		if admitted.Load() != budget || c.Sent() != budget {
-			t.Fatalf("第 %d 轮: 放行数与 Sent 都应恰好是 %d: 放行 %d, Sent %d", round, budget, admitted.Load(), c.Sent())
+			t.Fatalf("round %d: the admitted count and Sent should both be exactly %d: admitted %d, Sent %d", round, budget, admitted.Load(), c.Sent())
 		}
 	}
 }
 
-// 控制: 没有预算上限 (MaxRequests = 0) 时每个调用照样计数、永不被拒; Remaining 报"很多"。
+// control: with no budget cap (MaxRequests = 0) every call is still counted and never refused; Remaining reports "a lot".
 func TestSpendWithoutBudgetCountsEveryCall(t *testing.T) {
 	c := budgetClient(t, 0)
 	for i := 0; i < 1000; i++ {
 		if err := c.spend(); err != nil {
-			t.Fatalf("没有预算上限不该拒绝: %v", err)
+			t.Fatalf("with no budget cap nothing should be refused: %v", err)
 		}
 	}
 	if c.Sent() != 1000 || c.Remaining() < 1<<20 {
-		t.Errorf("无上限时应照常计数: Sent=%d Remaining=%d", c.Sent(), c.Remaining())
+		t.Errorf("counting should go on as usual when there is no cap: Sent=%d Remaining=%d", c.Sent(), c.Remaining())
 	}
 }
 
-// 控制: 经过 Do 的整条路径——预算 3, 请求 10 个, 真实的传输调用恰好 3 次, Sent 恰好 3, 其余以 ErrBudgetExhausted 失败。
+// control: the whole path through Do -- budget 3, 10 requests, exactly 3 real transport calls, Sent exactly 3, the rest failing with ErrBudgetExhausted.
 func TestDoStopsAtTheBudgetAndSentMatchesTransportCalls(t *testing.T) {
 	const budget = 3
 	c, rt := newScriptedClient(t, nil, func(cfg *config.Config) { cfg.MaxRequests = budget })
@@ -101,6 +101,6 @@ func TestDoStopsAtTheBudgetAndSentMatchesTransportCalls(t *testing.T) {
 		}
 	}
 	if rt.totalCalls() != budget || c.Sent() != budget || exhausted != 10-budget {
-		t.Errorf("传输调用 %d、Sent %d、被预算拒绝 %d, 期望 %d、%d、%d", rt.totalCalls(), c.Sent(), exhausted, budget, budget, 10-budget)
+		t.Errorf("transport calls %d, Sent %d, refused by the budget %d, want %d, %d, %d", rt.totalCalls(), c.Sent(), exhausted, budget, budget, 10-budget)
 	}
 }

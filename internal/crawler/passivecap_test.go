@@ -2,12 +2,15 @@ package crawler
 
 import "testing"
 
-// 归档配额丢掉多少必须记下来。
+// How much the archive quota throws away has to be recorded.
 //
-// 这道上限是实测里覆盖面损失最大的一处: 某科研站归并出 2159 个不同端点,
-// 800 的配额只留了三分之一。而它和页数/深度那两道不一样 ——
-// 被丢掉的端点连注入点都不会登记, 那部分资产整个没进过视野。
-// 不记下来就没法在结尾如实交代, "未发现漏洞"会被当成"这个站点干净"。
+// This cap is the single biggest coverage loss seen in real measurements: one
+// research site merged out 2159 distinct endpoints, and a quota of 800 kept only
+// a third of them. And it is unlike the page-count and depth caps -- a dropped
+// endpoint does not even get an injection point registered, so that part of the
+// asset never entered the field of view at all.
+// Without recording it there is no way to give an honest account at the end, and
+// "no vulnerabilities found" gets taken to mean "this site is clean".
 func TestPassiveCapIsRecorded(t *testing.T) {
 	c := gateCrawler(t)
 	c.MaxPassiveEndpoints = 10
@@ -20,21 +23,22 @@ func TestPassiveCapIsRecorded(t *testing.T) {
 
 	dropped, limit := c.PassiveCapped()
 	if limit != 10 {
-		t.Errorf("记下来的配额应当是 10, 实际 %d", limit)
+		t.Errorf("the recorded quota should be 10, got %d", limit)
 	}
 	if dropped <= 0 {
-		t.Fatalf("归并出 %d 个端点、配额 10, 应当记下丢掉的个数, 实际 %d", st.Distinct, dropped)
+		t.Fatalf("%d endpoints merged out, quota 10, the number dropped should be recorded, got %d", st.Distinct, dropped)
 	}
 	if got := st.Endpoints + dropped; got != st.Distinct {
-		t.Errorf("采纳 %d + 丢弃 %d 应当等于归并出的 %d, 实际 %d",
+		t.Errorf("adopted %d + dropped %d should equal the %d merged out, got %d",
 			st.Endpoints, dropped, st.Distinct, got)
 	}
 }
 
-// 没被截断时不该记下任何丢弃。
+// When nothing was truncated, no drop should be recorded.
 //
-// 误报截断的后果是每次扫描结尾都挂一条"你只扫了一部分",
-// 久了使用者就不看了, 真截断那次也会被略过。
+// Falsely reporting truncation means every scan ends with a "you only scanned
+// part of it" line hanging off it; before long the user stops reading it, and
+// the one time it really was truncated gets skipped over too.
 func TestNoPassiveCapWhenUnderLimit(t *testing.T) {
 	c := gateCrawler(t)
 	c.MaxPassiveEndpoints = 100
@@ -46,6 +50,6 @@ func TestNoPassiveCapWhenUnderLimit(t *testing.T) {
 	c.AbsorbPassive(raw)
 
 	if dropped, _ := c.PassiveCapped(); dropped != 0 {
-		t.Errorf("没超过配额时不该记下丢弃, 实际 %d", dropped)
+		t.Errorf("nothing should be recorded as dropped when the quota was not exceeded, got %d", dropped)
 	}
 }

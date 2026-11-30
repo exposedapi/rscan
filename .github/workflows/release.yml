@@ -1,16 +1,17 @@
 name: Release
 
-# 推 v 开头的 tag 时交叉编译并发布。
+# Cross-compile and publish when a tag starting with v is pushed.
 #
-# 这个流程存在的理由很直接: 没装 Go 的人现在没法用这个工具, 而安全工具的
-# 用户里这一类不在少数。装 Go 工具链再等一次编译, 和下一个压缩包解开就跑,
-# 是完全不同的门槛。
+# The reason this workflow exists is very direct: people who have not installed Go currently
+# cannot use this tool, and among the users of a security tool that group is not a small one.
+# Installing the Go toolchain and then waiting through a compile, versus downloading an archive
+# and running it as soon as it is unpacked, are completely different barriers to entry.
 on:
   push:
     tags: ["v*"]
 
 permissions:
-  contents: write # 建 Release 要写权限
+  contents: write # creating a Release needs write permission
 
 jobs:
   release:
@@ -23,13 +24,14 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      # 六个目标全部在 ubuntu 上交叉编译 —— 这个项目没有 cgo,
-      # 分平台的部分都靠 _windows.go / _other.go 的构建约束切换,
-      # 所以不需要为每个平台各开一台 runner。
+      # All six targets are cross-compiled on ubuntu -- this project has no cgo,
+      # the platform-specific parts are all switched by the build constraints of
+      # _windows.go / _other.go, so there is no need to spin up one runner per platform.
       #
-      # CGO_ENABLED=0: 静态链接, Linux 用户不用操心 runner 的 glibc
-      # 比自己机器上的新。-trimpath: 二进制里不留构建机的绝对路径。
-      - name: 交叉编译
+      # CGO_ENABLED=0: static linking, so Linux users do not have to worry about the runner's
+      # glibc being newer than the one on their own machine. -trimpath: the binary keeps no
+      # absolute paths from the build machine.
+      - name: cross-compile
         shell: bash
         run: |
           set -euo pipefail
@@ -52,13 +54,14 @@ jobs:
             fi
             rm -rf "dist/${name}"
           done
-          # 只对产物算, 不要把 SHA256SUMS.txt 自己也算进去
+          # Only compute it over the artifacts; do not include SHA256SUMS.txt itself
           (cd dist && sha256sum rscan-* > SHA256SUMS.txt)
           ls -l dist
 
-      # 版本号是 -ldflags 注进去的, 注错了二进制照样能跑, 只是会一直报错版本。
-      # 在这儿对一次, 比发出去之后被人发现便宜得多。
-      - name: 核对注入的版本号
+      # The version number is injected by -ldflags; if it is injected wrongly the binary still
+      # runs, it just reports the wrong version forever. Checking it once here is far cheaper
+      # than having someone discover it after the release has gone out.
+      - name: check the injected version number
         shell: bash
         run: |
           set -euo pipefail
@@ -67,22 +70,24 @@ jobs:
             -ldflags "-X github.com/r1s1226/rscan/internal/report.Version=${ver}" \
             -o /tmp/rscan-check ./cmd/rscan
           got="$(/tmp/rscan-check version)"
-          echo "版本输出: ${got}"
+          echo "version output: ${got}"
           test "${got}" = "rscan v${ver}"
 
-      # 同一个 tag 可能被重打: 想换掉首发版本, 或者重写过历史之后 tag 要重新指向。
-      # 那时 gh release create 会以 "a release with the same tag name already
-      # exists" 失败, 而这种情况下该做的是把产物换成新的, 不是让流水线红一条。
+      # The same tag may be re-cut: to replace the first published build, or because the tag has
+      # to point somewhere else after history was rewritten. gh release create then fails with
+      # "a release with the same tag name already exists", and in that situation the right thing
+      # to do is to swap the artifacts for the new ones, not to turn the pipeline red.
       #
-      # 用 runner 自带的 gh, 不引第三方 action: 安全工具的发布流程多挂一个
-      # 外部依赖, 就多一条供应链。
-      - name: 建 Release (已存在就只换产物)
+      # Use the gh that ships with the runner, do not pull in a third-party action: every extra
+      # external dependency hung on the release process of a security tool is one more supply
+      # chain.
+      - name: create the Release (if it exists, only swap the artifacts)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            echo "Release $GITHUB_REF_NAME 已存在, 覆盖产物"
+            echo "Release $GITHUB_REF_NAME already exists, overwriting the artifacts"
             gh release upload "$GITHUB_REF_NAME" dist/* --clobber
           else
             gh release create "$GITHUB_REF_NAME" dist/* \

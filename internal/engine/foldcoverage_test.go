@@ -14,8 +14,9 @@ import (
 	"github.com/r1s1226/rscan/internal/httpx"
 )
 
-// routeSite 是个取值路由站点: 首页链向 /idx?page=<处理器名> 二十个不同的取值
-// (取值是字母串, 既不是数字翻页也不是动词, 属于"看页面"类的路由参数)。
+// routeSite is a value-routed site: the home page links to /idx?page=<handler name> with twenty
+// different values (the values are letter strings, neither numeric paging nor a verb, so they are
+// route parameters of the "look at a page" kind).
 func routeSite(t *testing.T) *httptest.Server {
 	t.Helper()
 	mux := http.NewServeMux()
@@ -57,39 +58,40 @@ func crawlRoutes(t *testing.T) (*config.Config, *crawler.Crawler, *httpx.Client)
 	return cfg, cw, cli
 }
 
-// 取值路由里超出名额的取值是有意折叠, 不是截断: 要如实交代 (留档和日志), 但不能算进
-// "被上限截断", 否则使用者会去加大一个根本没卡住的上限。
+// The values beyond the quota in a value-routed URL are a deliberate fold, not a truncation: it
+// has to be accounted for honestly (in the record and in the log), but it must not count as
+// "truncated by a cap", or the user will go off to raise a cap that is not binding at all.
 func TestRouteFoldIsReportedButIsNotATruncation(t *testing.T) {
 	cfg, cw, cli := crawlRoutes(t)
 	if cw.RouteCollapsed() == 0 {
-		t.Fatalf("二十个取值超过了每路径的名额, 应当有折叠, 实际 0 (测试前提不成立)")
+		t.Fatalf("twenty values exceed the per-path quota, there should be folds, got 0 (test precondition not met)")
 	}
 	cov := collectCoverage(cfg, cw, cli, 0, nil)
 	if cov != nil {
-		t.Errorf("折叠不是截断, 没有别的上限撞顶时不该写覆盖留档 (命令行 JSON 要跟以前一样): %+v", cov)
+		t.Errorf("a fold is not a truncation, no coverage record should be written when no other cap was reached (the command line JSON must stay as it was): %+v", cov)
 	}
 
 	sink := &memSink{}
 	reportFolds(cw, sink)
 	got := sink.joined()
-	if !strings.Contains(got, "取值路由") || !strings.Contains(got, "照常检测") {
-		t.Errorf("日志要交代折叠了多少、参数仍会检测: %s", got)
+	if !strings.Contains(got, "value-routed") || !strings.Contains(got, "still tested") {
+		t.Errorf("the log must account for how many were folded and that the parameters are still tested: %s", got)
 	}
-	// 也不该出现在"被上限截断"的那一段里。
+	// It must not appear in the "truncated by a cap" section either.
 	sink2 := &memSink{}
 	reportCaps(cfg, cw, 0, sink2)
-	if strings.Contains(sink2.joined(), "取值路由") {
-		t.Errorf("折叠不该混进截断汇总: %s", sink2.joined())
+	if strings.Contains(sink2.joined(), "value-routed") {
+		t.Errorf("a fold must not get mixed into the truncation summary: %s", sink2.joined())
 	}
 }
 
-// 什么都没折叠时一句话都不说。
+// When nothing was folded, not a word is said.
 func TestNoFoldNoticeWhenNothingFolded(t *testing.T) {
 	srv := farm(t, 3)
 	_, cw, _ := crawled(t, srv, 500, 0)
 	sink := &memSink{}
 	reportFolds(cw, sink)
 	if sink.count() != 0 {
-		t.Errorf("没有折叠却说话了: %q", sink.joined())
+		t.Errorf("nothing was folded yet something was said: %q", sink.joined())
 	}
 }

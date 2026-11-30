@@ -18,16 +18,16 @@ import (
 	"github.com/r1s1226/rscan/internal/config"
 )
 
-// 这个文件守的是 HTML 加固包 (H2) 复审证明过的几处问题的修复:
-//   1. 跳转落点主机名带大写 -> 同源判断 / 注入点登记要和 normalizeURL 折小写的链接一致;
-//   2. 用户的 --exclude / --include 正则要对"人读得懂的写法"生效 (config 包里另有单元测试);
-//   3. 事件处理器里不带斜杠的相对字面量 (confirm 之后的 delUser.do?id=3) 一个请求都不发;
-//      javascript: 脚本体和处理器里的完整地址两个读取面整体撤掉, 读取面与 BASE 完全一致 (extract_jsliteral_test.go);
-//   4. 后备解析器的孤立结束标签不能把整个栈扫一遍;
-//   5. 子文档 (noscript / 注释 / noframes / iframe) 里触发的后备旗标要并进页面级结果。
+// This file guards the fixes for the several problems the review of the HTML hardening pack (H2) proved:
+//   1. an uppercase hostname in the redirect landing -> the same-origin decision / the injection-point registration must agree with the links normalizeURL lowercased;
+//   2. the user's --exclude / --include regexes must take effect on "a human-readable form" (the config package has its own unit test as well);
+//   3. a relative literal without a slash in an event handler (the delUser.do?id=3 after a confirm) sends no request at all;
+//      the two read surfaces -- the javascript: script body and the full URLs in handlers -- are withdrawn wholesale, so the read surface is exactly identical to BASE (extract_jsliteral_test.go);
+//   4. a stray end tag in the fallback parser must not scan the whole stack;
+//   5. the fallback flags raised inside a sub-document (noscript / comment / noframes / iframe) must be merged into the page-level result.
 
-// htmlFixServer 起一个本地服务, 记录收到的每个请求 (路径 + 查询串); pages 以路径为键给出 HTML 页面,
-// /app.js 回 JS, 其余回空页面。
+// htmlFixServer starts a local server that records every request it receives (path + query string); pages gives HTML pages keyed by path,
+// /app.js returns JS, everything else returns an empty page.
 func htmlFixServer(t *testing.T, pages map[string]string) (*httptest.Server, func() []string) {
 	t.Helper()
 	var mu sync.Mutex
@@ -67,11 +67,11 @@ func htmlFixHas(hits []string, sub string) bool {
 	return false
 }
 
-// ---------------- 1. 跳转落点主机名带大写 ----------------
+// ---------------- 1. uppercase hostname in the redirect landing ----------------
 
-// 302 到 http://LOCALHOST:port/page (IIS / NetBIOS 的企业环境常见写法)。落点页里的链接过了 normalizeURL, 主机名是小写;
-// base 不折小写的话, mineScripts 的同源判断 (u.Host != base.Host) 把自己的脚本当成外站的, 整批不抓,
-// 脚本里写明的接口和参数就丢了。
+// A 302 to http://LOCALHOST:port/page (a common form in IIS / NetBIOS enterprise environments). The links in the landing page went through normalizeURL, so the hostname is lowercase;
+// if base is not lowercased, the same-origin decision in mineScripts (u.Host != base.Host) treats the site's own scripts as off-site ones and fetches none of the batch,
+// and the APIs and parameters spelled out in the scripts are lost.
 func TestRedirectToUpperCaseHostStillMinesSameOriginScripts(t *testing.T) {
 	var srv *httptest.Server
 	var mu sync.Mutex
@@ -102,31 +102,31 @@ func TestRedirectToUpperCaseHostStillMinesSameOriginScripts(t *testing.T) {
 	h := strings.Join(hits, " ")
 	mu.Unlock()
 	if !strings.Contains(h, "/app.js") {
-		t.Fatalf("落点主机名带大写时, 同源脚本没有被抓去挖: %s", h)
+		t.Fatalf("with an uppercase landing hostname, the same-origin script was not fetched to be mined: %s", h)
 	}
 	found := false
 	for _, p := range c.Points() {
 		if p.Name == "secretparam" {
 			found = true
-			// 脚本里挖出来的端点登记成注入点时, 地址里的主机名是小写 (和页面里的链接同一个写法),
-			// 不能是跳转落点的大写 —— 否则同一个站按大小写各登记一份。
+			// when an endpoint mined from a script is registered as an injection point, the hostname in the URL is lowercase (the same form as the links in the page),
+			// not the uppercase of the redirect landing -- otherwise the same site gets one registration per letter case.
 			if !strings.HasPrefix(p.Base.URL, "http://localhost:") {
-				t.Errorf("挖出来的注入点地址应当是小写主机: %s", p.Base.URL)
+				t.Errorf("the mined injection point URL should have a lowercase host: %s", p.Base.URL)
 			}
 		}
 	}
 	if !found {
-		t.Errorf("脚本里写明的参数 secretparam 没有登记成注入点")
+		t.Errorf("the parameter secretparam spelled out in the script was not registered as an injection point")
 	}
-	// 登记顺序里的第一个注入点 (落点页自己的查询参数之前就登记的那批) 也不该带大写主机
+	// the first injection point in registration order (the batch registered before the landing page's own query parameters) must not carry an uppercase host either
 	for i, p := range c.Points() {
 		if strings.Contains(p.Base.URL, "LOCALHOST") {
-			t.Errorf("第 %d 个注入点带着大写主机: %s", i, p.Base.URL)
+			t.Errorf("injection point %d carries an uppercase host: %s", i, p.Base.URL)
 		}
 	}
 }
 
-// 同一个落点页的注入点不能按大小写各登记一份: 落点 URL (大写主机) 与页面里的链接 (小写主机) 是同一个站。
+// The injection points of one landing page must not be registered once per letter case: the landing URL (uppercase host) and the links in the page (lowercase host) are the same site.
 func TestRedirectToUpperCaseHostDoesNotDuplicatePoints(t *testing.T) {
 	var srv *httptest.Server
 	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -148,28 +148,28 @@ func TestRedirectToUpperCaseHostDoesNotDuplicatePoints(t *testing.T) {
 	seen := map[string]string{}
 	for _, p := range c.Points() {
 		if strings.Contains(p.Base.URL, "LOCALHOST") {
-			t.Errorf("注入点的地址里不该留着大写主机: %s %s %s", p.Location, p.Name, p.Base.URL)
+			t.Errorf("the injection point URL should not keep an uppercase host: %s %s %s", p.Location, p.Name, p.Base.URL)
 		}
 		u, err := url.Parse(p.Base.URL)
 		if err != nil {
 			continue
 		}
-		// 同一个"方法 + 主机(不分大小写) + 路径 + 位置 + 参数名"只能有一个注入点
+		// only one injection point per "method + host (case-insensitive) + path + location + parameter name"
 		key := strings.ToUpper(p.Base.Method) + " " + strings.ToLower(u.Host) + digitsToPlaceholder(u.Path) + " " + string(p.Location) + ":" + p.Name
 		if prev, dup := seen[key]; dup {
-			t.Errorf("注入点重复登记: %s (%s 与 %s)", key, prev, p.Base.URL)
+			t.Errorf("injection point registered twice: %s (%s and %s)", key, prev, p.Base.URL)
 		}
 		seen[key] = p.Base.URL
 	}
 	if len(seen) == 0 {
-		t.Fatal("一个注入点都没有, 用例本身失效了")
+		t.Fatal("not a single injection point, the case itself has become invalid")
 	}
 }
 
-// 落点页上挖出的脚本线索 (参数 / message 处理器 / gadget) 的键和页面清单同一个写法 (小写主机)。
-// 键里留着大写的话, 页面里指回自己的小写链接和落点会拆成两份, 扫描器 DOM 阶段多一次浏览器访问
-// (scanner 包里的 TestUpperCaseRedirectLandingIsOneDOMTarget 从目标数这一头守同一件事; 参数的键在那边守,
-// message / gadget 的键只能在这里直接看, 它们不进 BuildDOMTargets)。
+// The keys of the script hints mined on the landing page (parameters / message handlers / gadgets) use the same form as the page list (lowercase host).
+// If a key keeps the uppercase, the page's own lowercase link back to itself and the landing split into two, and the scanner's DOM stage spends one more browser visit
+// (TestUpperCaseRedirectLandingIsOneDOMTarget in the scanner package guards the same thing from the target-count end; the parameter keys are guarded there,
+// the message / gadget keys can only be looked at directly here, because they do not enter BuildDOMTargets).
 func TestRedirectToUpperCaseHostScriptHintKeysAreLowerCase(t *testing.T) {
 	var srv *httptest.Server
 	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -196,11 +196,11 @@ window.addEventListener('message', function(e){ document.getElementById('out').i
 	want := "http://localhost:" + port + "/page?x=1"
 	check := func(name string, keys []string) {
 		if len(keys) == 0 {
-			t.Errorf("%s: 用例失效, 落点页上没挖出任何线索", name)
+			t.Errorf("%s: the case is invalid, no hint at all was mined on the landing page", name)
 		}
 		for _, k := range keys {
 			if k != want {
-				t.Errorf("%s 的键应当是小写主机的落点 %s, 实际 %s", name, want, k)
+				t.Errorf("the %s key should be the landing with the lowercase host %s, got %s", name, want, k)
 			}
 		}
 	}
@@ -214,42 +214,42 @@ window.addEventListener('message', function(e){ document.getElementById('out').i
 	for k := range c.GadgetReads() {
 		gk = append(gk, k)
 	}
-	check("参数线索", pk)
-	check("message 处理器", mk)
+	check("parameter hint", pk)
+	check("message handler", mk)
 	check("gadget", gk)
 }
 
-// 头部里的同源判断 (headerURL) 不分主机大小写: base 带大写主机、头部写小写的同源路径, 照样算同源,
-// 而不是掉进"换了主机"那条路被 hostLooksReal 毙掉 (localhost 没有顶级域)。
+// The same-origin decision in the headers (headerURL) ignores host letter case: a base with an uppercase host and a same-origin path written in lowercase in the header still counts as same-origin,
+// instead of falling into the "the host changed" path and being killed off by hostLooksReal (localhost has no top-level domain).
 func TestHeaderURLSameOriginIgnoresHostCase(t *testing.T) {
 	base, _ := url.Parse("http://LOCALHOST:8080/page")
 	got := headerURL(base, "http://localhost:8080/csp-report")
 	if got != "http://localhost:8080/csp-report" {
-		t.Errorf("大小写不同的同源地址应当通过, 实际 %q", got)
+		t.Errorf("a same-origin URL differing in letter case should pass, got %q", got)
 	}
-	// 对照: 真正不同的主机仍然走"像不像主机名"那一关
+	// control: a genuinely different host still goes through the "does it look like a hostname" gate
 	if got := headerURL(base, "http://otherhost:8080/csp-report"); got != "" {
-		t.Errorf("没有顶级域的别的主机不该通过, 实际 %q", got)
+		t.Errorf("another host with no top-level domain should not pass, got %q", got)
 	}
 }
 
-// 反方向: base 是小写主机、头部里写的是大写主机 (CSP 里的 http://LOCALHOST:8080/x), 照样算同源。
-// 注意: resolve 末尾的 normalizeURL 本来就把链接主机折成小写, 所以 headerURL 里对 u.Host 的再折一次是纵深防御,
-// 去掉它输出不变 (等价变异); 这条测试守的是整体行为, 不是那一个调用。
+// The other direction: base is a lowercase host and the header writes an uppercase host (the http://LOCALHOST:8080/x in a CSP), it still counts as same-origin.
+// Caution: the normalizeURL at the end of resolve already lowercases the link host, so lowercasing u.Host once more inside headerURL is defence in depth,
+// removing it leaves the output unchanged (an equivalent mutation); this test guards the overall behaviour, not that one call.
 func TestHeaderURLUpperCaseHostInHeaderLowerBase(t *testing.T) {
 	base, _ := url.Parse("http://localhost:8080/page")
 	for _, raw := range []string{"http://LOCALHOST:8080/csp-report", "http://LocalHost:8080/csp-report", "//LOCALHOST:8080/csp-report"} {
 		if got := headerURL(base, raw); got != "http://localhost:8080/csp-report" {
-			t.Errorf("%q: 大写主机写法的同源地址应当通过并折成小写, 实际 %q", raw, got)
+			t.Errorf("%q: a same-origin URL written with an uppercase host should pass and be lowercased, got %q", raw, got)
 		}
 	}
-	// 对照: 另一个没有顶级域的主机 (大写也一样) 不通过
+	// control: another host with no top-level domain (uppercase is no different) does not pass
 	if got := headerURL(base, "http://OTHERHOST:8080/csp-report"); got != "" {
-		t.Errorf("没有顶级域的别的主机不该通过, 实际 %q", got)
+		t.Errorf("another host with no top-level domain should not pass, got %q", got)
 	}
 }
 
-// 对照: 落点就是小写主机 (绝大多数站点) 时, 行为没有任何变化, 脚本照挖。
+// control: when the landing is already a lowercase host (the vast majority of sites), the behaviour does not change at all and scripts are mined as before.
 func TestRedirectToLowerCaseHostStillMinesScripts(t *testing.T) {
 	var srv *httptest.Server
 	var mu sync.Mutex
@@ -279,14 +279,14 @@ func TestRedirectToLowerCaseHostStillMinesScripts(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	if !strings.Contains(strings.Join(hits, " "), "/app.js") {
-		t.Errorf("小写落点的脚本应当照常抓取: %v", hits)
+		t.Errorf("the scripts of a lowercase landing should be crawled as usual: %v", hits)
 	}
 }
 
-// ---------------- 2. --exclude / --include 对可读写法生效 (抓取层) ----------------
+// ---------------- 2. --exclude / --include take effect on the readable form (crawl layer) ----------------
 
-// 页面里的链接带中文 / 引号, normalizeURL 会把它们编码成 %XX; 用户照可读写法写的 --exclude 照样要排除它们。
-// (config 包里 TestInScopeRegexMatchesReadableAndEncodedForm 是单元测试, 这里验证整条抓取链路。)
+// The links in the page carry Chinese / quotes, and normalizeURL encodes them into %XX; an --exclude the user wrote in the readable form must still exclude them.
+// (TestInScopeRegexMatchesReadableAndEncodedForm in the config package is the unit test; here the whole crawl chain is verified.)
 func TestExcludeRegexStillExcludesEncodedLinks(t *testing.T) {
 	srv, hits := htmlFixServer(t, map[string]string{
 		"/": `<html><body>
@@ -300,20 +300,20 @@ func TestExcludeRegexStillExcludesEncodedLinks(t *testing.T) {
 	})
 	h := hits()
 	if !htmlFixHas(h, "op=ok") {
-		t.Errorf("对照: 没被排除的链接应当照常抓取: %v", h)
+		t.Errorf("control: a link that was not excluded should still be fetched: %v", h)
 	}
 	if htmlFixHas(h, "id=3") || htmlFixHas(h, "%E5%88%A0") {
-		t.Errorf("--exclude 删除 的链接不该被请求: %v", h)
+		t.Errorf("the link matching --exclude 删除 should not have been requested: %v", h)
 	}
 	if htmlFixHas(h, "/q?") {
-		t.Errorf("--exclude name='x' 的链接不该被请求: %v", h)
+		t.Errorf("the link matching --exclude name='x' should not have been requested: %v", h)
 	}
 }
 
-// ---------------- 3. 事件处理器里不带斜杠的相对字面量不读 ----------------
+// ---------------- 3. relative literals without a slash in an event handler are not read ----------------
 
-// confirm() 之后的 location.href='delUser.do?id=3' 是老站点最典型的删除写法。名字千奇百怪 (delUser / rm_item /
-// disableAccount), IsDangerous 只有十几个英文关键词, 拦不住 —— 所以不带斜杠的相对字面量一个请求都不发。
+// The location.href='delUser.do?id=3' after a confirm() is the most typical delete form on an old site. The names are wildly varied (delUser / rm_item /
+// disableAccount) and IsDangerous has only a dozen or so English keywords, so it cannot block them -- which is why a relative literal without a slash sends no request at all.
 func TestConfirmGuardedRelativeLiteralSendsNoRequest(t *testing.T) {
 	srv, hits := htmlFixServer(t, map[string]string{
 		"/": `<html><body>
@@ -329,15 +329,15 @@ func TestConfirmGuardedRelativeLiteralSendsNoRequest(t *testing.T) {
 	h := hits()
 	for _, bad := range []string{"delUser.do", "disableAccount.php", "rm_item.asp", "clearCache.action", "detail.php"} {
 		if htmlFixHas(h, bad) {
-			t.Errorf("不带斜杠的相对字面量不该被请求: %s, 实际 %v", bad, h)
+			t.Errorf("a relative literal without a slash should not have been requested: %s, got %v", bad, h)
 		}
 	}
 	if !htmlFixHas(h, "/ok-link") {
-		t.Errorf("对照: 普通链接应当照常抓取: %v", h)
+		t.Errorf("control: an ordinary link should be crawled as usual: %v", h)
 	}
 }
 
-// 提取层: 不带斜杠的相对写法 (含 ./ 开头、跳转动作齐全的) 一条都不产出; 以 / 开头的站内路径和原来一字不差。
+// Extraction layer: a relative form without a slash (including ones starting with ./ and ones with the full navigation action) produces not a single result; a rooted in-site path is word for word what it was.
 func TestRelativeHandlerLiteralsAreNotRead(t *testing.T) {
 	body := `<html><body>
 <div onclick="location.href='list.asp?cat=1'">a</div>
@@ -347,11 +347,11 @@ func TestRelativeHandlerLiteralsAreNotRead(t *testing.T) {
 <a href="javascript:location.href='rel.aspx?id=3'">e</a>
 </body></html>`
 	for _, l := range linksOf(t, "https://ex.com/dir/page.html", body) {
-		t.Errorf("不带斜杠的相对字面量不该产出: %s", l)
+		t.Errorf("a relative literal without a slash should produce nothing: %s", l)
 	}
 }
 
-// 对照: 以 / 开头的站内路径照原样读 —— 包括 confirm 之后的 (原来的行为一个字节没变, 不收紧也不放宽)。
+// control: a rooted in-site path is read exactly as before -- including the one after a confirm (the original behaviour did not change by a single byte, neither tightened nor loosened).
 func TestRootedHandlerLiteralsUnchanged(t *testing.T) {
 	body := `<html><body>
 <div onclick="location.href='/rooted/a?x=1'">a</div>
@@ -361,20 +361,20 @@ func TestRootedHandlerLiteralsUnchanged(t *testing.T) {
 	links := linksOf(t, "https://ex.com/dir/page.html", body)
 	for _, want := range []string{"https://ex.com/rooted/a?x=1", "https://ex.com/rooted/b?x=2", "https://ex.com/rooted/c?x=3"} {
 		if !hasLink(links, want) {
-			t.Errorf("缺少 %s (以 / 开头的站内路径应当和改动前一样), Links=%v", want, links)
+			t.Errorf("missing %s (a rooted in-site path should be the same as before the change), Links=%v", want, links)
 		}
 	}
 	if len(links) != 3 {
-		t.Errorf("恰好 3 条, 实际 %v", links)
+		t.Errorf("exactly 3, got %v", links)
 	}
 }
 
-// 没有斜杠的处理器值走早返回: 一个正则都不跑、不分配 (复审实测去掉早返回后 15000 个处理器 46ms -> 247ms)。
+// A handler value with no slash takes the early return: not one regex is run and nothing is allocated (the review measured 15000 handlers at 46ms -> 247ms once the early return was removed).
 func TestHandlerPathsWithoutSlashIsFree(t *testing.T) {
 	vals := []string{
 		"this.className='hover on'",
 		"return trk('click','nav',5); window.open(this.href)",
-		"MM_swapImage('Image1','','images/a_over.gif',1)", // 有斜杠
+		"MM_swapImage('Image1','','images/a_over.gif',1)", // has a slash
 		"if(confirm('sure?')){document.forms[0].submit()}",
 		"showMenu(event, 'menu3'); return false;",
 		"location.href='delUser.do?id=3'",
@@ -384,15 +384,15 @@ func TestHandlerPathsWithoutSlashIsFree(t *testing.T) {
 			continue
 		}
 		if got := handlerPaths(v); got != nil {
-			t.Errorf("没有斜杠的值不该产出: %q -> %v", v, got)
+			t.Errorf("a value with no slash should produce nothing: %q -> %v", v, got)
 		}
 		if n := testing.AllocsPerRun(50, func() { handlerPaths(v) }); n != 0 {
-			t.Errorf("没有斜杠的值不该分配: %q 每次 %v 次", v, n)
+			t.Errorf("a value with no slash should not allocate: %q %v times each run", v, n)
 		}
 	}
 }
 
-// 基准: 与改动前 (只有早返回 + jsPathRe) 的实现对比; 新实现对没有斜杠的值应当和旧实现一样便宜。
+// Baseline: compared against the implementation before the change (only the early return + jsPathRe); for values with no slash the new implementation should be as cheap as the old one.
 func oldHandlerPaths(val string) []string {
 	if len(val) < 3 || !strings.Contains(val, "/") {
 		return nil
@@ -431,8 +431,8 @@ func BenchmarkHandlerPathsNow(b *testing.B) {
 	}
 }
 
-// handlerEqVals 是对照语料: 站内路径、协议相对、完整地址、confirm 之后的、javascript: 脚本体 ……
-// 凡是旧版 (BASE) handlerPaths 怎么读的, 现在必须逐条一模一样 —— 完整地址 / confirm 都不再有任何特殊处理。
+// handlerEqVals is the control corpus: in-site paths, scheme-relative, full URLs, ones after a confirm, javascript: script bodies ...
+// However the old (BASE) handlerPaths read them, they must now be read exactly the same way, item by item -- neither full URLs nor confirm get any special treatment any more.
 var handlerEqVals = append([]string{
 	"window.open('https://ex.com/abs/p?z=1')",
 	"location.href='http://ex.com/a/b?x=1';location.href='https://ex.com/c/d?y=2'",
@@ -442,29 +442,29 @@ var handlerEqVals = append([]string{
 	"window.open('//ex.com/pr/p?z=1')",
 	"openDetail('/detail.jsp?id=5')",
 	"location.href='%s/admin/users/disable3?id=5'",
-	"a('/1','/2','/3','/4','/5','/6','/7','/8','/9','/10')", // 8 条封顶
+	"a('/1','/2','/3','/4','/5','/6','/7','/8','/9','/10')", // capped at 8
 	"track({u:'http://stats.example.com/c',v:1})",
 }, handlerBenchVals...)
 
-// 读取结果对照: 对整份语料, 现在的实现与改动前 (BASE) 逐条相同。
+// Read-result control: over the whole corpus the current implementation is item for item the same as before the change (BASE).
 func TestHandlerPathsEqualsBase(t *testing.T) {
 	for _, v := range handlerEqVals {
 		a, b := oldHandlerPaths(v), handlerPaths(v)
 		if strings.Join(a, "|") != strings.Join(b, "|") {
-			t.Errorf("%q: 改动前 %v 现在 %v", v, a, b)
+			t.Errorf("%q: before the change %v now %v", v, a, b)
 		}
 	}
 	if got := handlerPaths("a('/1','/2','/3','/4','/5','/6','/7','/8','/9','/10')"); len(got) != 8 {
-		t.Errorf("站内路径应当 8 条封顶, 实际 %d", len(got))
+		t.Errorf("in-site paths should be capped at 8, got %d", len(got))
 	}
-	// 完整地址曾经由 MineAbsURLs 读出来; 现在 jsPathRe 要求引号后面直接是 /, 'https://…' 读不到
+	// full URLs used to be read out by MineAbsURLs; now jsPathRe requires a / directly after the quote, so 'https://...' is not read
 	if got := handlerPaths("window.open('https://ex.com/abs/p?z=1')"); len(got) != 0 {
-		t.Errorf("完整地址不该再被读: %v", got)
+		t.Errorf("a full URL should no longer be read: %v", got)
 	}
 }
 
-// 成本对照: 带完整地址的处理器 (曾经每个要多花一次 MineAbsURLs, 十万个处理器的页面 4 倍 CPU) 现在和 BASE 同价。
-// 两边是同一份算法, 比值应当 ~1; 判据取 2 倍加一个固定余量, 重新引入 MineAbsURLs 一类的读取面会远超它 (实测 ~4 倍)。
+// Cost control: a handler carrying a full URL (each one used to cost an extra MineAbsURLs, 4 times the CPU on a page with a hundred thousand handlers) now costs the same as BASE.
+// Both sides are the same algorithm, so the ratio should be ~1; the criterion is taken as 2 times plus a fixed margin, and reintroducing a read surface of the MineAbsURLs kind would far exceed it (~4 times measured).
 func TestHandlerPathsCostEqualsBaseOnAbsoluteURLHandlers(t *testing.T) {
 	vals := []string{
 		"window.open('https://same.host/a/b/c?x=1&y=2')",
@@ -485,19 +485,19 @@ func TestHandlerPathsCostEqualsBaseOnAbsoluteURLHandlers(t *testing.T) {
 		return best
 	}
 	base, now := run(oldHandlerPaths), run(handlerPaths)
-	t.Logf("十万个处理器: BASE %v 现在 %v", base, now)
+	t.Logf("a hundred thousand handlers: BASE %v now %v", base, now)
 	if now > 2*base+50*time.Millisecond {
-		t.Errorf("处理器字面量读取比 BASE 慢了: BASE %v 现在 %v", base, now)
+		t.Errorf("handler literal reading got slower than BASE: BASE %v now %v", base, now)
 	}
 }
 
-// 早返回的结构性测试: 没有斜杠的值不会进正则。jsPathRe 要求值里有 /, 所以输出看不出差别, 只能看成本 ——
-// 1 MB 不含斜杠的值, 正则要逐字节扫一遍 (毫秒级), 早返回只是一次 IndexByte (微秒级)。取两边各自的最小值比较,
-// 相差两个数量级, 余量充足; 去掉早返回会让比值掉到 ~1。
+// A structural test for the early return: a value with no slash never enters the regex. jsPathRe requires a / in the value, so the output shows no difference and only the cost can be looked at --
+// for a 1 MB value containing no slash the regex has to scan byte by byte (milliseconds), while the early return is a single IndexByte (microseconds). Comparing the minimum of each side,
+// they are two orders of magnitude apart, so the margin is ample; removing the early return would drop the ratio to ~1.
 func TestHandlerPathsEarlyReturnSkipsTheRegexp(t *testing.T) {
-	v := strings.Repeat("this.className='on';", 52000) // ~1 MB, 没有 /
+	v := strings.Repeat("this.className='on';", 52000) // ~1 MB, no /
 	if strings.Contains(v, "/") {
-		t.Fatal("用例失效: 值里不该有斜杠")
+		t.Fatal("the case is invalid: the value should contain no slash")
 	}
 	best := func(f func()) time.Duration {
 		m := time.Hour
@@ -512,24 +512,24 @@ func TestHandlerPathsEarlyReturnSkipsTheRegexp(t *testing.T) {
 	}
 	withRe := best(func() { jsPathRe.FindAllStringSubmatch(v, 8) })
 	early := best(func() { handlerPaths(v) })
-	t.Logf("正则扫描 %v, 早返回 %v", withRe, early)
+	t.Logf("regex scan %v, early return %v", withRe, early)
 	if early*10 > withRe {
-		t.Errorf("没有斜杠的值应当走早返回: 正则 %v, handlerPaths %v", withRe, early)
+		t.Errorf("a value with no slash should take the early return: regex %v, handlerPaths %v", withRe, early)
 	}
 }
 
-// ---------------- 4. 后备解析器: 孤立结束标签 ----------------
+// ---------------- 4. fallback parser: stray end tags ----------------
 
-// 恶意页面: 520 层没闭合的 div (逼 html.Parse 报错进后备) + 两百万个根本没打开过的 </x>。
-// 原来每个孤立结束标签都从栈顶扫到栈底 (最多 432 层): 7.6 MB 的页面 1.7 秒。现在按标签名记着打开的个数, O(1) 忽略。
-// 判据用"相对词法分析器本身的耗时"而不是绝对秒数: 后备解析至少要把整页词法分析一遍, 这是它的下限,
-// 允许比下限慢几倍 (建树、分配), 但不能再多出一个栈深倍数。
+// A malicious page: 520 levels of unclosed div (to force html.Parse into an error and into the fallback) + two million </x> that were never opened at all.
+// Previously every stray end tag scanned from the top of the stack to the bottom (at most 432 levels): 1.7 seconds for a 7.6 MB page. Now the number of open elements is counted per tag name, and ignoring one is O(1).
+// The criterion is "the time relative to the tokenizer itself" rather than an absolute number of seconds: fallback parsing has to tokenize the whole page at least once, which is its floor,
+// being a few times slower than the floor is allowed (tree building, allocation), but a stack-depth factor on top of that is not.
 func TestFallbackStrayEndTagsDoNotScanTheStack(t *testing.T) {
 	deep := "<html><body>" + strings.Repeat("<div>", 520)
 	pages := map[string][]byte{
-		// 孤立结束标签: 名字从没打开过
+		// stray end tag: the name was never opened
 		"never-opened": []byte(deep + strings.Repeat("</x>", 2000000)),
-		// 打开过又全部关掉的名字: 计数必须随弹栈归零, 否则之后的孤立 </b> 还是要扫整个栈
+		// a name that was opened and then all closed: the count must fall back to zero as the stack pops, otherwise the stray </b> that follow still scan the whole stack
 		"opened-then-closed": []byte(deep + strings.Repeat("<b></b>", 20000) + strings.Repeat("</b>", 1500000)),
 	}
 	for name, page := range pages {
@@ -546,7 +546,7 @@ func TestFallbackStrayEndTagsDoNotScanTheStack(t *testing.T) {
 				doc, res := parseBounded(page)
 				d := time.Since(start)
 				if doc == nil || res.truncated {
-					t.Fatalf("用例失效: doc=%v truncated=%v", doc != nil, res.truncated)
+					t.Fatalf("the case is invalid: doc=%v truncated=%v", doc != nil, res.truncated)
 				}
 				return d
 			}
@@ -560,36 +560,36 @@ func TestFallbackStrayEndTagsDoNotScanTheStack(t *testing.T) {
 				return m
 			}
 			floor, got := best(tokenizeOnly), best(parse)
-			t.Logf("词法分析下限 %v, 后备解析 %v", floor, got)
+			t.Logf("tokenizing floor %v, fallback parse %v", floor, got)
 			if got > 8*floor+200*time.Millisecond {
-				t.Errorf("孤立结束标签拖慢了后备解析: %v (词法分析下限 %v)", got, floor)
+				t.Errorf("stray end tags slowed the fallback parse down: %v (tokenizing floor %v)", got, floor)
 			}
 		})
 	}
 }
 
-// 按标签名记数不能改变树的形状: 几种结束标签的写法 (孤立的、跨层的、大小写不同的、重复打开的同名元素)
-// 与"结束标签往上找最近的同名元素, 找到就把中间没闭合的一并弹出"的语义一致。
+// Counting per tag name must not change the shape of the tree: several forms of end tag (stray ones, cross-level ones, ones differing in letter case, repeatedly opened elements of the same name)
+// agree with the semantics of "an end tag looks upwards for the nearest element of the same name, and on finding it pops everything unclosed in between along with it".
 func TestFallbackEndTagSemanticsUnchanged(t *testing.T) {
 	cases := []struct{ in, want string }{
-		{`<div><a href=/1>x</div></span><b>y</b>`, `div(a[href=/1](x)) b(y)`}, // 孤立 </span> 忽略
-		{`<div><span><b>t</div><i>z</i>`, `div(span(b(t))) i(z)`},             // </div> 把没闭合的 span / b 一并弹出
-		{`<div><div>a</div>b</div>c`, `div(div(a) b) ` + "c"},                 // 同名嵌套按最近匹配
-		{`<DIV><P>a</p></DIV></Div>b`, `div(p(a)) b`},                         // 大小写
-		{`<ul><li>a</ul><li>b`, `ul(li(a)) li(b)`},                            // 多余的开标签
-		{`</div></div><a href=/z>q</a>`, `a[href=/z](q)`},                     // 栈空时的结束标签
-		{`<div><b>1</div></b></b><i>2</i>`, `div(b(1)) i(2)`},                 // 弹出后同名计数归零, 再来的 </b> 是孤立的
+		{`<div><a href=/1>x</div></span><b>y</b>`, `div(a[href=/1](x)) b(y)`}, // stray </span> ignored
+		{`<div><span><b>t</div><i>z</i>`, `div(span(b(t))) i(z)`},             // </div> pops the unclosed span / b along with it
+		{`<div><div>a</div>b</div>c`, `div(div(a) b) ` + "c"},                 // same-name nesting matches the nearest
+		{`<DIV><P>a</p></DIV></Div>b`, `div(p(a)) b`},                         // letter case
+		{`<ul><li>a</ul><li>b`, `ul(li(a)) li(b)`},                            // a surplus start tag
+		{`</div></div><a href=/z>q</a>`, `a[href=/z](q)`},                     // an end tag when the stack is empty
+		{`<div><b>1</div></b></b><i>2</i>`, `div(b(1)) i(2)`},                 // after the pop the same-name count falls back to zero, so the next </b> is stray
 	}
 	for _, c := range cases {
 		doc, _ := parseBounded([]byte(c.in))
 		got := strings.TrimSpace(dumpTree(doc))
 		if got != c.want {
-			t.Errorf("%q\n  得到 %s\n  期望 %s", c.in, got, c.want)
+			t.Errorf("%q\n  got  %s\n  want %s", c.in, got, c.want)
 		}
 	}
 }
 
-// dumpTree 把后备树序列化成一行: 元素 name[attr=val](子节点...), 文字原样, 兄弟之间空格分隔。
+// dumpTree serialises the fallback tree into one line: element name[attr=val](children...), text verbatim, siblings separated by a space.
 func dumpTree(n *html.Node) string {
 	var parts []string
 	for c := n.FirstChild; c != nil; c = c.NextSibling {
@@ -610,7 +610,7 @@ func dumpTree(n *html.Node) string {
 	return strings.Join(parts, " ")
 }
 
-// ---------------- 5. 子文档里触发的后备旗标并进页面级结果 ----------------
+// ---------------- 5. fallback flags raised inside a sub-document are merged into the page-level result ----------------
 
 func deepFragment(n int, tail string) string {
 	return strings.Repeat("<div>", n) + tail
@@ -629,52 +629,52 @@ func TestSubDocumentFallbackFlagsReachPageInfo(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			info := extractDeep(t, []byte("<html><body>"+c.html+"</body></html>"))
 			if !hasLink(info.Links, "https://ex.com/sub/link") {
-				t.Fatalf("子文档里的链接没读出来: %v", info.Links)
+				t.Fatalf("the link inside the sub-document was not read: %v", info.Links)
 			}
 			if !info.ParsedFallback {
-				t.Error("子文档走了限深后备, PageInfo.ParsedFallback 应当为真")
+				t.Error("the sub-document took the depth-limited fallback, PageInfo.ParsedFallback should be true")
 			}
 			if info.FallbackTruncated {
-				t.Error("远没到节点数上限, 不该标截断")
+				t.Error("nowhere near the node cap, truncation should not be flagged")
 			}
 		})
 	}
 }
 
-// 子文档里的后备树撞到节点数上限也要标出来 (原来静默)。
+// A fallback tree inside a sub-document that runs into the node cap must be flagged too (previously silent).
 func TestSubDocumentFallbackTruncationReachesPageInfo(t *testing.T) {
-	tail := strings.Repeat("<i>a</i>", maxFallbackNodes/2+10) // 每个 <i>a</i> 两个节点
+	tail := strings.Repeat("<i>a</i>", maxFallbackNodes/2+10) // two nodes per <i>a</i>
 	info := extractDeep(t, []byte("<html><body><noscript>"+deepFragment(520, tail)+"</noscript></body></html>"))
 	if !info.ParsedFallback || !info.FallbackTruncated {
-		t.Errorf("ParsedFallback=%v FallbackTruncated=%v, 期望都为真", info.ParsedFallback, info.FallbackTruncated)
+		t.Errorf("ParsedFallback=%v FallbackTruncated=%v, want both true", info.ParsedFallback, info.FallbackTruncated)
 	}
 }
 
-// 对照: 子文档能正常解析时旗标不亮 (行为一个字节没变)。
+// control: when a sub-document parses normally the flags stay off (the behaviour did not change by a single byte).
 func TestSubDocumentFlagsStayOffForOrdinaryPages(t *testing.T) {
 	body := `<html><body><noscript><a href="/ns">n</a></noscript><!-- <a href="/c">c</a> -->
 <noframes><a href="/nf">f</a></noframes><iframe srcdoc="&lt;a href=/sd&gt;s&lt;/a&gt;"></iframe></body></html>`
 	info := extractDeep(t, []byte(body))
 	for _, p := range []string{"/ns", "/c", "/nf", "/sd"} {
 		if !hasLink(info.Links, "https://ex.com"+p) {
-			t.Errorf("缺少 %s: %v", p, info.Links)
+			t.Errorf("missing %s: %v", p, info.Links)
 		}
 	}
 	if info.ParsedFallback || info.FallbackTruncated {
-		t.Errorf("普通页面不该亮旗标: %v %v", info.ParsedFallback, info.FallbackTruncated)
+		t.Errorf("an ordinary page should not raise the flags: %v %v", info.ParsedFallback, info.FallbackTruncated)
 	}
 }
 
-// 注入点去重键里的主机名不分大小写: 别处 (跳转落点、脚本里的绝对地址) 传进来的大写写法不会另起一份。
+// The hostname in the injection-point dedup key is case-insensitive: an uppercase form handed in from elsewhere (a redirect landing, an absolute URL in a script) does not start a second registration.
 func TestTakeParamHostCaseInsensitive(t *testing.T) {
 	c := c2NewCrawler(t, "http://localhost/")
 	if !c.takeParam("GET", "http://LOCALHOST:8080/page?x=1", "query", "x") {
-		t.Fatal("第一次应当认领成功")
+		t.Fatal("the first claim should succeed")
 	}
 	if c.takeParam("GET", "http://localhost:8080/page?x=2", "query", "x") {
-		t.Error("同一站点同一路径同一参数, 大小写不同的主机名不该再登记一份")
+		t.Error("same site, same path, same parameter: a hostname differing in letter case should not be registered again")
 	}
 	if !c.takeParam("GET", "http://localhost:8080/other?x=2", "query", "x") {
-		t.Error("对照: 不同路径是另一个注入点")
+		t.Error("control: a different path is another injection point")
 	}
 }

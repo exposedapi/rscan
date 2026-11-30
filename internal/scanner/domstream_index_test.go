@@ -12,17 +12,19 @@ import (
 	"github.com/r1s1226/rscan/internal/model"
 )
 
-// 并行 DOM 的名字索引必须和抓取结束后的 BuildDOMTargets 逐名一致:
-// 提前检测挑的名字是"如果排名此刻就是最终排名"的答案, 这个等价是它不少测的根据。
+// The name index of parallel DOM must match the BuildDOMTargets run after the crawl ends name
+// for name: the names early detection picks are the answer to "if the ranking were the final
+// ranking right now", and that equivalence is the grounds for it not testing less.
 
-// ixEvent 是抓取过程中的一条事件: 要么一个注入点, 要么一个完成页面。
+// ixEvent is one event during the crawl: either an injection point or a completed page.
 type ixEvent struct {
 	pt   *model.InjectionPoint
 	page *crawler.DonePage
 }
 
 var ixNamePool = func() []string {
-	// 一部分是认得出的高价值名字, 一部分是站点自造名字, 还有带空白的脏名字
+	// Some are recognised high-value names, some are names the site invented itself, and some are
+	// dirty names with whitespace
 	out := []string{"q", "url", "redirect", "lang", "next", "callback", "id", "page", "tab", "name",
 		" q ", "", "view", "title", "email"}
 	for i := 0; i < 60; i++ {
@@ -31,17 +33,20 @@ var ixNamePool = func() []string {
 	return out
 }()
 
-// ixStream 造一串事件和对应的"抓取结束时的真相"(points / jsParams)。
+// ixStream builds a stream of events plus the matching "ground truth at crawl end"
+// (points / jsParams).
 //
-// 页面键故意会重复 (同一个落点被多个入口抓到), 每次写入领一个递增 Seq,
-// 真相是 Seq 最大且 Mined 非空的那一份; 投递顺序再随机打乱, 模拟事件先后与写入先后不一致。
+// Page keys deliberately repeat (the same landing URL fetched from several entries), every write
+// draws an increasing Seq, and the ground truth is the copy with the largest Seq and a non-empty
+// Mined; the delivery order is then shuffled at random, to simulate the order of the events
+// disagreeing with the order of the writes.
 func ixStream(rng *rand.Rand, pages, points int) (events []ixEvent, pts []*model.InjectionPoint, js map[string][]string, keys []string) {
 	var seq uint64
 	js = map[string][]string{}
 	jsSeq := map[string]uint64{}
 	nkeys := pages
 	if nkeys > 3 {
-		nkeys = pages * 3 / 4 // 留出重复键
+		nkeys = pages * 3 / 4 // leave room for duplicate keys
 	}
 	pickKey := func() string {
 		k := rng.Intn(nkeys)
@@ -54,7 +59,7 @@ func ixStream(rng *rand.Rand, pages, points int) (events []ixEvent, pts []*model
 		n := rng.Intn(max + 1)
 		out := make([]string, 0, n)
 		for i := 0; i < n; i++ {
-			// 带点 Zipf 味: 前面的名字更常见
+			// With a touch of Zipf: the earlier names are more common
 			idx := int(float64(len(ixNamePool)) * rng.Float64() * rng.Float64())
 			out = append(out, ixNamePool[idx])
 		}
@@ -77,13 +82,15 @@ func ixStream(rng *rand.Rand, pages, points int) (events []ixEvent, pts []*model
 		pt := dnPoint(key, ixNamePool[rng.Intn(len(ixNamePool))])
 		switch r := rng.Intn(20); {
 		case r == 0:
-			pt.Location = model.LocHeader // 这类点不算
+			pt.Location = model.LocHeader // points of this kind do not count
 		case r == 1:
-			pt.Location = model.LocCookie // 同样不算
+			pt.Location = model.LocCookie // likewise do not count
 		case r < 6:
-			// 路径点: 真实抓取里几乎每个新路径形状都登记一份 (addPathPoints), 所以比例要够高。
-			// 名字是内部伪名, 两条路径都必须把它排除在名字集合之外 —— 不生成这类点的话,
-			// 这个属性测试对 domIndex 的伪名口径完全失效 (曾经漏过一次)。
+			// Path points: in a real crawl almost every new path shape registers one (addPathPoints),
+			// so their share has to be high enough. The name is an internal pseudo-name and both code
+			// paths must keep it out of the name set -- without generating points of this kind, this
+			// property test is completely useless against domIndex's pseudo-name basis (it was missed
+			// once before).
 			pt.Location = model.LocPath
 			if rng.Intn(3) == 0 {
 				pt.Name = model.PathAppendName
@@ -91,13 +98,14 @@ func ixStream(rng *rand.Rand, pages, points int) (events []ixEvent, pts []*model
 				pt.Name = fmt.Sprintf("seg%d", rng.Intn(4))
 			}
 		case r == 6:
-			pt.Location = model.LocBrowser // 名字是来源标签 (window.name 之类), 同样是伪名
+			pt.Location = model.LocBrowser // the name is a source label (window.name and the like), also a pseudo-name
 			pt.Name = "window.name"
 		}
 		pts = append(pts, pt)
 		events = append(events, ixEvent{pt: pt})
 	}
-	// 打乱投递顺序 (点和页面之间、同键多个页面事件之间)
+	// Shuffle the delivery order (between points and pages, and among several page events for one
+	// key)
 	rng.Shuffle(len(events), func(i, j int) { events[i], events[j] = events[j], events[i] })
 	seen := map[string]bool{}
 	for _, e := range events {
@@ -117,7 +125,8 @@ func crawlerDonePage(url string, mined []string) crawler.DonePage {
 	return crawler.DonePage{URL: url, Mined: mined}
 }
 
-// ixRefFreq 按 BuildDOMTargets 的口径从头算一遍全站名字出现页数。
+// ixRefFreq recomputes, from scratch and on the same basis as BuildDOMTargets, the number of
+// pages every site-wide name appears on.
 func ixRefFreq(pages []string, points []*model.InjectionPoint, js map[string][]string) map[string]int {
 	params := map[string]map[string]bool{}
 	touch := func(raw string) string {
@@ -134,8 +143,10 @@ func ixRefFreq(pages []string, points []*model.InjectionPoint, js map[string][]s
 		if pt.Location == model.LocHeader || pt.Location == model.LocCookie {
 			continue
 		}
-		// 和 BuildDOMTargets 一样: 键先登记, 伪名 (路径点的 append/segN, LocBrowser 的来源标签)
-		// 不进名字集合。参照实现漏掉这一道, 整个属性测试就守不住 domIndex 的伪名口径。
+		// Same as BuildDOMTargets: the key is registered first, and pseudo-names (the append/segN of
+		// path points, the source label of LocBrowser) do not enter the name set. Leave this step out
+		// of the reference implementation and the whole property test can no longer hold domIndex to
+		// its pseudo-name basis.
 		key := touch(pt.Base.URL)
 		if isPseudoNameLocation(pt.Location) {
 			continue
@@ -174,14 +185,15 @@ func feedIndex(ix *domIndex, events []ixEvent, rng *rand.Rand) {
 			ix.AddPage(*e.page)
 		}
 		if rng != nil && rng.Intn(7) == 0 {
-			ix.Rerank() // 随机地中途重排: 增量结果不能依赖重排的节奏
+			ix.Rerank() // re-rank at random points along the way: the incremental result must not depend on the rhythm of the re-ranks
 		}
 	}
 	ix.Rerank()
 }
 
-// 随机事件流 (含重复页面键、乱序 Seq、自带名字晚于脚本名字到达): Plan 给出的名字
-// 与 BuildDOMTargets 给出的名字逐个相等, 全站排名前 12 也相等。
+// A random event stream (with duplicate page keys, out-of-order Seq, and names of its own
+// arriving later than the script names): the names Plan gives out are equal one by one to the
+// names BuildDOMTargets gives out, and the top 12 of the site-wide ranking are equal too.
 func TestDOMIndexPlanMatchesBuildDOMTargets(t *testing.T) {
 	for seed := int64(1); seed <= 60; seed++ {
 		rng := rand.New(rand.NewSource(seed))
@@ -208,7 +220,7 @@ func TestDOMIndexPlanMatchesBuildDOMTargets(t *testing.T) {
 			wantTop = wantTop[:domKeepN]
 		}
 		if !reflect.DeepEqual(ix.Top(), append([]string(nil), wantTop...)) && !(len(wantTop) == 0 && len(ix.Top()) == 0) {
-			t.Fatalf("seed %d: 全站排名前 %d 不一致\n got  %q\n want %q", seed, domTopN, ix.Top(), wantTop)
+			t.Fatalf("seed %d: the top %d of the site-wide ranking differ\n got  %q\n want %q", seed, domTopN, ix.Top(), wantTop)
 		}
 
 		seenKey := map[string]bool{}
@@ -220,26 +232,28 @@ func TestDOMIndexPlanMatchesBuildDOMTargets(t *testing.T) {
 			seenKey[k] = true
 			tg, ok := byURL[k]
 			if !ok {
-				// 只有请求头类注入点的键不是 DOM 目标 (BuildDOMTargets 不算它们), 索引里也不该有它的自带名字
+				// A key that has only request header injection points is not a DOM target
+				// (BuildDOMTargets does not count them), and the index should not hold any of its own
+				// names either
 				if len(ix.OwnNames(k)) != 0 {
-					t.Fatalf("seed %d: BuildDOMTargets 没有 %s, 索引却有自带名字 %q", seed, k, ix.OwnNames(k))
+					t.Fatalf("seed %d: BuildDOMTargets has no %s, yet the index has own names %q", seed, k, ix.OwnNames(k))
 				}
 				continue
 			}
 			got, _ := ix.Plan(k, ix.MinedOf(k))
 			want := dedupeNames(tg.URL, tg.Params, maxDOMParamsPerPage)
 			if !reflect.DeepEqual(got, want) {
-				t.Fatalf("seed %d: %s 的名字不一致\n got  %q\n want %q", seed, k, got, want)
+				t.Fatalf("seed %d: the names of %s differ\n got  %q\n want %q", seed, k, got, want)
 			}
-			// 脚本名字必须是真相里"最后写入"的那一份
+			// The script names must be the copy "written last" in the ground truth
 			if !reflect.DeepEqual(ix.MinedOf(k), js[k]) && !(len(ix.MinedOf(k)) == 0 && len(js[k]) == 0) {
-				t.Fatalf("seed %d: %s 的脚本名字不是最后写入的那份 got %q want %q", seed, k, ix.MinedOf(k), js[k])
+				t.Fatalf("seed %d: the script names of %s are not the copy written last got %q want %q", seed, k, ix.MinedOf(k), js[k])
 			}
 		}
 	}
 }
 
-// 增量重排 == 全量排名: 在事件流的每个前缀上都成立。
+// An incremental re-rank == a full ranking: this holds on every prefix of the event stream.
 func TestDOMIndexIncrementalRerankEqualsFullRank(t *testing.T) {
 	rng := rand.New(rand.NewSource(7))
 	events, _, _, _ := ixStream(rng, 150, 300)
@@ -272,13 +286,15 @@ func TestDOMIndexIncrementalRerankEqualsFullRank(t *testing.T) {
 			continue
 		}
 		if !reflect.DeepEqual(ix.Top(), want) {
-			t.Fatalf("第 %d 个事件之后排名不一致\n got  %q\n want %q", i, ix.Top(), want)
+			t.Fatalf("the ranking differs after event %d\n got  %q\n want %q", i, ix.Top(), want)
 		}
 	}
 }
 
-// 深度够用: 一个目标在某一刻的 (名字, 深度) 算出来之后, 只要全站排名前 depth 名的成员集合
-// 之后没有变过 (且该目标自己的名字没变), 它在任何后来时刻的名字都不变; depth=0 的则永远不变。
+// The depth is sufficient: once the (names, depth) of a target have been computed at some
+// moment, as long as the member set of the top depth names of the site-wide ranking has not
+// changed since (and the target's own names have not changed), its names at any later moment are
+// unchanged; a target with depth=0 never changes at all.
 func TestDOMIndexDepthIsSufficient(t *testing.T) {
 	checked, zero := 0, 0
 	for seed := int64(100); seed < 140; seed++ {
@@ -311,7 +327,7 @@ func TestDOMIndexDepthIsSufficient(t *testing.T) {
 		feedIndex(ix, events[half:], nil)
 		for k, s := range snaps {
 			if !reflect.DeepEqual(ix.OwnNames(k), s.own) || !reflect.DeepEqual(ix.MinedOf(k), s.mined) {
-				continue // 目标自己的名字变了: 深度只承诺"全站排名不影响", 这种情况归收尾阶段补测
+				continue // the target's own names changed: the depth only promises "the site-wide ranking has no effect", and this case belongs to the wrap-up stage's re-check
 			}
 			now, _ := ix.Plan(k, ix.MinedOf(k))
 			same := func() bool {
@@ -328,19 +344,19 @@ func TestDOMIndexDepthIsSufficient(t *testing.T) {
 				return sameSet(top[:s.depth], s.prefix)
 			}()
 			if !same {
-				continue // 前缀变了, 深度没有承诺
+				continue // the prefix changed, so the depth promises nothing
 			}
 			checked++
 			if s.depth == 0 {
 				zero++
 			}
 			if !sameSet(now, s.names) {
-				t.Fatalf("seed %d: %s 深度 %d 的前缀没变, 名字却变了\n before %q\n after  %q", seed, k, s.depth, s.names, now)
+				t.Fatalf("seed %d: the prefix of %s at depth %d did not change, yet its names did\n before %q\n after  %q", seed, k, s.depth, s.names, now)
 			}
 		}
 	}
 	if checked < 200 || zero == 0 {
-		t.Fatalf("样本太少, 测试没有意义: checked=%d zero=%d", checked, zero)
+		t.Fatalf("too few samples, the test is meaningless: checked=%d zero=%d", checked, zero)
 	}
 }
 
@@ -352,10 +368,11 @@ func sameSet(a, b []string) bool {
 	return reflect.DeepEqual(x, y)
 }
 
-// 深度的具体取值: 自带名字凑满 12 个 → 0; 否则是补满最后一个空位的全站名次。
+// The concrete values of the depth: its own names fill all 12 -> 0; otherwise it is the
+// site-wide rank that fills the last empty slot.
 func TestDOMIndexDepthValues(t *testing.T) {
 	ix := newDOMIndex()
-	// 造一个有 14 个名字的全站排名: n00 最多, n13 最少
+	// Build a site-wide ranking with 14 names: n00 the most, n13 the fewest
 	for i := 0; i < 14; i++ {
 		for j := 0; j <= 14-i; j++ {
 			ix.AddPage(crawler.DonePage{URL: fmt.Sprintf("https://h.test/p%d_%d", i, j), Mined: []string{fmt.Sprintf("n%02d", i)}, Seq: 1})
@@ -363,106 +380,112 @@ func TestDOMIndexDepthValues(t *testing.T) {
 	}
 	ix.Rerank()
 	if len(ix.Top()) != 14 || ix.Top()[0] != "n00" {
-		t.Fatalf("排名不对: %q", ix.Top())
+		t.Fatalf("the ranking is wrong: %q", ix.Top())
 	}
 	key := "https://h.test/target"
 
 	_, d := ix.Plan(key, nil)
 	if d != domTopN {
-		t.Errorf("什么都没有时需要补满 12 个槽位, 依赖前 12 名: %d", d)
+		t.Errorf("with nothing at all all 12 slots have to be filled, so it depends on the top 12: %d", d)
 	}
 	short := newDOMIndex()
 	short.AddPage(crawler.DonePage{URL: "https://h.test/only", Mined: []string{"a", "b", "c"}, Seq: 1})
 	short.Rerank()
 	if _, d := short.Plan(key, nil); d != domKeepN {
-		t.Errorf("排名比空位还短时依赖整份排名: %d", d)
+		t.Errorf("when the ranking is shorter than the empty slots it depends on the whole ranking: %d", d)
 	}
-	_, d = ix.Plan(key, []string{"n00", "n01", "m1"}) // 3 个自有, 2 个与排名重名: 要补 9 个非自有
+	_, d = ix.Plan(key, []string{"n00", "n01", "m1"}) // 3 of its own, 2 of them sharing a name with the ranking: 9 names not its own have to be topped up
 	if d != 11 {
-		t.Errorf("自有 3 个 (2 个与排名前两名重名) 应当依赖前 11 名: %d", d)
+		t.Errorf("3 of its own (2 sharing a name with the top two of the ranking) should depend on the top 11: %d", d)
 	}
 	own12 := []string{"a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9", "a10", "a11", "a12"}
 	names, d := ix.Plan(key, own12)
 	if d != 0 || !reflect.DeepEqual(names, own12) {
-		t.Errorf("自有名字凑满 12 个应当深度 0 且全是自有名字: d=%d %q", d, names)
+		t.Errorf("names of its own filling all 12 should give depth 0 and nothing but its own names: d=%d %q", d, names)
 	}
-	// URL 查询串自带的也算
+	// What the URL query string carries itself counts too
 	_, d = ix.Plan("https://h.test/t?a1=1&a2=1&a3=1&a4=1&a5=1&a6=1", own12[6:])
 	if d != 0 {
-		t.Errorf("URL 自带 + 脚本名字凑满 12 个应当深度 0: %d", d)
+		t.Errorf("what the URL carries itself + the script names filling all 12 should give depth 0: %d", d)
 	}
 }
 
-// 结算闸门: 前缀成员没变且够久才放行; 深度 0 永远放行; 预热不足不放行。
+// The settlement gate: released only when the prefix members have not changed and have stayed so
+// for long enough; depth 0 is always released; not released without enough warm-up.
 func TestDOMIndexSettledGate(t *testing.T) {
 	g := GateParams{Warmup: 5, Stable: 10}
 	ix := newDOMIndex()
 	if !ix.Settled(g, 0) {
-		t.Fatal("深度 0 永远放行")
+		t.Fatal("depth 0 is always released")
 	}
 	if ix.Settled(g, 3) {
-		t.Fatal("预热不足不该放行")
+		t.Fatal("should not be released without enough warm-up")
 	}
 	for i := 0; i < 12; i++ {
 		ix.AddPage(crawler.DonePage{URL: fmt.Sprintf("https://h.test/%d", i), Mined: []string{"alpha", "beta", "gamma"}, Seq: uint64(i + 1)})
 	}
 	ix.Rerank()
-	// 前 3 名在第 12 个页面上才成形
+	// The top 3 only take shape on the 12th page
 	if ix.Settled(g, 3) {
-		t.Fatal("刚变动过不该放行")
+		t.Fatal("should not be released right after a change")
 	}
 	for i := 12; i < 12+10; i++ {
 		ix.AddPage(crawler.DonePage{URL: fmt.Sprintf("https://h.test/%d", i)})
 	}
 	ix.Rerank()
 	if !ix.Settled(g, 3) {
-		t.Fatal("10 个页面没变应当放行")
+		t.Fatal("unchanged for 10 pages should be released")
 	}
-	// 新名字挤进前 4 名 (成员集合变了) 不影响前 3 名的结算, 但前 4 名要重新等
+	// A new name squeezing into the top 4 (the member set changed) does not affect the settlement of
+	// the top 3, but the top 4 have to wait again
 	for i := 0; i < 20; i++ {
 		ix.AddPage(crawler.DonePage{URL: fmt.Sprintf("https://h.test/z%d", i), Mined: []string{"delta"}, Seq: uint64(100 + i)})
 	}
 	ix.Rerank()
 	if ix.Settled(g, 4) {
-		t.Fatal("前 4 名刚变过不该放行")
+		t.Fatal("the top 4 just changed, should not be released")
 	}
 }
 
-// 重复页面键覆盖: 后写入的(Seq 大的)才算; 先到的旧事件晚到不覆盖。
+// Overwriting a duplicate page key: only the one written later (the larger Seq) counts; an
+// older write that arrives late does not overwrite.
 func TestDOMIndexSeqLastWriterWins(t *testing.T) {
 	ix := newDOMIndex()
 	k := "https://h.test/p"
 	ix.AddPage(crawler.DonePage{URL: k, Mined: []string{"new1", "new2"}, Seq: 9})
-	ix.AddPage(crawler.DonePage{URL: k, Mined: []string{"old1"}, Seq: 3}) // 晚到的旧写入
+	ix.AddPage(crawler.DonePage{URL: k, Mined: []string{"old1"}, Seq: 3}) // an older write arriving late
 	ix.Rerank()
 	if got := ix.MinedOf(k); !reflect.DeepEqual(got, []string{"new1", "new2"}) {
-		t.Fatalf("旧 Seq 不该覆盖: %q", got)
+		t.Fatalf("an older Seq should not overwrite: %q", got)
 	}
 	if f := ix.freq("old1"); f != 0 {
-		t.Fatalf("旧写入不该计数: %d", f)
+		t.Fatalf("an older write should not be counted: %d", f)
 	}
 	ix.AddPage(crawler.DonePage{URL: k, Mined: []string{"newer"}, Seq: 12})
 	ix.Rerank()
 	if ix.freq("new1") != 0 || ix.freq("newer") != 1 {
-		t.Fatalf("被覆盖的名字应当扣掉计数: new1=%d newer=%d", ix.freq("new1"), ix.freq("newer"))
+		t.Fatalf("the counts of the overwritten names should be deducted: new1=%d newer=%d", ix.freq("new1"), ix.freq("newer"))
 	}
-	// 空 Mined 的事件不覆盖
+	// An event with an empty Mined does not overwrite
 	ix.AddPage(crawler.DonePage{URL: k, Seq: 20})
 	if got := ix.MinedOf(k); !reflect.DeepEqual(got, []string{"newer"}) {
-		t.Fatalf("空事件不该覆盖: %q", got)
+		t.Fatalf("an empty event should not overwrite: %q", got)
 	}
 }
 
-// 内存: 2 万页面 / 10 万注入点 / 3 千个名字的规模下, 索引常驻不超过 40 MB。
+// Memory: at a scale of 20 thousand pages / 100 thousand injection points / 3 thousand names, the
+// index stays resident in no more than 40 MB.
 func TestDOMIndexMemoryAtScale(t *testing.T) {
 	if testing.Short() {
-		// 这个规模的构造要几百毫秒, 短模式也跑, 它是内存护栏的唯一证据。
+		// Building something of this scale takes a few hundred milliseconds; it runs in short mode
+		// too, because it is the only evidence for the memory guardrail.
 	}
 	names := make([]string, 3000)
 	for i := range names {
 		names[i] = fmt.Sprintf("param_%04d", i)
 	}
-	// 事件先造好 (不计入索引的内存), 再量建索引前后的堆。
+	// The events are built first (so they do not count towards the index's memory), then the heap is
+	// measured before and after building the index.
 	rng := rand.New(rand.NewSource(1))
 	pages := make([]crawler.DonePage, 20000)
 	for i := range pages {
@@ -491,9 +514,9 @@ func TestDOMIndexMemoryAtScale(t *testing.T) {
 	runtime.GC()
 	runtime.ReadMemStats(&after)
 	grown := int64(after.HeapAlloc) - int64(before.HeapAlloc)
-	t.Logf("索引堆增长 %.1f MB (页面 %d, 键 %d, 名字 %d)", float64(grown)/(1<<20), ix.Pages(), len(ix.own), len(ix.ownCnt))
+	t.Logf("index heap growth %.1f MB (pages %d, keys %d, names %d)", float64(grown)/(1<<20), ix.Pages(), len(ix.own), len(ix.ownCnt))
 	if grown > 40<<20 {
-		t.Fatalf("索引堆增长 %.1f MB 超过 40 MB", float64(grown)/(1<<20))
+		t.Fatalf("index heap growth %.1f MB exceeds 40 MB", float64(grown)/(1<<20))
 	}
 	runtime.KeepAlive(ix)
 	runtime.KeepAlive(pages)

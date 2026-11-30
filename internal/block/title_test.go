@@ -5,16 +5,18 @@ import (
 	"testing"
 )
 
-// 取标题不能因为响应体不是合法 UTF-8 就崩掉。
+// Extracting the title must not crash just because the response body is not valid UTF-8.
 //
-// 这条守的是一次真实崩溃: 主机探测阶段抓到一个非 UTF-8 的响应体,
-// ExtractTitle 先用 strings.ToLower 做了个小写副本再在上面找下标,
-// 而 ToLower 会把每个非法字节替换成 U+FFFD, 三字节一个 ——
-// 875 字节的原串转换后涨到一千多字节, 算出的下标越过原串末尾,
-// body[i:] 直接 panic, 整轮扫描当场中断。
+// This one guards a real crash: during the host probing stage a non-UTF-8 response body was
+// fetched, ExtractTitle first made a lowercased copy with strings.ToLower and then looked for
+// indexes on that copy, and ToLower replaces every illegal byte with U+FFFD, three bytes each
+// -- the 875-byte original string grew to over a thousand bytes after conversion, the computed
+// index ran past the end of the original string, body[i:] panicked outright, and the whole
+// scan round was cut off on the spot.
 //
-// 反方向同样有问题: 土耳其语的 İ 转小写会变短, 那时不会崩,
-// 但会静默取出错位的标题, 比崩了更难发现。
+// The other direction has the same problem: the Turkish İ gets shorter when lowercased, which
+// does not crash at that point, but silently picks out a misplaced title, which is harder to
+// notice than a crash.
 func TestExtractTitleSurvivesNonUTF8(t *testing.T) {
 	cases := []struct {
 		name string
@@ -22,52 +24,52 @@ func TestExtractTitleSurvivesNonUTF8(t *testing.T) {
 		want string
 	}{
 		{
-			name: "非 UTF-8 字节在标题之前",
+			name: "non-UTF-8 bytes before the title",
 			body: strings.Repeat("\xff\xfe", 400) + "<TITLE>Blocked</TITLE>",
 			want: "Blocked",
 		},
 		{
-			name: "非 UTF-8 字节在标题之后",
+			name: "non-UTF-8 bytes after the title",
 			body: "<title>Access Denied</title>" + strings.Repeat("\x80\x81", 400),
 			want: "Access Denied",
 		},
 		{
-			name: "整个响应体都是二进制",
+			name: "the whole response body is binary",
 			body: strings.Repeat("\xff\xfe\x00\x01", 300),
 			want: "",
 		},
 		{
-			name: "转小写会变短的字符在标题之前",
+			name: "lowercasing-shortens character before the title",
 			body: strings.Repeat("İ", 400) + "<TITLE>Forbidden</TITLE>",
 			want: "Forbidden",
 		},
 		{
-			name: "大小写混写的标签",
+			name: "mixed-case tag",
 			body: "<HtMl><TiTlE>  Just a moment  </TiTlE>",
 			want: "Just a moment",
 		},
 		{
-			name: "标题保留原始大小写",
+			name: "the title keeps its original case",
 			body: "<title>ACCESS Denied</title>",
 			want: "ACCESS Denied",
 		},
 		{
-			name: "带属性的 title 标签",
+			name: "title tag with an attribute",
 			body: `<title lang="en">Attention Required</title>`,
 			want: "Attention Required",
 		},
 		{
-			name: "只有开标签没有闭标签",
-			body: "<title>没有结尾",
+			name: "opening tag only, no closing tag",
+			body: "<title>no ending",
 			want: "",
 		},
 		{
-			name: "没有 title",
+			name: "no title",
 			body: "<html><body>hello</body></html>",
 			want: "",
 		},
 		{
-			name: "空响应体",
+			name: "empty response body",
 			body: "",
 			want: "",
 		},
@@ -75,20 +77,21 @@ func TestExtractTitleSurvivesNonUTF8(t *testing.T) {
 
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			// 崩溃会让整个测试进程挂掉, 所以这里不需要额外的 recover ——
-			// panic 本身就是失败。
+			// A crash takes the whole test process down, so no extra recover is needed here --
+			// the panic itself is the failure.
 			got := ExtractTitle(c.body)
 			if got != c.want {
-				t.Errorf("取到 %q, 期望 %q", got, c.want)
+				t.Errorf("got %q, want %q", got, c.want)
 			}
 		})
 	}
 }
 
-// 拦截判定这一层也要能吃下二进制响应体。
+// The block verdict layer must also be able to swallow a binary response body.
 //
-// 主机探测阶段什么都可能抓到 —— 图片、未解压的内容、协议不匹配的响应。
-// 这些不该让扫描器崩掉, 更不该被误判成拦截页。
+// The host probing stage can fetch anything at all -- images, undecompressed content,
+// responses whose protocol does not match. None of that should crash the scanner, and still
+// less should it be misjudged as a block page.
 func TestLooksHTTPSurvivesBinaryBody(t *testing.T) {
 	bodies := []string{
 		strings.Repeat("\xff\xfe", 400),
@@ -98,32 +101,32 @@ func TestLooksHTTPSurvivesBinaryBody(t *testing.T) {
 	for _, status := range []int{200, 403, 429, 503} {
 		for _, b := range bodies {
 			if LooksHTTP(status, b) && status == 200 {
-				t.Errorf("状态 %d 的二进制响应不该被判成拦截页", status)
+				t.Errorf("a binary response with status %d should not be judged a block page", status)
 			}
 		}
 	}
 }
 
-// asciiLower 绝不能改变字节长度 —— 整个修复就建立在这一点上。
+// asciiLower must never change the byte length -- the whole fix rests on this one point.
 func TestASCIILowerPreservesLength(t *testing.T) {
 	inputs := []string{
 		"ABCdef123",
 		strings.Repeat("\xff\xfe", 100),
-		"İİİ",                          // 土耳其大写 I 带点: ToLower 会让它变短
-		"K",                            // 开尔文符号: ToLower 会让它变短
-		"<TITLE>x</TITLE>\xff\xfe\x00", // 混合
+		"İİİ",                          // Turkish capital I with dot: ToLower makes it shorter
+		"K",                            // Kelvin sign: ToLower makes it shorter
+		"<TITLE>x</TITLE>\xff\xfe\x00", // mixed
 	}
 	for _, in := range inputs {
 		if got := asciiLower(in); len(got) != len(in) {
-			t.Errorf("输入 %d 字节, 输出 %d 字节 —— 长度必须保持不变", len(in), len(got))
+			t.Errorf("input %d bytes, output %d bytes -- the length must stay unchanged", len(in), len(got))
 		}
 	}
 	if got := asciiLower("ABC"); got != "abc" {
-		t.Errorf("ASCII 大写应当转成小写, 得到 %q", got)
+		t.Errorf("ASCII uppercase should be lowercased, got %q", got)
 	}
-	// 非 ASCII 字节要原样保留, 不能动
+	// Non-ASCII bytes must be kept verbatim, untouched
 	const raw = "\xff\xfe\xc3\x89"
 	if got := asciiLower(raw); got != raw {
-		t.Errorf("非 ASCII 字节应当原样保留, 得到 %q", got)
+		t.Errorf("non-ASCII bytes should be kept verbatim, got %q", got)
 	}
 }

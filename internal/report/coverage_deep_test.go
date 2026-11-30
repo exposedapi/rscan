@@ -6,20 +6,22 @@ import (
 	"testing"
 )
 
-// 深挖配额撞顶、被主机数上限丢掉的主机名单, 都要能从留档里读出来。
+// Both the deep-mining quota hitting its ceiling and the list of hosts dropped by the host-count
+// cap must be readable back out of the ledger.
 
 func TestCoverageAnyCountsDeepOverQuota(t *testing.T) {
 	c := Coverage{DeepOverQuota: 1}
 	if !c.Any() {
-		t.Error("深挖配额撞顶了, Any() 却说没有")
+		t.Error("the deep-mining quota hit its ceiling, yet Any() says it did not")
 	}
-	// 只有名单没有计数不算撞顶: 名单是计数的明细, 不单独成立
+	// A list with no count does not count as hitting the ceiling: the list is the detail behind
+	// the count, it does not stand on its own
 	if (&Coverage{HostsDroppedNames: []string{"a.example.com"}}).Any() {
-		t.Error("名单是 HostsDropped 的明细, 单独有名单不该算撞顶")
+		t.Error("the list is the detail behind HostsDropped, a list on its own should not count as hitting the ceiling")
 	}
 }
 
-// 字段名是界面和历史文件依赖的契约。
+// The field names are a contract the UI and the history files depend on.
 func TestCoverageDeepJSONFieldNames(t *testing.T) {
 	c := Coverage{
 		HostsDropped: 2, HostsDroppedNames: []string{"a.example.com", "b.example.com"},
@@ -32,17 +34,18 @@ func TestCoverageDeepJSONFieldNames(t *testing.T) {
 		`"deep_over_quota":9`,
 	} {
 		if !strings.Contains(string(b), want) {
-			t.Errorf("缺 %s: %s", want, b)
+			t.Errorf("missing %s: %s", want, b)
 		}
 	}
 }
 
-// 没撞顶时这两个字段不出现: 落档的历史文件、CI 里消费 JSON 的脚本不该因为新增而变样。
+// With no ceiling hit these two fields do not appear: neither the live-written history files nor
+// the scripts consuming the JSON in CI should look any different because of this addition.
 func TestCoverageDeepFieldsOmittedWhenZero(t *testing.T) {
 	b, _ := json.Marshal(Coverage{PagesCapped: 1})
 	for _, bad := range []string{"deep_over_quota", "hosts_dropped_names"} {
 		if strings.Contains(string(b), bad) {
-			t.Errorf("为零时不该出现 %s: %s", bad, b)
+			t.Errorf("when zero %s should not appear: %s", bad, b)
 		}
 	}
 }

@@ -14,17 +14,21 @@ import (
 	"github.com/r1s1226/rscan/internal/httpx"
 )
 
-// 后到的被动种子 (历史归档回来得比抓取慢) 的处理。
+// Handling of late passive seeds (the historical archives come back slower than the crawl).
 //
-// 原来有两个缺口:
-//   - 主循环只在队列空了时才等种子。层数先用完的站点上, 归档晚到的地址没人取 ——
-//     引擎只是在 Run 返回之后等归档结束, 那时 AddSeeds 喂进去的东西谁也不会再读;
-//   - 队列空了之后等来的种子接着已用的深度往下抓, 而注释写的是"和起始目标平级、不占深度",
-//     于是一个只有两层的站点后面接的种子只能抓两层。
+// There used to be two gaps:
+//   - the main loop waited for seeds only when the queue had emptied. On a site that runs out of
+//     levels first, nobody fetched the URLs the archives delivered late -- the engine only waited
+//     for the archives to finish after Run returned, and by then nobody would read whatever
+//     AddSeeds fed in;
+//   - seeds awaited after the queue had emptied were crawled on from the depth already used,
+//     whereas the comment said "level with the initial targets, taking no depth", so a site with
+//     only two levels could crawl only two levels of the seeds hanging off it.
 
-// rcChainSite 起一条链站点: 首页 -> a1 -> ... -> a<maxA> (maxA=0 表示首页没有出链);
-// /seed -> s1 -> s2 -> ... (无穷链, 深度多少层就抓多少层, 用来量"种子拿到了几层深度")。
-// /late/<n> 是叶子页, 用来量"抓了几个种子"。
+// rcChainSite starts a chain site: home -> a1 -> ... -> a<maxA> (maxA=0 means the home page has
+// no outgoing link); /seed -> s1 -> s2 -> ... (an endless chain, crawled as many levels deep as
+// the depth allows, used to measure "how many levels of depth the seeds got").
+// /late/<n> is a leaf page, used to measure "how many seeds were fetched".
 func rcChainSite(t *testing.T, maxA int, hl *rcHits) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -71,7 +75,8 @@ func rcChainSite(t *testing.T, maxA int, hl *rcHits) *httptest.Server {
 	return srv
 }
 
-// rcSeedChain 从请求日志里挑出种子链上被抓过的页面, 按路径排好序返回。
+// rcSeedChain picks out of the request log the pages on the seed chain that were fetched, and
+// returns them sorted by path.
 func rcSeedChain(hl *rcHits) []string {
 	var got []string
 	for _, h := range hl.all() {
@@ -88,11 +93,14 @@ func rcSeedChain(hl *rcHits) []string {
 	return got
 }
 
-// rcLateSeedsAfter 等站点收到 waitFor 这个请求之后, 再过 settle, 才把种子送进去并关上种子门。
-// 返回的通道在 AddSeeds 之后关闭。
+// rcLateSeedsAfter waits until the site has received the waitFor request, waits settle on top of
+// that, and only then feeds the seeds in and closes the seed gate.
+// The returned channel is closed after AddSeeds.
 //
-// 不按"从开始算起多少毫秒"来定时: 机器忙的时候抓取会慢, 定时的种子就可能落在抓取途中
-// (那是"早到", 不是这里要测的"后到")。跟着站点自己的请求走, 与机器快慢无关。
+// The timing is not "so many milliseconds from the start": when the machine is busy the crawl is
+// slow and a timed seed could land in the middle of the crawl (that is "early", not the "late"
+// this is meant to test). It follows the site's own requests, independent of how fast the machine
+// is.
 func rcLateSeedsAfter(cw *Crawler, hl *rcHits, waitFor string, settle time.Duration, seeds []string) <-chan struct{} {
 	gate := make(chan struct{})
 	added := make(chan struct{})
@@ -117,27 +125,27 @@ func rcLateURLs(origin string, n int) []string {
 	return out
 }
 
-// 后到的种子链要拿到完整的深度, 不管抓取是怎么结束的。
+// A late seed chain must get the full depth, no matter how the crawl ended.
 //
-// 四种情形 (MaxDepth=3, 即第 0~3 层共四层):
+// Four situations (MaxDepth=3, i.e. levels 0 to 3, four levels in all):
 //
-//	起始就给了种子       —— 没有"后到"这回事, 行为不变, 四层
-//	站点第 2 层就空了    —— 原来只抓 /seed、/s1 两层 (接着已用的深度)
-//	站点第 1 层就空了    —— 原来只抓三层
-//	站点五层深, 层数用完 —— 原来一层都没抓 (种子躺在队列里没人取)
+//	seeds given from the start                   -- there is no "late" about it, behaviour unchanged, four levels
+//	the site empties at level 2                  -- it used to crawl only /seed, /s1, two levels (continuing from the depth already used)
+//	the site empties at level 1                  -- it used to crawl only three levels
+//	the site is five levels deep, levels run out -- it used to crawl none at all (the seeds lay in the queue with nobody to fetch them)
 func TestLateSeedChainGetsFullDepth(t *testing.T) {
 	full := []string{"/seed", "/s1", "/s2", "/s3"}
 	cases := []struct {
 		name  string
 		maxA  int
 		late  bool
-		last  string   // 主抓取会请求的最后一个页面: 等它出现之后种子才到
-		chain []string // 期望抓到的种子链
+		last  string   // the last page the main crawl will request: the seeds arrive only after it shows up
+		chain []string // the seed chain we want fetched
 	}{
-		{"起始就给种子", 1, false, "", full},
-		{"站点第2层空了后到", 1, true, "/a1", full},
-		{"站点第1层空了后到", 0, true, "/", full},
-		{"站点五层深后到", 5, true, "/a3", full},
+		{"seeds given from the start", 1, false, "", full},
+		{"site empties at level 2, seeds arrive late", 1, true, "/a1", full},
+		{"site empties at level 1, seeds arrive late", 0, true, "/", full},
+		{"site five levels deep, seeds arrive late", 5, true, "/a3", full},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -155,24 +163,26 @@ func TestLateSeedChainGetsFullDepth(t *testing.T) {
 				<-added
 			}
 			if got := rcSeedChain(hl); !rcSameStrings(got, tc.chain) {
-				t.Errorf("种子链应当抓到 %v, 实际 %v", tc.chain, got)
+				t.Errorf("the seed chain should have fetched %v, got %v", tc.chain, got)
 			}
 			if cw.hasPendingSeeds() {
-				t.Error("种子还躺在队列里没人取")
+				t.Error("seeds are still lying in the queue with nobody to fetch them")
 			}
-			// 深度上限仍然管着后到的种子: 第 5 层 /s4 不该抓
+			// the depth cap still governs late seeds: level 5, /s4, must not be fetched
 			if hl.has("/s4") {
-				t.Error("后到种子越过了深度上限, /s4 不该被抓")
+				t.Error("late seeds went past the depth cap, /s4 should not have been fetched")
 			}
 		})
 	}
 }
 
-// 对照: 抓取途中到达的种子并进当时的那一层, 行为和以前完全一样 ——
-// 它们挂在当时已经走到的深度上, 只剩三层 (/seed /s1 /s2), 不是四层。
+// control: seeds that arrive along the way are merged into the level current at the time, and the
+// behaviour is exactly as it was before -- they hang off the depth already reached, so only three
+// levels are left (/seed /s1 /s2), not four.
 //
-// 这是"早到"和"后到"的分界: 只有主循环结束之后 (队列空了或层数用完) 才取到的种子
-// 才按平级入口从第 0 层算起。
+// This is the line between "early" and "late": only seeds picked up after the main loop has ended
+// (the queue emptied or the levels ran out) count from level 0 as entries on a level with the
+// initial targets.
 func TestEarlyDeliveredSeedsKeepTheirDepth(t *testing.T) {
 	hl := &rcHits{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -181,7 +191,7 @@ func TestEarlyDeliveredSeedsKeepTheirDepth(t *testing.T) {
 		p := r.URL.Path
 		switch {
 		case p == "/":
-			time.Sleep(600 * time.Millisecond) // 第 0 层还在跑, 种子已经到了
+			time.Sleep(600 * time.Millisecond) // level 0 is still running, the seeds have already arrived
 			fmt.Fprint(w, `<html><body>home <a href="/a1">a1</a></body></html>`)
 		case p == "/a1":
 			fmt.Fprint(w, `<html><body>a1</body></html>`)
@@ -198,19 +208,21 @@ func TestEarlyDeliveredSeedsKeepTheirDepth(t *testing.T) {
 
 	var added <-chan struct{}
 	rcCrawl(t, []string{srv.URL + "/"}, func(cfg *config.Config, cc *Crawler) {
-		added = rcLateSeedsAfter(cc, hl, "/", 0, []string{srv.URL + "/seed"}) // 首页请求已到、还在慢慢返回: 第 0 层正在跑
+		added = rcLateSeedsAfter(cc, hl, "/", 0, []string{srv.URL + "/seed"}) // the home-page request has arrived and is still slowly returning: level 0 is running
 	})
 	<-added
 	want := []string{"/seed", "/s1", "/s2"}
 	if got := rcSeedChain(hl); !rcSameStrings(got, want) {
-		t.Errorf("抓取途中到达的种子应当接着第 1 层往下抓 %v, 实际 %v", want, got)
+		t.Errorf("seeds arriving along the way should carry on down from level 1 %v, got %v", want, got)
 	}
 }
 
-// 对照: 没有后到种子时, 发出的请求序列一个字节都不变。
+// control: with no late seeds, the sequence of requests sent does not change by a single byte.
 //
-// 单并发让抓取顺序是确定的; 期望序列取自改动之前的实现。
-// 分三种"没有种子"的情形: 没有种子门、种子门一开始就关了、种子门开着但一直没有种子 (到时关闭)。
+// Concurrency 1 makes the crawl order deterministic; the wanted sequence is taken from the
+// implementation from before the change.
+// Three "no seed" situations: no seed gate, the seed gate closed from the start, the seed gate
+// open but no seed ever arriving (closed when its time is up).
 func TestNoLateSeedsMeansIdenticalRequests(t *testing.T) {
 	want := []string{
 		"/robots.txt", "/sitemap.xml", "/sitemap_index.xml", "/", "/a1", "/a2",
@@ -236,16 +248,18 @@ func TestNoLateSeedsMeansIdenticalRequests(t *testing.T) {
 				}
 			})
 			if got := hl.all(); !rcSameStrings(got, want) {
-				t.Errorf("没有后到种子, 请求序列应当与改动前完全一致:\n  want %v\n  got  %v", want, got)
+				t.Errorf("with no late seeds the request sequence should be exactly identical to before the change:\n  want %v\n  got  %v", want, got)
 			}
 		})
 	}
 }
 
-// 上限之一: 后到种子多出来的那部分抓取合起来最多占 MaxPages 的四分之一。
+// Cap one: the extra part of the late seed crawl may take at most a quarter of MaxPages in all.
 //
-// "多出来的部分" 指旧逻辑本来到不了的层。站点五层深、层数已经用完, 之后到的 30 个种子
-// 旧逻辑一个都不会抓; 新逻辑最多抓 MaxPages/4 个, 其余记进 LateSeedsCapped。
+// "The extra part" means the levels the old logic could never reach. The site is five levels deep,
+// the levels are already used up, and of the 30 seeds arriving afterwards the old logic would
+// fetch none at all; the new logic fetches at most MaxPages/4 of them and records the rest in
+// LateSeedsCapped.
 func TestLateSeedsBeyondOldDepthAreCappedAtAQuarter(t *testing.T) {
 	hl := &rcHits{}
 	srv := rcChainSite(t, 5, hl)
@@ -259,28 +273,31 @@ func TestLateSeedsBeyondOldDepthAreCappedAtAQuarter(t *testing.T) {
 
 	budget := 100 / lateSeedBudgetDiv
 	if got := len(hl.pathsWithPrefix("/late/")); got != budget {
-		t.Errorf("后到种子应当恰好抓 MaxPages/4 = %d 个, 实际 %d", budget, got)
+		t.Errorf("late seeds should have fetched exactly MaxPages/4 = %d, got %d", budget, got)
 	}
 	if got := cw.LateSeedsCapped(); got != 30-budget {
-		t.Errorf("被预算挡下的种子应当记 %d 个, 实际 %d", 30-budget, got)
+		t.Errorf("the seeds held back by the budget should be recorded as %d, got %d", 30-budget, got)
 	}
-	// 总页数也没有超出: 主抓取 4 页 + 预算内的种子
+	// the total page count is not exceeded either: 4 pages of main crawl + the seeds within the budget
 	if got := len(cw.Pages()); got > 4+budget {
-		t.Errorf("页数 %d 超出了 主抓取 4 + 预算 %d", got, budget)
+		t.Errorf("page count %d is over main crawl 4 + budget %d", got, budget)
 	}
-	// 不与已有的两本账重叠
+	// no overlap with the two existing ledgers
 	if byPages, _ := cw.Capped(); byPages != 0 {
-		t.Errorf("全局页数上限没撞顶, 却记了 %d", byPages)
+		t.Errorf("the global page cap was not reached, yet %d was recorded", byPages)
 	}
 	if dropped, _ := cw.HostCapped(); dropped != 0 {
-		t.Errorf("没设单主机上限, 却记了 %d", dropped)
+		t.Errorf("no per-host cap was set, yet %d was recorded", dropped)
 	}
 }
 
-// 对照: 旧逻辑本来就会抓的层不受这个四分之一限制, 与原来完全一样。
+// control: the levels the old logic would have crawled anyway are not subject to this quarter
+// limit, exactly as before.
 //
-// 站点第 1 层就空了, 之后到的 30 个种子在旧逻辑里 (接着已用的深度) 是要被抓的。
-// 页数上限 100 时预算只有 25, 但这些种子在"旧逻辑能到的层"上, 全部抓完, 不记任何截断。
+// The site empties at level 1, and in the old logic (continuing from the depth already used) the
+// 30 seeds arriving afterwards were to be crawled.
+// With a page cap of 100 the budget is only 25, but these seeds are on "levels the old logic could
+// reach", so they are all crawled and no truncation is recorded.
 func TestLateSeedsWithinOldDepthAreNotBudgeted(t *testing.T) {
 	hl := &rcHits{}
 	srv := rcChainSite(t, 0, hl)
@@ -292,17 +309,20 @@ func TestLateSeedsWithinOldDepthAreNotBudgeted(t *testing.T) {
 	})
 	<-added
 	if got := len(hl.pathsWithPrefix("/late/")); got != 30 {
-		t.Errorf("旧逻辑本来就会抓这 30 个种子, 现在只抓了 %d 个", got)
+		t.Errorf("the old logic would have crawled these 30 seeds anyway, only %d were crawled now", got)
 	}
 	if got := cw.LateSeedsCapped(); got != 0 {
-		t.Errorf("没有任何种子被挡, 却记了 %d", got)
+		t.Errorf("no seed was held back, yet %d was recorded", got)
 	}
 }
 
-// 旧逻辑本来就会抓的后到种子 (深度循环还活着时到的) 不记单主机页数上限的账, 与原来完全一样。
+// Late seeds the old logic would have crawled anyway (those arriving while the depth loop was
+// still alive) are not charged against the per-host page cap, exactly as before.
 //
-// 单主机上限 10、后到 30 个种子, 站点第 1 层就空了: 旧逻辑把这 30 个全抓了 (它不给种子设单主机上限)。
-// 一度改成一律记账, 只抓 10 个, 复审证明这比改动之前更差 —— 现在只对旧逻辑抓不到的那部分记账。
+// Per-host cap 10, 30 late seeds, the site empties at level 1: the old logic crawled all 30 of
+// them (it sets no per-host cap for seeds).
+// At one point this was changed to charge them all, crawling only 10, and review proved that worse
+// than before the change -- now only the part the old logic could not reach is charged.
 func TestLateSeedsWithinOldDepthIgnoreTheHostCap(t *testing.T) {
 	hl := &rcHits{}
 	srv := rcChainSite(t, 0, hl)
@@ -314,18 +334,21 @@ func TestLateSeedsWithinOldDepthIgnoreTheHostCap(t *testing.T) {
 	})
 	<-added
 	if got := len(hl.pathsWithPrefix("/late/")); got != 30 {
-		t.Errorf("旧逻辑本来就把这 30 个种子全抓 (不设单主机上限), 现在只抓了 %d 个", got)
+		t.Errorf("the old logic crawled all 30 of these seeds anyway (no per-host cap), only %d were crawled now", got)
 	}
 	if got := cw.LateSeedsCapped(); got != 0 {
-		t.Errorf("没有任何种子被挡, 却记了 %d", got)
+		t.Errorf("no seed was held back, yet %d was recorded", got)
 	}
 }
 
-// 上限之二: 旧逻辑抓不到的那部分 (深度用完之后才到的种子) 记到单主机页数上限的账上。
+// Cap two: the part the old logic could not reach (seeds arriving only after the depth ran out) is
+// charged against the per-host page cap.
 //
-// 站点五层深, 主循环把 MaxDepth=3 用完之后才送来 30 个种子: 这是主循环之外多出来的一轮,
-// 单主机上限 10 要管着它, 被挡下的记进 LateSeedsCapped, 与 HostCapped 互不重叠。
-// (原来这些种子绕过单主机上限: 通配符扫描里一个大主机的归档地址能把整批种子的名额挤光。)
+// The site is five levels deep and the 30 seeds are delivered only after the main loop has used up
+// MaxDepth=3: this is an extra round outside the main loop, the per-host cap of 10 must govern it,
+// what is held back is recorded in LateSeedsCapped, and it does not overlap with HostCapped.
+// (These seeds used to bypass the per-host cap: in a wildcard scan the archive URLs of one large
+// host could squeeze out every slot of a whole batch of seeds.)
 func TestLateSeedsBeyondOldDepthCountAgainstHostCap(t *testing.T) {
 	hl := &rcHits{}
 	srv := rcChainSite(t, 5, hl)
@@ -339,57 +362,60 @@ func TestLateSeedsBeyondOldDepthCountAgainstHostCap(t *testing.T) {
 	crawled := len(hl.pathsWithPrefix("/late/"))
 	capped := cw.LateSeedsCapped()
 	if capped == 0 {
-		t.Fatalf("单主机上限 10 应当挡下一部分后到种子, 实际抓了 %d 个、没有挡任何一个", crawled)
+		t.Fatalf("the per-host cap of 10 should hold back some of the late seeds, got %d crawled and not one held back", crawled)
 	}
 	if crawled+capped != 30 {
-		t.Errorf("30 个种子要么抓了、要么被挡下记账: 抓 %d + 挡 %d = %d", crawled, capped, crawled+capped)
+		t.Errorf("each of the 30 seeds was either crawled or held back and recorded: crawled %d + held back %d = %d", crawled, capped, crawled+capped)
 	}
 	if crawled > 10 {
-		t.Errorf("单主机上限 10, 后到种子不该抓超过 10 个, 实际 %d", crawled)
+		t.Errorf("per-host cap 10, late seeds should not have crawled more than 10, got %d", crawled)
 	}
-	// 与 HostCapped 互不重叠, 汇总时可以直接相加
+	// no overlap with HostCapped, so they can simply be added up in the summary
 	if dropped, _ := cw.HostCapped(); dropped != 0 {
-		t.Errorf("被挡下的种子不该同时记进 HostCapped, 实际 %d", dropped)
+		t.Errorf("seeds held back should not also be recorded in HostCapped, got %d", dropped)
 	}
 }
 
-// 页面上限照旧管着后到的种子: 页数已经撞顶时它们只记进原来的 cappedPages, 不发请求。
+// The page cap governs late seeds as before: once the page count has been reached they are only
+// recorded in the original cappedPages and no request is sent.
 func TestLateSeedsRespectGlobalPageCap(t *testing.T) {
 	hl := &rcHits{}
 	srv := rcChainSite(t, 5, hl)
 	seeds := rcLateURLs(srv.URL, 10)
 	var added <-chan struct{}
 	cw := rcCrawl(t, []string{srv.URL + "/"}, func(cfg *config.Config, cc *Crawler) {
-		cfg.MaxPages = 4 // 主抓取 (首页 + a1~a3) 正好用完
+		cfg.MaxPages = 4 // the main crawl (home page + a1 to a3) uses it up exactly
 		added = rcLateSeedsAfter(cc, hl, "/a3", 300*time.Millisecond, seeds)
 	})
 	<-added
 	if got := len(hl.pathsWithPrefix("/late/")); got != 0 {
-		t.Errorf("页数上限已撞顶, 不该再抓后到种子, 实际抓了 %d 个", got)
+		t.Errorf("the page cap was reached, no more late seeds should be crawled, got %d crawled", got)
 	}
 	if got := len(cw.Pages()); got != 4 {
-		t.Errorf("页数应当停在上限 4, 实际 %d", got)
+		t.Errorf("the page count should stop at the cap 4, got %d", got)
 	}
-	// 这 10 个是页数上限挡下的, 记在页数上限的账上 (加上主抓取里的 a4 一个),
-	// 不该算到"后到种子预算"头上 —— 两本账互不重叠。
+	// these 10 were held back by the page cap and are charged to the page cap's ledger
+	// (plus a4 from the main crawl), they must not be put down to the "late seed budget"
+	// -- the two ledgers do not overlap.
 	if byPages, _ := cw.Capped(); byPages != 11 {
-		t.Errorf("页数上限应当记 11 个 (a4 + 10 个种子), 实际 %d", byPages)
+		t.Errorf("the page cap should record 11 (a4 + 10 seeds), got %d", byPages)
 	}
 	if got := cw.LateSeedsCapped(); got != 0 {
-		t.Errorf("种子是被页数上限挡下的, 不该记进 LateSeedsCapped, 实际 %d", got)
+		t.Errorf("the seeds were held back by the page cap, they should not be recorded in LateSeedsCapped, got %d", got)
 	}
 }
 
-// 种子门一直开着但没有种子, 抓取要能被取消而不是永远挂着。
+// With the seed gate open the whole time but no seed arriving, the crawl must be cancellable
+// instead of hanging forever.
 func TestLateSeedWaitHonoursContext(t *testing.T) {
 	hl := &rcHits{}
-	srv := rcChainSite(t, 5, hl) // 五层深: 主循环因层数用完而结束, 之后进入等种子
+	srv := rcChainSite(t, 5, hl) // five levels deep: the main loop ends because the levels ran out, then it waits for seeds
 	cfg := config.Default()
 	cfg.Targets = []string{srv.URL + "/"}
 	cfg.MaxDepth = 3
 	cfg.RateLimit = 0
 	cw := New(cfg, nil)
-	cw.SetSeedGate(make(chan struct{})) // 永不关闭
+	cw.SetSeedGate(make(chan struct{})) // never closed
 	if err := cfg.Compile(); err != nil {
 		t.Fatal(err)
 	}
@@ -402,6 +428,6 @@ func TestLateSeedWaitHonoursContext(t *testing.T) {
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
-		t.Fatal("上下文已取消, 抓取却还挂在等种子上")
+		t.Fatal("the context was cancelled, yet the crawl is still hanging on waiting for seeds")
 	}
 }

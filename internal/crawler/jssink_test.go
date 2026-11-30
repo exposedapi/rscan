@@ -25,11 +25,13 @@ func hasKey(hits []GadgetRead, want string) bool {
 	return false
 }
 
-// underscore 的那条, 原样搬过来。
+// The underscore one, carried over verbatim.
 //
-// 这是 2026-09-27 在 post.ch 上从"原型可污染"走到"任意代码执行"的那一环:
-// settings.variable 沿原型链读到污染值, 原样进了 new Function 的参数列表。
-// 当时是手工读了一兆的打包产物才找到的, 现在必须能自动找出来。
+// This is the link, found on post.ch on 2026-09-27, in the chain from "the prototype is
+// pollutable" to "arbitrary code execution": settings.variable reads a polluted value along the
+// prototype chain and goes verbatim into new Function's argument list.
+// Back then it was found by reading a megabyte of bundled output by hand; now it must be found
+// automatically.
 const underscoreTemplateSnippet = `
 	_.template = function(text, data, settings) {
 		var render;
@@ -46,25 +48,27 @@ const underscoreTemplateSnippet = `
 func TestFindsUnderscoreTemplateGadget(t *testing.T) {
 	hits := MineGadgetReads(underscoreTemplateSnippet)
 	if !hasKey(hits, "variable") {
-		t.Fatalf("没找到 settings.variable 这条 gadget, 实际命中 %v", keysOf(hits))
+		t.Fatalf("did not find the settings.variable gadget, got matches %v", keysOf(hits))
 	}
 	for _, h := range hits {
 		if h.Key == "variable" {
 			if h.Sink != "new Function" {
-				t.Errorf("接收点应是 new Function, 实际 %s", h.Sink)
+				t.Errorf("sink should be new Function, got %s", h.Sink)
 			}
 			if !strings.Contains(h.Expr, "settings") {
-				t.Errorf("读取表达式不对: %s", h.Expr)
+				t.Errorf("read expression is wrong: %s", h.Expr)
 			}
 		}
 	}
 }
 
-// 设过默认值的键不算 gadget —— 自有属性压过原型, 污染顶不掉它。
+// A key that has a default value set is not a gadget -- an own property beats the prototype,
+// pollution cannot push it aside.
 //
-// 反例取自真实代码: PepperShop.config['shopWebrootPath'] 看着像 gadget,
-// 实测它是自有属性 (值 "/"), 污染改不动。判据必须能把这种排除掉,
-// 否则每个读配置的地方都会挨一条。
+// The counter-example is taken from real code: PepperShop.config['shopWebrootPath'] looks like a
+// gadget, but in practice it is an own property (value "/") that pollution cannot change. The
+// criterion must be able to rule this kind out, otherwise every place that reads a config would
+// get a finding of its own.
 func TestAssignedKeyIsNotAGadget(t *testing.T) {
 	js := `
 		var defaults = { customError: "", variable: "obj" };
@@ -73,14 +77,14 @@ func TestAssignedKeyIsNotAGadget(t *testing.T) {
 			return new Function(options.variable, "_", src);
 		}`
 	if hits := MineGadgetReads(js); len(hits) != 0 {
-		t.Errorf("这两个键都在默认值里设过, 不该报, 实际 %v", keysOf(hits))
+		t.Errorf("both keys are set in the defaults, they should not be reported, got %v", keysOf(hits))
 	}
 }
 
-// 宿主对象的属性污染不了。
+// Properties of host objects cannot be polluted.
 //
-// 实测 post.ch 的 main.js 里 setTimeout(arguments.callee, 10) 会被误判,
-// 不排掉的话每个用了这种老写法的脚本都会挨一条。
+// In practice setTimeout(arguments.callee, 10) in post.ch's main.js gets misjudged;
+// without ruling it out, every script that uses this old style would get a finding of its own.
 func TestHostObjectPropsAreNotGadgets(t *testing.T) {
 	js := `
 		setTimeout(arguments.callee, 10);
@@ -88,11 +92,11 @@ func TestHostObjectPropsAreNotGadgets(t *testing.T) {
 		el.innerHTML = document.neverSetEither;
 		var x = new Function(this.alsoNeverSet);`
 	if hits := MineGadgetReads(js); len(hits) != 0 {
-		t.Errorf("宿主对象的属性不该报, 实际 %v", keysOf(hits))
+		t.Errorf("properties of host objects should not be reported, got %v", keysOf(hits))
 	}
 }
 
-// 字面量和局部变量不受原型链影响, 不该报。
+// Literals and local variables are not affected by the prototype chain, they should not be reported.
 func TestLiteralsAndLocalsAreNotGadgets(t *testing.T) {
 	js := `
 		el.innerHTML = "<b>hi</b>";
@@ -100,11 +104,12 @@ func TestLiteralsAndLocalsAreNotGadgets(t *testing.T) {
 		var localThing = getStuff();
 		document.write(localThing);`
 	if hits := MineGadgetReads(js); len(hits) != 0 {
-		t.Errorf("字面量和局部变量不该报, 实际 %v", keysOf(hits))
+		t.Errorf("literals and local variables should not be reported, got %v", keysOf(hits))
 	}
 }
 
-// 常见属性名不报 —— 它们在任何脚本里都遍地都是, 报出来会把真的那条埋掉。
+// Common property names are not reported -- they are everywhere in any script, and reporting
+// them would bury the real one.
 func TestCommonPropsAreFiltered(t *testing.T) {
 	js := `
 		el.innerHTML = resp.data;
@@ -112,11 +117,11 @@ func TestCommonPropsAreFiltered(t *testing.T) {
 		el.innerHTML = node.textContent;
 		eval(cfg.url);`
 	if hits := MineGadgetReads(js); len(hits) != 0 {
-		t.Errorf("常见属性名不该报, 实际 %v", keysOf(hits))
+		t.Errorf("common property names should not be reported, got %v", keysOf(hits))
 	}
 }
 
-// 各类接收点都要认得。
+// Every kind of sink must be recognised.
 func TestAllSinkKindsAreDetected(t *testing.T) {
 	cases := map[string]string{
 		"new Function":       `new Function(opts.zzqA, "_", s)`,
@@ -129,58 +134,60 @@ func TestAllSinkKindsAreDetected(t *testing.T) {
 	for wantSink, js := range cases {
 		hits := MineGadgetReads(js)
 		if len(hits) == 0 {
-			t.Errorf("%s 没被认出来: %s", wantSink, js)
+			t.Errorf("%s was not recognised: %s", wantSink, js)
 			continue
 		}
 		if hits[0].Sink != wantSink {
-			t.Errorf("%s 被认成了 %s", wantSink, hits[0].Sink)
+			t.Errorf("%s was recognised as %s", wantSink, hits[0].Sink)
 		}
 	}
 }
 
-// 方括号写法也要认。
+// The square-bracket form must be recognised too.
 func TestBracketNotationIsDetected(t *testing.T) {
 	js := `el.innerHTML = settings["zzqNeverSet"];`
 	hits := MineGadgetReads(js)
 	if !hasKey(hits, "zzqNeverSet") {
-		t.Errorf("方括号写法没认出来, 实际 %v", keysOf(hits))
+		t.Errorf("the square-bracket form was not recognised, got %v", keysOf(hits))
 	}
 }
 
-// 同一处不能报两遍。
+// The same place must not be reported twice.
 func TestDuplicateReadsAreFolded(t *testing.T) {
 	js := strings.Repeat(`new Function(opts.zzqSame, "_", s);`+"\n", 20)
 	if n := len(MineGadgetReads(js)); n != 1 {
-		t.Errorf("同一个读取报了 %d 次, 应该只报 1 次", n)
+		t.Errorf("the same read was reported %d times, it should be reported only once", n)
 	}
 }
 
-// 单个脚本要有上限。命中本来就该稀少, 一个脚本吐出几十条说明判据坏了,
-// 这时候截断比放任更好 —— 噪声会把真的那条埋掉。
+// A single script must have a cap. Matches should be rare to begin with, and a script that spits
+// out dozens of them means the criterion is broken; truncating then is better than letting it run
+// -- the noise would bury the real one.
 func TestPerScriptCap(t *testing.T) {
 	var b strings.Builder
 	for i := 0; i < 50; i++ {
 		b.WriteString("new Function(opts.zzq" + string(rune('a'+i%26)) + string(rune('0'+i/26)) + ", \"_\", s);\n")
 	}
 	if n := len(MineGadgetReads(b.String())); n > maxGadgetReadsPerScript {
-		t.Errorf("报了 %d 条, 超过上限 %d", n, maxGadgetReadsPerScript)
+		t.Errorf("reported %d, over the cap %d", n, maxGadgetReadsPerScript)
 	}
 }
 
-// 空输入不能崩。
+// Empty input must not crash.
 func TestEmptyInput(t *testing.T) {
 	if hits := MineGadgetReads(""); len(hits) != 0 {
-		t.Errorf("空输入应返回空, 实际 %d 条", len(hits))
+		t.Errorf("empty input should return empty, got %d", len(hits))
 	}
 }
 
-// 真实打包产物上的信噪比。
+// Signal-to-noise ratio on a real bundle.
 //
-// 实测 post.ch 的 main.js (1.17 MB) 只出两条, 都是真的 gadget 候选:
-// settings.variable (已证实可利用) 和 options.customError。
-// 这条守卫盯的是"别退化成噪声机器"—— 一兆的代码吐出几十条就等于没用。
+// In practice post.ch's main.js (1.17 MB) yields only two, both genuine gadget candidates:
+// settings.variable (proven exploitable) and options.customError.
+// This guard watches for "do not degenerate into a noise machine" -- a megabyte of code that
+// spits out dozens of them is as good as useless.
 func TestSignalToNoiseOnBundleSizedInput(t *testing.T) {
-	// 造一段有正常代码密度、但没有 gadget 的"打包产物"
+	// build a "bundle" with normal code density, but with no gadget
 	var b strings.Builder
 	for i := 0; i < 3000; i++ {
 		b.WriteString(`function f` + string(rune('a'+i%26)) + `(a,b){var o={name:a,value:b};` +
@@ -188,15 +195,16 @@ func TestSignalToNoiseOnBundleSizedInput(t *testing.T) {
 	}
 	hits := MineGadgetReads(b.String())
 	if len(hits) != 0 {
-		t.Errorf("正常代码不该产出命中, 实际 %d 条: %v", len(hits), keysOf(hits))
+		t.Errorf("normal code should not produce matches, got %d: %v", len(hits), keysOf(hits))
 	}
 }
 
-// gadgetReadsEager 是重构前的写法, 原样保留当参照物。
+// gadgetReadsEager is the form from before the refactor, kept verbatim as a reference.
 //
-// 无条件先算 assignedKeys, 每条规则都跑。新写法把 assignedKeys 推迟到
-// 真有候选命中之后, 并给每条规则加了一道"必需字面量"的前置检查 ——
-// 两处都只可能少跑, 不可能少报。这个函数就是用来证明这句话的。
+// It computes assignedKeys unconditionally first and runs every rule. The new form defers
+// assignedKeys until there really is a candidate match, and adds a "required literal" pre-check
+// to every rule -- both places can only run less, never report less. This function exists to
+// prove that sentence.
 func gadgetReadsEager(js string) []GadgetRead {
 	if len(js) == 0 {
 		return nil
@@ -242,42 +250,42 @@ func sameGadgets(t *testing.T, js, why string) {
 	t.Helper()
 	want, got := gadgetReadsEager(js), MineGadgetReads(js)
 	if len(want) != len(got) {
-		t.Errorf("%s: 旧写法 %d 条, 新写法 %d 条\n  旧 %v\n  新 %v",
+		t.Errorf("%s: old form %d, new form %d\n  old %v\n  new %v",
 			why, len(want), len(got), keysOf(want), keysOf(got))
 		return
 	}
 	for i := range want {
 		if want[i] != got[i] {
-			t.Errorf("%s: 第 %d 条不一样\n  旧 %+v\n  新 %+v", why, i+1, want[i], got[i])
+			t.Errorf("%s: entry %d differs\n  old %+v\n  new %+v", why, i+1, want[i], got[i])
 		}
 	}
 }
 
-// 构造用例上的等价性。
+// Equivalence on constructed cases.
 func TestGadgetRefactorMatchesEagerOnCases(t *testing.T) {
 	for _, c := range []struct{ js, why string }{
-		{"", "空输入"},
-		{"var a = 1;", "什么都没有"},
-		{underscoreTemplateSnippet, "underscore 那条真 gadget"},
+		{"", "empty input"},
+		{"var a = 1;", "nothing at all"},
+		{underscoreTemplateSnippet, "the real underscore gadget"},
 		{`new Function(opts.zzqA, "_", s)`, "new Function"},
 		{`eval(opts.zzqB)`, "eval"},
 		{`el.innerHTML = opts.zzqC`, "innerHTML"},
 		{`$(el).html(opts.zzqD)`, "jQuery.html"},
 		{`document.write(opts.zzqE)`, "document.write"},
 		{`el.insertAdjacentHTML("beforeend", opts.zzqF)`, "insertAdjacentHTML"},
-		{`setTimeout(arguments.callee, 10)`, "宿主对象"},
-		{`var d={variable:1}; new Function(d.variable)`, "赋过值的键"},
-		{`el.innerHTML = "<b>x</b>"`, "字面量"},
-		{`el.innerHTML = resp.data`, "常见属性名"},
-		{`el.innerHTML = settings["zzqNeverSet"]`, "方括号"},
-		{`Function; eval; innerHTML; .html; document.write; insertAdjacentHTML`, "只有字面量没有调用"},
-		{strings.Repeat(`new Function(opts.zzqSame, "_", s);`+"\n", 20), "重复命中"},
+		{`setTimeout(arguments.callee, 10)`, "host object"},
+		{`var d={variable:1}; new Function(d.variable)`, "a key that was assigned"},
+		{`el.innerHTML = "<b>x</b>"`, "literal"},
+		{`el.innerHTML = resp.data`, "common property name"},
+		{`el.innerHTML = settings["zzqNeverSet"]`, "square brackets"},
+		{`Function; eval; innerHTML; .html; document.write; insertAdjacentHTML`, "only literals, no call"},
+		{strings.Repeat(`new Function(opts.zzqSame, "_", s);`+"\n", 20), "duplicate match"},
 	} {
 		sameGadgets(t, c.js, c.why)
 	}
 }
 
-// 随机输入上的等价性。
+// Equivalence on random input.
 func TestGadgetRefactorMatchesEagerOnRandomInput(t *testing.T) {
 	words := []string{
 		"new ", "Function", "eval", "setTimeout", "innerHTML", ".html",
@@ -292,15 +300,15 @@ func TestGadgetRefactorMatchesEagerOnRandomInput(t *testing.T) {
 		for j := 0; j < 1+rng.Intn(14); j++ {
 			b.WriteString(words[rng.Intn(len(words))])
 		}
-		sameGadgets(t, b.String(), "随机输入")
+		sameGadgets(t, b.String(), "random input")
 	}
 }
 
-// 真实脚本上的等价性。
+// Equivalence on real scripts.
 func TestGadgetRefactorMatchesEagerOnRealScripts(t *testing.T) {
 	dir := os.Getenv("RSCAN_FX")
 	if dir == "" {
-		t.Skip("没给 RSCAN_FX")
+		t.Skip("RSCAN_FX not given")
 	}
 	files, _ := filepath.Glob(filepath.Join(dir, "*"))
 	n, hits := 0, 0
@@ -313,13 +321,13 @@ func TestGadgetRefactorMatchesEagerOnRealScripts(t *testing.T) {
 		hits += len(MineGadgetReads(string(b)))
 		n++
 	}
-	t.Logf("在 %d 个真实文件上答案一致, 共 %d 条命中", n, hits)
+	t.Logf("the answers are identical on %d real files, %d matches in total", n, hits)
 }
 
-// 每条规则的必需字面量必须真的是必需的。
+// Every rule's required literal must really be required.
 //
-// Need 写错一个字, 那条规则就会被前置检查静默关掉 ——
-// 表现是"这个站没有 gadget", 不是"出错了"。
+// One wrong character in Need and that rule is silently switched off by the pre-check --
+// what shows up is "this site has no gadget", not "something went wrong".
 func TestEverySinkNeedIsActuallyRequired(t *testing.T) {
 	samples := map[string]string{
 		"new Function":       `new Function(opts.zzqA, "_", s)`,
@@ -333,15 +341,15 @@ func TestEverySinkNeedIsActuallyRequired(t *testing.T) {
 	for _, s := range gadgetSinks {
 		sample, ok := samples[s.Name]
 		if !ok {
-			t.Errorf("规则 %s 没有对应的样本, 这条用例要补", s.Name)
+			t.Errorf("rule %s has no matching sample, this case needs topping up", s.Name)
 			continue
 		}
 		if !s.Re.MatchString(sample) {
-			t.Errorf("样本 %q 本来就不命中 %s, 用例写错了", sample, s.Name)
+			t.Errorf("sample %q does not match %s in the first place, the case is written wrong", sample, s.Name)
 			continue
 		}
 		if !strings.Contains(sample, s.Need) {
-			t.Errorf("%s 的必需字面量 %q 在能命中的样本里都没有, 这条规则会被静默关掉",
+			t.Errorf("%s: the required literal %q is in no sample that does match, this rule will be silently switched off",
 				s.Name, s.Need)
 		}
 	}

@@ -16,7 +16,8 @@ import (
 
 const tok = "748392615"
 
-// pctEncode 对除字母数字外的全部字节做百分号编码, 保证片段传输过程不被改写。
+// pctEncode percent-encodes every byte other than the letters and digits, so that the fragment
+// is not rewritten anywhere along the way.
 func pctEncode(s string) string {
 	const hex = "0123456789ABCDEF"
 	out := make([]byte, 0, len(s)*3)
@@ -34,7 +35,7 @@ func pctEncode(s string) string {
 func newBrowser(t *testing.T) (*Browser, string, *testapp.App) {
 	t.Helper()
 	if testing.Short() {
-		t.Skip("需要启动 Chrome, 跳过短模式")
+		t.Skip("needs to launch Chrome, skipped in short mode")
 	}
 	app := testapp.New()
 	srv := httptest.NewServer(app)
@@ -53,13 +54,13 @@ func newBrowser(t *testing.T) (*Browser, string, *testapp.App) {
 
 	b, err := NewBrowser(ctx, cfg)
 	if err != nil {
-		t.Skipf("无头浏览器不可用, 跳过: %v", err)
+		t.Skipf("the headless browser is unavailable, skipping: %v", err)
 	}
 	t.Cleanup(b.Close)
 	return b, srv.URL, app
 }
 
-// TestConfirmsRealExecution 验证浏览器能确认 payload 真的执行了。
+// TestConfirmsRealExecution checks that the browser can confirm a payload really did execute.
 func TestConfirmsRealExecution(t *testing.T) {
 	b, base, _ := newBrowser(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -68,15 +69,16 @@ func TestConfirmsRealExecution(t *testing.T) {
 	target := base + "/reflect/text?q=" + pctEncode("<svg onload=alert("+tok+")>")
 	ok, err := b.ConfirmURL(ctx, target, tok)
 	if err != nil {
-		t.Fatalf("验证出错: %v", err)
+		t.Fatalf("verify error: %v", err)
 	}
 	if !ok {
-		t.Error("payload 在真实浏览器里应当执行, 却未被确认")
+		t.Error("the payload should execute in a real browser, yet it was not confirmed")
 	}
 }
 
-// TestDoesNotConfirmOnEscapedPage 验证做对了转义的页面不会被确认。
-// 浏览器这一层如果也会误报, 整条置信度链路就失去意义了。
+// TestDoesNotConfirmOnEscapedPage checks that a page that escaped correctly is not confirmed.
+// If this layer, the browser, can produce a false positive too, the whole confidence chain
+// loses its meaning.
 func TestDoesNotConfirmOnEscapedPage(t *testing.T) {
 	b, base, _ := newBrowser(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -85,14 +87,15 @@ func TestDoesNotConfirmOnEscapedPage(t *testing.T) {
 	target := base + "/safe/escaped?q=" + pctEncode("<svg onload=alert("+tok+")>")
 	ok, err := b.ConfirmURL(ctx, target, tok)
 	if err != nil {
-		t.Fatalf("验证出错: %v", err)
+		t.Fatalf("verify error: %v", err)
 	}
 	if ok {
-		t.Error("页面已正确转义, 不应确认为执行")
+		t.Error("the page is encoded correctly, it should not be confirmed as executing")
 	}
 }
 
-// TestTokenMismatchNotConfirmed 验证页面自己弹的对话框不会被当成 payload 生效。
+// TestTokenMismatchNotConfirmed checks that a dialog the page itself raises is not taken for the
+// payload working.
 func TestTokenMismatchNotConfirmed(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -103,7 +106,7 @@ func TestTokenMismatchNotConfirmed(t *testing.T) {
 	defer srv.Close()
 
 	if testing.Short() {
-		t.Skip("需要启动 Chrome, 跳过短模式")
+		t.Skip("needs to launch Chrome, skipped in short mode")
 	}
 	cfg := config.Default()
 	cfg.Targets = []string{srv.URL + "/"}
@@ -114,21 +117,22 @@ func TestTokenMismatchNotConfirmed(t *testing.T) {
 	defer cancel()
 	b, err := NewBrowser(ctx, cfg)
 	if err != nil {
-		t.Skipf("无头浏览器不可用: %v", err)
+		t.Skipf("the headless browser is unavailable: %v", err)
 	}
 	defer b.Close()
 
 	ok, err := b.ConfirmURL(ctx, srv.URL+"/", tok)
 	if err != nil {
-		t.Fatalf("验证出错: %v", err)
+		t.Fatalf("verify error: %v", err)
 	}
 	if ok {
-		t.Error("页面自身的对话框令牌不匹配, 不应确认")
+		t.Error("the token of the page's own dialog does not match, it should not be confirmed")
 	}
 }
 
-// TestDOMSinkDetection 验证运行时污点追踪能抓到 DOM 型漏洞。
-// 这类漏洞服务端响应里完全看不出来, 只能在浏览器里抓。
+// TestDOMSinkDetection checks that the runtime taint tracking catches a DOM vulnerability.
+// This kind of vulnerability cannot be seen at all in the server-side response, it can only be
+// caught in the browser.
 func TestDOMSinkDetection(t *testing.T) {
 	b, base, _ := newBrowser(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -137,14 +141,14 @@ func TestDOMSinkDetection(t *testing.T) {
 	taint := "rscantaint77"
 	res, err := b.Visit(ctx, base+"/dom#"+pctEncode(taint), taint)
 	if err != nil {
-		t.Fatalf("访问出错: %v", err)
+		t.Fatalf("visit error: %v", err)
 	}
 	if res.Blocked {
-		t.Fatalf("本地靶场不应被判为拦截页: 标题=%q 长度=%d", res.Title, res.BodyLen)
+		t.Fatalf("the local practice target should not be judged a block page: title=%q length=%d", res.Title, res.BodyLen)
 	}
 	sinks := res.Sinks()
 	if len(sinks) == 0 {
-		t.Fatalf("污点应当流入 innerHTML, 实际捕获事件: %+v", res.Hits)
+		t.Fatalf("the taint should flow into innerHTML, events actually captured: %+v", res.Hits)
 	}
 	found := false
 	for _, s := range sinks {
@@ -153,29 +157,29 @@ func TestDOMSinkDetection(t *testing.T) {
 		}
 	}
 	if !found {
-		t.Errorf("未捕获到 innerHTML sink, 实际 %+v", sinks)
+		t.Errorf("no innerHTML sink was captured, got %+v", sinks)
 	}
 }
 
-// TestDOMExecutionConfirmed 验证 DOM 型漏洞能被确认为真实执行。
+// TestDOMExecutionConfirmed checks that a DOM vulnerability can be confirmed as really executing.
 func TestDOMExecutionConfirmed(t *testing.T) {
 	b, base, _ := newBrowser(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
-	// innerHTML 不会执行 <script>, 但会执行 img 的 onerror。
-	// payload 模板把 svg/img 排在 script 前面, 正是为了覆盖这种场景。
+	// innerHTML does not execute <script>, but it does execute an img's onerror.
+	// The payload templates put svg/img ahead of script for exactly this scenario.
 	p := "<img src=x onerror=alert(" + tok + ")>"
 	ok, err := b.ConfirmURL(ctx, base+"/dom#"+pctEncode(p), tok)
 	if err != nil {
-		t.Fatalf("验证出错: %v", err)
+		t.Fatalf("verify error: %v", err)
 	}
 	if !ok {
-		t.Error("innerHTML 注入的 img onerror 应当执行")
+		t.Error("the img onerror injected through innerHTML should execute")
 	}
 }
 
-// TestConfirmPostRequest 验证带请求体的请求也能在浏览器里重放。
+// TestConfirmPostRequest checks that a request with a body can be replayed in the browser too.
 func TestConfirmPostRequest(t *testing.T) {
 	b, base, _ := newBrowser(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -193,14 +197,15 @@ func TestConfirmPostRequest(t *testing.T) {
 	}
 	ok, err := b.ConfirmRequest(ctx, req, tok)
 	if err != nil {
-		t.Fatalf("验证出错: %v", err)
+		t.Fatalf("verify error: %v", err)
 	}
 	if !ok {
-		t.Error("POST 表单提交后的响应里 payload 应当执行")
+		t.Error("the payload should execute in the response to the POST form submission")
 	}
 }
 
-// TestUnsupportedBodyKind 验证 JSON 请求体会诚实地报告无法重放, 而不是假装确认。
+// TestUnsupportedBodyKind checks that a JSON request body honestly reports that it cannot be
+// replayed, instead of pretending to confirm.
 func TestUnsupportedBodyKind(t *testing.T) {
 	_, err := navigationFor(&model.Request{
 		Method:   http.MethodPost,
@@ -209,14 +214,15 @@ func TestUnsupportedBodyKind(t *testing.T) {
 		JSONBody: `{"a":1}`,
 	})
 	if err == nil {
-		t.Error("JSON 请求体应当返回不支持导航的错误")
+		t.Error("a JSON request body should return the error that navigation is unsupported")
 	}
 }
 
-// TestBlockDetection 验证防护设备的拦截页能被识别出来。
+// TestBlockDetection checks that a WAF's block page can be recognised.
 //
-// 这一条很重要: 被拦之后扫描器什么都发现不了, 如果此时安静地输出
-// "未发现漏洞", 使用者会据此认为目标是安全的, 而这个结论是假的。
+// This one matters a great deal: once blocked, the scanner can find nothing at all, and if it
+// quietly prints "no vulnerabilities found" at that point, the user will conclude from it that
+// the target is safe -- and that conclusion is false.
 func TestBlockDetection(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -225,27 +231,30 @@ func TestBlockDetection(t *testing.T) {
 		bodyLen int
 		want    bool
 	}{
-		{"Akamai 拦截页", "Access Denied", "You don't have permission to access ... errors.edgesuite.net", 300, true},
-		{"Cloudflare 质询页", "Just a moment...", "<div>cloudflare</div>", 900, true},
-		{"通用 403", "403 Forbidden", "nginx", 200, true},
-		// 仅凭"短且无标题"不足以判定被拦: 正常的 404 页面也长这样。
-		// 这条规则只在能拿到 HTTP 状态码时才成立, 见 block.LooksHTTP。
-		{"无标题的极短页面", "", "<div>x</div>", 60, false},
-		{"中文拦截页", "访问被拒绝", "您的请求已被拦截", 400, true},
-		{"正常业务页面", "TV5MONDE - Recherche", "<div>很长的正文</div>", 240000, false},
-		{"正常的短页面但有标题", "订单详情", "<div>ok</div>", 900, false},
+		{"Akamai block page", "Access Denied", "You don't have permission to access ... errors.edgesuite.net", 300, true},
+		{"Cloudflare challenge page", "Just a moment...", "<div>cloudflare</div>", 900, true},
+		{"generic 403", "403 Forbidden", "nginx", 200, true},
+		// "short and without a title" alone is not enough to judge it blocked: a normal 404 page
+		// looks just like this. That rule only holds when the HTTP status code can be had, see
+		// block.LooksHTTP.
+		{"extremely short page with no title", "", "<div>x</div>", 60, false},
+		{"Chinese block page", "访问被拒绝", "your request has been intercepted", 400, true},
+		{"normal application page", "TV5MONDE - Recherche", "<div>a very long body</div>", 240000, false},
+		{"normal short page but with a title", "Order details", "<div>ok</div>", 900, false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			if got := LooksBlocked(c.title, c.body, c.bodyLen); got != c.want {
-				t.Errorf("LooksBlocked(%q, len=%d) = %v, 期望 %v", c.title, c.bodyLen, got, c.want)
+				t.Errorf("LooksBlocked(%q, len=%d) = %v, want %v", c.title, c.bodyLen, got, c.want)
 			}
 		})
 	}
 }
 
-// 真实浏览器 + 回收: 把回收阈值调到很小, 连续做一批访问。每一次访问都得成功
-// (回收不能掐断任何一次), 期间确实换过代, 关闭之后所有代的浏览器进程和临时目录都不留。
+// A real browser plus recycling: with the recycling thresholds turned right down, a batch of
+// visits is made one after another. Every single visit has to succeed (recycling must not cut
+// any of them off), the generation really must have changed in the meantime, and after the close
+// no browser process and no temporary directory of any generation may be left behind.
 func TestRecycleWithRealBrowserLeavesNothingBehind(t *testing.T) {
 	oldTabs := recycleAfterTabs
 	recycleAfterTabs = 3
@@ -272,7 +281,7 @@ func TestRecycleWithRealBrowserLeavesNothingBehind(t *testing.T) {
 	for i := 0; i < 10; i++ {
 		ok, err := b.ConfirmURL(ctx, target, tok)
 		if err != nil || !ok {
-			t.Fatalf("第 %d 次访问失败 (回收不能掐断访问): ok=%v err=%v", i, ok, err)
+			t.Fatalf("visit number %d failed (recycling must not cut a visit off): ok=%v err=%v", i, ok, err)
 		}
 	}
 
@@ -281,16 +290,16 @@ func TestRecycleWithRealBrowserLeavesNothingBehind(t *testing.T) {
 	snapshot := append([]*gen(nil), gens...)
 	mu.Unlock()
 	if n < 2 {
-		t.Fatalf("开了 10 个标签页、阈值 3, 应当换过代, 实际只有 %d 代", n)
+		t.Fatalf("10 tabs were opened with a threshold of 3, the generation should have changed, there are only %d generations", n)
 	}
 
 	b.Close()
 	for i, g := range snapshot {
 		if g.pid > 0 && pidAlive(g.pid) {
-			t.Errorf("第 %d 代关闭之后浏览器进程 %d 还活着", i, g.pid)
+			t.Errorf("generation %d: browser process %d is still alive after the close", i, g.pid)
 		}
 		if _, err := os.Stat(g.dir); err == nil {
-			t.Errorf("第 %d 代关闭之后临时目录 %s 还在", i, g.dir)
+			t.Errorf("generation %d: temporary directory %s is still there after the close", i, g.dir)
 		}
 	}
 }

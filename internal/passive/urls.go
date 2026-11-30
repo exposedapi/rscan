@@ -12,13 +12,15 @@ import (
 	"time"
 )
 
-// 单个源最多采纳的原始地址数。
+// The maximum number of raw URLs adopted from a single source.
 //
-// 大站点在 Wayback 里能有几十万条记录, 但它们绝大多数是同一段模板的不同实例。
-// 后面会按端点签名归并, 所以这里取够样本就行, 拉全量只是浪费时间和内存。
+// A large site can have a few hundred thousand records in Wayback, but the vast majority of them
+// are different instances of the same template. They are merged later by endpoint signature, so
+// taking enough of a sample here is all that is needed; pulling the whole set only wastes time
+// and memory.
 const maxPerSource = 60000
 
-// DefaultURLSources 返回默认启用的地址来源。全部免费且无需 API key。
+// DefaultURLSources returns the URL sources enabled by default. All of them are free and need no API key.
 func DefaultURLSources() []Source {
 	return []Source{
 		wayback{},
@@ -34,23 +36,27 @@ type wayback struct{}
 
 func (wayback) Name() string { return "Wayback" }
 
-// cdxBase 是 CDX 检索接口的地址。
+// cdxBase is the URL of the CDX search API.
 //
-// 必须走 https。这不是洁癖, 是实测出来的: 明文 http 在某些网络下
-// 根本连不上 —— 同一台机器同一时刻, http 连续三次都是连接被重置
-// (2.7 秒即失败, 收不到一个字节), 换成 https 立刻就能握手。
-// 中间设备对明文流量做干扰是很常见的事, 而归档地址源是整个侦察阶段
-// 最值钱的一环: 它一挂, 端点数就是断崖式下跌, 偏偏失败得悄无声息。
+// It must go over https. This is not fastidiousness, it was measured: plain http simply cannot
+// connect on some networks -- on the same machine at the same moment, http gave connection reset
+// by peer three times in a row (failing in 2.7 seconds, not a single byte received), and
+// switching to https shook hands immediately. Middleboxes interfering with plaintext traffic is a
+// very common thing, and the archive URL sources are the most valuable link in the whole
+// reconnaissance stage: when one dies the endpoint count falls off a cliff, and it happens to fail
+// without a sound.
 //
-// archive.org 自己也会把 http 三〇一到 https, 所以直接写 https
-// 连那一跳重定向都省了, 没有任何一面是变差的。
+// archive.org itself also 301s http to https, so writing https directly saves even that one
+// redirect hop; there is no side on which this is worse.
 const cdxBase = "https://web.archive.org/cdx/search/cdx"
 
-// cdxBaseOverride 让测试把请求指到本地服务器。
+// cdxBaseOverride lets tests point the requests at a local server.
 //
-// 取页的失败处理是这部分最容易写错、也最要紧的地方 (全败要报错、半败要留数据),
-// 而这些分支靠真实归档服务是测不出来的 —— 没法让它按要求失败,
-// 为了触发限流去猛敲人家的免费接口更不合适。
+// The failure handling of page fetching is the easiest part of this to get wrong and also the part
+// that matters most (a total failure must report an error, a partial failure must keep the data),
+// and these branches cannot be tested against the real archive service -- there is no way to make
+// it fail on demand, and hammering somebody's free API in order to trigger rate limiting is even
+// less appropriate.
 var cdxBaseOverride string
 
 func cdxEndpoint() string {
@@ -60,67 +66,81 @@ func cdxEndpoint() string {
 	return cdxBase
 }
 
-// wayback 分页抽样的参数。
+// Parameters for wayback paged sampling.
 const (
-	// waybackPageSamples 是跨键空间抽取的页数。
+	// waybackPageSamples is how many pages are sampled across the keyspace.
 	//
-	// CDX 按 urlkey (主机反写 + 路径) 排序返回, 一次只能取连续的一段。
-	// 大站点的键空间有几万页, 只取开头等于只扫到字母表最前面那一小撮路径。
-	// 均匀铺开抽样才能让各个子域、各个目录都有机会进入视野。
+	// CDX returns results sorted by urlkey (hostname reversed + path), and one request can only
+	// take a contiguous stretch. The keyspace of a large site runs to tens of thousands of pages,
+	// so taking only the beginning amounts to scanning no more than the small handful of paths at
+	// the very front of the alphabet. Only spreading the sample out evenly gives every subdomain
+	// and every directory a chance of coming into view.
 	//
-	// 二十四这个数是实测站住的: 对 *.example.com/* 能取回约五万五千条、
-	// 三万四千个不同端点, 耗时两分钟。再往上加页数要么超时要么被限流。
+	// Twenty-four is a number that held up when measured: for *.example.com/* it fetches back
+	// about fifty-five thousand records and thirty-four thousand distinct endpoints, taking two
+	// minutes. Raising the page count beyond that either times out or gets rate limited.
 	waybackPageSamples = 24
-	// waybackRowsPerPage 是每页最多取多少行。
+	// waybackRowsPerPage is how many rows at most are taken per page.
 	//
-	// 关键取舍在这里: 单页的耗时由服务端扫描决定, 取一千行和取五千行一样慢,
-	// 所以行数预算应该摊到更多的页上, 而不是在少数几页里取满。
-	// 同一页内的地址在字母序上紧挨着, 往往是同一个端点的不同实例 ——
-	// 实测 blog.example.com 上 /mapview/MapView.do 这一个端点就铺满了连续三整页,
-	// 一万五千行只换来一个端点。跨页取才换得到不同的端点。
+	// The key trade-off is here: the time one page takes is decided by the server-side scan, and
+	// taking a thousand rows is just as slow as taking five thousand, so the row budget should be
+	// spread over more pages rather than being filled up inside a few of them. The URLs within one
+	// page are adjacent in alphabetical order and are often different instances of the same
+	// endpoint -- measured on blog.example.com, the single endpoint /mapview/MapView.do filled
+	// three whole consecutive pages, and fifteen thousand rows bought exactly one endpoint. Only
+	// taking across pages buys distinct endpoints.
 	//
-	// 它同时还是一道公平闸门: 没有它的话, 开头几页要是特别大, 行数上限
-	// 会在前半段就被吃光, 后面那些页等于白抽, 抽样又退回只看键空间前半段。
+	// It is at the same time a fairness gate: without it, if the first few pages happened to be
+	// especially large the row cap would be eaten up in the first half, the pages after that would
+	// be sampled for nothing, and the sampling would fall back to looking only at the first half of
+	// the keyspace.
 	waybackRowsPerPage = maxPerSource / waybackPageSamples
-	// waybackPageWorkers 是并发取页数。
+	// waybackPageWorkers is the number of pages fetched concurrently.
 	//
-	// 四是实测出来的上限, 不是拍的。调到八之后归档服务直接回 503 限流,
-	// 整个源一条都拿不到 —— 比慢一点严重得多。宁可慢也不要被掐断。
+	// Four is a cap that was measured, not one pulled out of the air. Raised to eight, the archive
+	// service answers 503 rate limited outright and the whole source yields not a single record --
+	// far worse than being a little slow. Better slow than cut off.
 	waybackPageWorkers = 4
 )
 
-// Fetch 查询 Wayback 的 CDX 接口。
+// Fetch queries Wayback's CDX API.
 //
-// 走分页而不是一次性 limit=N, 有两个都经过实测的理由。
+// It goes through pages instead of a single limit=N, for two reasons that were both measured.
 //
-// 其一, 大站点上那条大查询根本取不回来。实测 *.example.com/* 带 limit=60000
-// 稳定返回 504 —— 服务端要扫的区间太大, 网关先超时了。而同一个目标问它
-// 总页数只要 0.7 秒 (回答 40472 页), 单独取一页也能正常返回。
-// 也就是说, 我们最主要的历史地址源在最需要它的大目标上一条都拿不到,
-// 而失败是安静的: 源报个错, 扫描照常进行, 最后给出"没发现"。
+// First, that one big query simply cannot be fetched back on a large site. Measured on
+// *.example.com/* with limit=60000, it returns 504 consistently -- the range the server has to
+// scan is too large and the gateway times out first. Yet asking the same target for its total page
+// count takes only 0.7 seconds (the answer was 40472 pages), and fetching a single page on its own
+// returns normally too. In other words, our most important historical URL source yields not a
+// single record on exactly the large targets that need it most, and the failure is quiet: the
+// source reports an error, the scan carries on as usual, and in the end it says "nothing found".
 //
-// 其二, limit 是按字母序截断的, 这等于把样本全押在键空间的开头。
-// 实测 blog.example.com 取前两万条, 全部卡在 %22 开头的韩文标题上,
-// 连 /mapview/ 这样的真实功能目录都没轮到。均匀抽页则能覆盖整个字母区间。
+// Second, limit truncates in alphabetical order, which amounts to betting the whole sample on the
+// beginning of the keyspace. Measured on blog.example.com, the first twenty thousand records were
+// all stuck on Korean titles beginning with %22, and even real functional directories such as
+// /mapview/ never got their turn. Sampling pages evenly covers the whole alphabetical range.
 //
-// collapse=urlkey 让归档侧先按完整地址去重。注意它不是按端点去重 ——
-// 同一个端点带上千种不同查询串仍会各占一行, 实测 /mapview/MapView.do
-// 一个端点就铺满了连续三整页。所以抽样要铺开, 不能指望在一段连续区间里
-// 见到足够多的不同端点。
+// collapse=urlkey makes the archive side deduplicate by full URL first. Note that it does not
+// deduplicate by endpoint -- the same endpoint carrying a thousand different query strings still
+// takes one row each, and measured, the single endpoint /mapview/MapView.do filled three whole
+// consecutive pages. So the sampling has to spread out; it cannot count on seeing enough distinct
+// endpoints within one contiguous stretch.
 func (wayback) Fetch(ctx context.Context, c *http.Client, domain string) ([]string, error) {
 	scope := "*." + domain + "/*"
 
 	pages, err := waybackNumPages(ctx, c, scope)
 	if err != nil || pages <= 1 {
-		// 问不到页数 (老接口、网络异常), 或者本来就只有一页:
-		// 退回原来那条单次查询。小站点上它一直是好用的。
+		// The page count could not be asked for (an old API, a network error), or there is only
+		// one page to begin with: fall back to the original single query. On small sites it has
+		// always worked well.
 		return waybackSinglePass(ctx, c, scope)
 	}
 	return waybackSampled(ctx, c, scope, pages)
 }
 
-// waybackNumPages 问 CDX 这个范围一共有多少页。这是个廉价的元数据查询,
-// 大目标上也只要一秒不到, 所以即使随后要退回单次查询, 问一下也不亏。
+// waybackNumPages asks CDX how many pages this range has in total. This is a cheap metadata query,
+// under a second even on a large target, so even when a fall back to the single query follows,
+// asking costs nothing.
 func waybackNumPages(ctx context.Context, c *http.Client, scope string) (int, error) {
 	u := cdxEndpoint() + "?url=" + url.QueryEscape(scope) + "&showNumPages=true"
 	body, err := getTextRetry(ctx, c, u)
@@ -129,22 +149,22 @@ func waybackNumPages(ctx context.Context, c *http.Client, scope string) (int, er
 	}
 	n, err := strconv.Atoi(strings.TrimSpace(body))
 	if err != nil {
-		return 0, fmt.Errorf("页数不是数字: %q", firstLine(body))
+		return 0, fmt.Errorf("page count is not a number: %q", firstLine(body))
 	}
 	if n < 0 {
-		return 0, fmt.Errorf("页数为负: %d", n)
+		return 0, fmt.Errorf("page count is negative: %d", n)
 	}
 	return n, nil
 }
 
-// waybackPageURL 拼出取某一页的地址。
+// waybackPageURL builds the URL for fetching one page.
 func waybackPageURL(scope string, page int) string {
 	return cdxEndpoint() + "?url=" + url.QueryEscape(scope) +
 		"&output=text&fl=original&collapse=urlkey&page=" + strconv.Itoa(page) +
 		"&limit=" + strconv.Itoa(waybackRowsPerPage)
 }
 
-// waybackSinglePass 是原来的单次查询, 作为退路保留。
+// waybackSinglePass is the original single query, kept as a fallback.
 func waybackSinglePass(ctx context.Context, c *http.Client, scope string) ([]string, error) {
 	u := cdxBase + "?url=" + url.QueryEscape(scope) +
 		"&output=text&fl=original&collapse=urlkey&limit=" + strconv.Itoa(maxPerSource)
@@ -155,10 +175,11 @@ func waybackSinglePass(ctx context.Context, c *http.Client, scope string) ([]str
 	return splitLines(body), nil
 }
 
-// samplePages 挑出要抽取的页号, 在 [0, pages) 上尽量均匀铺开。
+// samplePages picks the page numbers to sample, spread as evenly as possible over [0, pages).
 //
-// 单独拆出来是为了能直接测: 抽样是否真的覆盖整个区间、会不会重复取同一页,
-// 都是靠这个函数的返回值说话, 不必发一个请求。
+// It is split out on its own so that it can be tested directly: whether the sampling really covers
+// the whole range, and whether it fetches the same page twice, are both answered by this
+// function's return value, without sending a request.
 func samplePages(pages, want int) []int {
 	if pages <= 0 || want <= 0 {
 		return nil
@@ -172,22 +193,26 @@ func samplePages(pages, want int) []int {
 	}
 	out := make([]int, 0, want)
 	for i := 0; i < want; i++ {
-		// 乘法在前、除法在后, 保证末尾那几页也能取到,
-		// 并且步长不会因为整数除法退化成 0。
+		// Multiplication first, division second, so that the last few pages can still be reached
+		// and so that the step does not degenerate to 0 because of integer division.
 		out = append(out, i*pages/want)
 	}
 	return out
 }
 
-// waybackSampled 并发抽取若干页并汇总。
+// waybackSampled fetches a number of pages concurrently and merges them.
 //
-// 单页失败只跳过这一页, 不让整个源失败 —— 归档服务偶发超时很常见,
-// 为一页放弃其余二十几页的成果不值得。
+// A single page failing only skips that one page, it does not let the whole source fail --
+// occasional timeouts from the archive service are very common, and giving up the results of the
+// other twenty-odd pages for the sake of one page is not worth it.
 //
-// 但"每页都失败"必须报错, 不能返回空切片了事。空切片和"归档里确实没有记录"
-// 长得一模一样, 而两者的含义天差地别: 前者是我们没看成, 后者是真的没有。
-// 分不清的后果实测过 —— 被限流之后整个历史地址源归零, 扫描照常跑完,
-// 最后给出"未发现漏洞"。那句话是假的, 而且没有任何迹象提示它是假的。
+// But "every page failed" must report an error; it cannot get away with returning an empty slice.
+// An empty slice looks exactly like "the archive really has no record", and the two mean utterly
+// different things: the former is us not having managed to look, the latter is that there really
+// is nothing. The consequence of not telling them apart has been measured -- after being rate
+// limited, the whole historical URL source went to zero, the scan ran to completion as usual, and
+// in the end it said "no vulnerabilities found". That sentence was false, and there was not a
+// single sign suggesting it was false.
 func waybackSampled(ctx context.Context, c *http.Client, scope string, pages int) ([]string, error) {
 	targets := samplePages(pages, waybackPageSamples)
 
@@ -204,8 +229,8 @@ func waybackSampled(ctx context.Context, c *http.Client, scope string, pages int
 	for _, p := range targets {
 		select {
 		case <-ctx.Done():
-			// 上层喊停: 把已经在跑的收完, 交出手头的成果。
-			// 这不算失败, 所以不报错。
+			// The layer above called a halt: finish what is already running and hand over what is
+			// in hand. This does not count as a failure, so no error is reported.
 			wg.Wait()
 			return out, nil
 		default:
@@ -250,14 +275,14 @@ func waybackSampled(ctx context.Context, c *http.Client, scope string, pages int
 	}
 	wg.Wait()
 
-	// 一页都没取成: 这是失败, 不是"没有记录"。
+	// Not a single page was fetched: this is a failure, not "no record".
 	if len(out) == 0 && failed > 0 {
-		return nil, fmt.Errorf("抽取的 %d 页全部失败, 首个错误: %w", failed, firstErr)
+		return nil, fmt.Errorf("the %d sampled pages all failed, first error: %w", failed, firstErr)
 	}
 	return out, nil
 }
 
-// splitLines 把响应体拆成非空行。
+// splitLines splits the response body into non-empty lines.
 func splitLines(body string) []string {
 	var out []string
 	for _, line := range strings.Split(body, "\n") {
@@ -270,7 +295,8 @@ func splitLines(body string) []string {
 	return out
 }
 
-// firstLine 取首行, 用于把 HTML 错误页塞进报错信息时不刷屏。
+// firstLine takes the first line, used so that stuffing an HTML error page into an error message
+// does not flood the screen.
 func firstLine(s string) string {
 	s = strings.TrimSpace(s)
 	if i := strings.IndexByte(s, '\n'); i >= 0 {
@@ -288,21 +314,25 @@ type commonCrawl struct{}
 
 func (commonCrawl) Name() string { return "CommonCrawl" }
 
-// 查询最近几期索引。更早的索引收益递减, 每查一期都要几十秒。
+// Query the most recent few index editions. Earlier indexes have diminishing returns, and every
+// edition queried takes tens of seconds.
 const commonCrawlIndexes = 3
 
-// Fetch 取 Common Crawl 里这个域名的地址。
+// Fetch takes the URLs for this domain out of Common Crawl.
 //
-// 走两条路, 先试直读索引文件那条。
+// It goes two ways, and tries the one that reads the index files directly first.
 //
-// 顺序是有理由的, 不是随手排的: index.commoncrawl.org 这个查询接口
-// 长期不可用 (实测连着两天三次测量, 换代理再试也一样, 一律连接超时),
-// 而索引数据本身在 data.commoncrawl.org 这个 CDN 上好好的, 七百毫秒就能连上。
-// 把查询接口当主路等于把一个能用的源拱手让掉 —— 实测它手里就有
-// 本项目早先报出过、后来在别处再也扫不到的那个端点。
+// The order has a reason, it was not thrown together: index.commoncrawl.org, the query API, has
+// been unavailable for a long time (measured three times across two consecutive days, and trying
+// again through another proxy was the same, a connect or response timeout every time), while the
+// index data itself is perfectly fine on the data.commoncrawl.org CDN, which connects in seven
+// hundred milliseconds. Treating the query API as the main route amounts to handing away a source
+// that works -- measured, it holds exactly the endpoint this project reported earlier and could
+// never scan up anywhere else afterwards.
 //
-// 查询接口仍然留作退路: 它的实现简单得多, 哪天恢复了照样能用,
-// 而且万一索引文件的布局变了, 还有一条活路。
+// The query API is still kept as a fallback: its implementation is far simpler, it will work again
+// the day it recovers, and should the layout of the index files ever change, there is still a way
+// out.
 func (cc commonCrawl) Fetch(ctx context.Context, c *http.Client, domain string) ([]string, error) {
 	out, err := cc.fetchFromIndexFiles(ctx, c, domain)
 	if err == nil && len(out) > 0 {
@@ -312,14 +342,14 @@ func (cc commonCrawl) Fetch(ctx context.Context, c *http.Client, domain string) 
 	if ferr == nil {
 		return fallback, nil
 	}
-	// 两条路都不通时, 报直读那条的错 —— 它才是主路。
+	// When neither route works, report the error from the direct-read route -- that is the main one.
 	if err != nil {
 		return nil, err
 	}
 	return nil, ferr
 }
 
-// fetchFromIndexFiles 直接读索引文件。详见 ccindex.go。
+// fetchFromIndexFiles reads the index files directly. See ccindex.go for details.
 func (commonCrawl) fetchFromIndexFiles(ctx context.Context, c *http.Client, domain string) ([]string, error) {
 	all, err := ccCollections(ctx, c)
 	if err != nil {
@@ -332,11 +362,13 @@ func (commonCrawl) fetchFromIndexFiles(ctx context.Context, c *http.Client, doma
 	var out []string
 	var lastErr error
 	fetched := 0
-	// 每期各自一份额度。
+	// One share of the quota for each edition.
 	//
-	// 不分的话先查的那一期会把总量吃光, 后面的期一个块都轮不到 ——
-	// 实测就是这样: 最近一期拿满六万条就停了, 而目标端点只在
-	// 两年前那一期里有。这跟归档端点配额被高分档吃光是同一类毛病。
+	// Without splitting it, the edition queried first eats up the whole total and the editions
+	// after it do not get a single block -- measured, that is exactly what happens: the most
+	// recent edition stopped once it had taken its full sixty thousand records, while the target
+	// endpoint only existed in the edition from two years earlier. This is the same class of
+	// defect as the archive endpoint quota being eaten up by the high-scoring tier.
 	perColl := maxPerSource / ccMaxCollections
 	for _, coll := range colls {
 		if ctx.Err() != nil || fetched >= ccMaxBlocksTotal {
@@ -346,10 +378,11 @@ func (commonCrawl) fetchFromIndexFiles(ctx context.Context, c *http.Client, doma
 		blocks, err := ccBlocksFor(ctx, c, coll, prefix)
 		if err != nil {
 			lastErr = err
-			continue // 某一期不可用不影响其余几期
+			continue // one edition being unavailable does not affect the rest
 		}
-		// 能全取就全取。只有超出上限时才退回均匀抽样 ——
-		// 抽样对任何一个具体端点都是抽奖, 详见 sampleBlocks。
+		// Take everything if everything can be taken. Only when it goes beyond the cap does it
+		// fall back to even sampling -- sampling is a lottery for any one specific endpoint, see
+		// sampleBlocks.
 		room := ccMaxBlocks
 		if left := ccMaxBlocksTotal - fetched; left < room {
 			room = left
@@ -362,7 +395,7 @@ func (commonCrawl) fetchFromIndexFiles(ctx context.Context, c *http.Client, doma
 			urls, err := ccFetchBlock(ctx, c, coll, b, domain)
 			if err != nil {
 				lastErr = err
-				continue // 单个块失败只跳过这一块
+				continue // a single block failing only skips that one block
 			}
 			for _, u := range urls {
 				if !seen[u] {
@@ -378,18 +411,18 @@ func (commonCrawl) fetchFromIndexFiles(ctx context.Context, c *http.Client, doma
 	return out, nil
 }
 
-// fetchFromQueryAPI 是原来那条路, 留作退路。
+// fetchFromQueryAPI is the original route, kept as a fallback.
 func (commonCrawl) fetchFromQueryAPI(ctx context.Context, c *http.Client, domain string) ([]string, error) {
 	info, err := getText(ctx, c, "https://index.commoncrawl.org/collinfo.json")
 	if err != nil {
-		return nil, fmt.Errorf("取索引列表失败: %w", err)
+		return nil, fmt.Errorf("fetching the index list failed: %w", err)
 	}
 	var colls []struct {
 		ID     string `json:"id"`
 		CDXAPI string `json:"cdx-api"`
 	}
 	if err := json.Unmarshal([]byte(info), &colls); err != nil {
-		return nil, fmt.Errorf("索引列表解析失败: %w", err)
+		return nil, fmt.Errorf("index list parsing failed: %w", err)
 	}
 
 	var out []string
@@ -409,7 +442,7 @@ func (commonCrawl) fetchFromQueryAPI(ctx context.Context, c *http.Client, domain
 			api, url.QueryEscape(domain), maxPerSource/commonCrawlIndexes)
 		body, err := getText(ctx, c, q)
 		if err != nil {
-			continue // 某一期不可用不影响其余几期
+			continue // one edition being unavailable does not affect the rest
 		}
 		for _, line := range strings.Split(body, "\n") {
 			line = strings.TrimSpace(line)
@@ -425,7 +458,7 @@ func (commonCrawl) fetchFromQueryAPI(ctx context.Context, c *http.Client, domain
 		}
 	}
 	if len(out) == 0 && len(colls) > 0 {
-		return nil, fmt.Errorf("索引可达但没有该域名的记录")
+		return nil, fmt.Errorf("the index is reachable but has no record for this domain")
 	}
 	return out, nil
 }
@@ -436,7 +469,7 @@ type otx struct{}
 
 func (otx) Name() string { return "AlienVaultOTX" }
 
-const otxPages = 20 // 每页 500 条, 最多取一万条
+const otxPages = 20 // 500 records per page, ten thousand records at most
 
 func (otx) Fetch(ctx context.Context, c *http.Client, domain string) ([]string, error) {
 	var out []string
@@ -481,31 +514,35 @@ type urlscan struct{}
 
 func (urlscan) Name() string { return "URLScan" }
 
-// urlscan 分页参数。
+// urlscan paging parameters.
 const (
-	// urlscanPageSize 是单次能取回的最大条数。
+	// urlscanPageSize is the largest number of records one request can fetch back.
 	//
-	// 一百。这是服务端的硬上限, 不是我们挑的 —— 原来代码里写 size=10000,
-	// 接口照样只回一百条, 而且回包里明明白白写着 total 10000、has_more true。
-	// 等于九成九的数据就摆在那里, 我们自己没去拿。
+	// One hundred. This is the server's hard cap, not one we picked -- the code used to say
+	// size=10000 and the API still answered with only a hundred records, while the response said
+	// in plain terms total 10000 and has_more true. That amounts to ninety-nine percent of the
+	// data sitting right there, and us never having gone to get it.
 	urlscanPageSize = 100
 
-	// urlscanMaxPages 是最多翻几页。
+	// urlscanMaxPages is how many pages to turn at most.
 	//
-	// 三十页, 也就是三千条。接口说 total 最多一万, 但这是别人的免费服务,
-	// 一次扫描为一个域名连敲一百次不合适。三十页实测约四十秒,
-	// 跟其他几个源一个量级, 而拿到的地址比原来多三十倍。
+	// Thirty pages, that is, three thousand records. The API says total is at most ten thousand,
+	// but this is somebody else's free service, and hitting it a hundred times in a row for one
+	// domain in a single scan is not appropriate. Thirty pages measured about forty seconds, the
+	// same order as the other sources, and the URLs obtained are thirty times what they were.
 	urlscanMaxPages = 30
 
-	// urlscanPageDelay 是翻页之间的间隔, 避免把免费接口敲出限流。
+	// urlscanPageDelay is the interval between page turns, to avoid hammering the free API into
+	// rate limiting us.
 	urlscanPageDelay = 400 * time.Millisecond
 )
 
-// urlscanResult 是搜索接口的返回结构。
+// urlscanResult is the return structure of the search API.
 //
-// Sort 是翻页游标: 把上一页最后一条的 sort 原样传给 search_after,
-// 服务端就从那条之后继续给。它是个混合类型的数组 (时间戳 + uuid),
-// 所以用 json.RawMessage 收着再格式化, 不去猜每一项的类型。
+// Sort is the paging cursor: pass the sort of the last record of the previous page to
+// search_after verbatim and the server carries on from after that record. It is an array of mixed
+// types (a timestamp + a uuid), so it is received as json.RawMessage and formatted afterwards,
+// rather than guessing the type of each item.
 type urlscanResult struct {
 	Results []struct {
 		Page struct {
@@ -517,12 +554,12 @@ type urlscanResult struct {
 	HasMore bool `json:"has_more"`
 }
 
-// searchAfter 把一条结果的 sort 游标拼成查询参数的值。
+// searchAfter builds the sort cursor of one result into the value of a query parameter.
 func searchAfter(sort []json.RawMessage) string {
 	parts := make([]string, 0, len(sort))
 	for _, v := range sort {
 		t := strings.TrimSpace(string(v))
-		// 字符串项带着引号, 传参时要去掉
+		// String items carry quotes, which have to come off when they are passed as a parameter
 		t = strings.Trim(t, `"`)
 		if t == "" {
 			return ""
@@ -533,18 +570,21 @@ func searchAfter(sort []json.RawMessage) string {
 }
 
 func (urlscan) Fetch(ctx context.Context, c *http.Client, domain string) ([]string, error) {
-	// 用 page.domain 而不是 domain。后者会把"页面里提到过这个域名"的记录也算进来,
-	// 实测能返回一堆仿冒站点的地址, 那些既不属于目标也不在授权范围内。
+	// Use page.domain rather than domain. The latter also counts in records where "the page
+	// mentioned this domain at some point", and measured, it returns a pile of URLs for
+	// impersonation sites, which neither belong to the target nor fall within the authorised scope.
 	base := fmt.Sprintf("https://urlscan.io/api/v1/search/?q=page.domain%%3A%s&size=%d",
 		url.QueryEscape(domain), urlscanPageSize)
 	return fetchURLScanFrom(ctx, c, domain, base)
 }
 
-// fetchURLScanFrom 把翻页过程单独拆出来, 好让测试指到本地服务器。
+// fetchURLScanFrom splits the paging process out on its own, so that tests can point it at a local
+// server.
 //
-// 翻页的几个分支 (第一页就失败、翻到一半失败、拿不到游标) 都是
-// 真实接口上没法按要求触发的, 而它们恰恰是最要紧的:
-// 第一页失败要报错, 中途失败要保住已有的, 没游标要停下。
+// Several of the paging branches (failing on the very first page, failing halfway through, not
+// getting a cursor) cannot be triggered on demand against the real API, and they are precisely the
+// ones that matter most: a first-page failure must report an error, a failure midway must hold on
+// to what it already has, and no cursor must stop it.
 func fetchURLScanFrom(ctx context.Context, c *http.Client, domain, base string) ([]string, error) {
 	var out []string
 	seen := map[string]bool{}
@@ -561,9 +601,9 @@ func fetchURLScanFrom(ctx context.Context, c *http.Client, domain, base string) 
 		body, err := getTextRetry(ctx, c, u)
 		if err != nil {
 			if page == 0 {
-				return nil, err // 第一页就失败, 这个源等于没查到
+				return nil, err // the first page failed, so this source amounts to nothing queried
 			}
-			break // 翻到一半失败, 保住已经拿到的
+			break // failed halfway through paging, hold on to what has already been obtained
 		}
 		var res urlscanResult
 		if err := json.Unmarshal([]byte(body), &res); err != nil {
@@ -579,8 +619,9 @@ func fetchURLScanFrom(ctx context.Context, c *http.Client, domain, base string) 
 			if r.Page.URL == "" || seen[r.Page.URL] {
 				continue
 			}
-			// 再核一遍主机名。搜索结果里混入无关域名时必须丢掉,
-			// 否则扫描器会拿着别人的资产当目标。
+			// Check the hostname once more. When an unrelated domain gets mixed into the search
+			// results it must be dropped, otherwise the scanner takes somebody else's asset as its
+			// target.
 			h := hostOf(r.Page.URL)
 			if h == "" || !sameSite(h, domain) {
 				continue
@@ -593,7 +634,7 @@ func fetchURLScanFrom(ctx context.Context, c *http.Client, domain, base string) 
 		}
 		cursor = searchAfter(res.Results[len(res.Results)-1].Sort)
 		if cursor == "" {
-			break // 拿不到游标就没法继续, 硬翻会一直拿到同一页
+			break // without a cursor there is no way to carry on; forcing the page turn would keep fetching the same page
 		}
 		select {
 		case <-ctx.Done():
@@ -604,7 +645,7 @@ func fetchURLScanFrom(ctx context.Context, c *http.Client, domain, base string) 
 	return out, nil
 }
 
-// sameSite 判断主机名是否属于该域名。
+// sameSite judges whether a hostname belongs to this domain.
 func sameSite(host, domain string) bool {
 	host = strings.ToLower(host)
 	domain = strings.ToLower(domain)

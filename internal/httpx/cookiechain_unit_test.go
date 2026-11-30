@@ -10,16 +10,16 @@ import (
 	"github.com/r1s1226/rscan/internal/model"
 )
 
-// 恶意或失控的服务端下发再多 cookie, 一条链上收留的也是有界的:
-// 超大的 cookie 直接丢, 个数整条链共用一个上限, 后面的请求头不会跟着膨胀。
-// 这是"不许有无界增长"的铁律在新增的 cookie 罐上的落实。
+// However many cookies a malicious or runaway server sets, what one chain takes in is bounded:
+// an over-large cookie is dropped outright, the count shares one cap across the whole chain, and the later request headers do not swell along with it.
+// This is the iron rule of "no unbounded growth allowed" applied to the newly added cookie jar.
 func TestChainCookiesAreBounded(t *testing.T) {
-	t.Run("单个响应下发 200 个外加一个超大的", func(t *testing.T) {
+	t.Run("one response sets 200 plus one over-large", func(t *testing.T) {
 		var atNext strBox
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
 			case "/start":
-				// 超大的放在最前面: 它被丢掉, 不能占用名额
+				// the over-large one goes first: it is dropped and must not take up a slot
 				http.SetCookie(w, &http.Cookie{Name: "big", Value: strings.Repeat("x", maxChainCookieBytes+1), Path: "/"})
 				for i := 0; i < 200; i++ {
 					http.SetCookie(w, &http.Cookie{Name: fmt.Sprintf("c%d", i), Value: "v", Path: "/"})
@@ -37,17 +37,17 @@ func TestChainCookiesAreBounded(t *testing.T) {
 		}
 		got := atNext.get()
 		if n := len(cookieItems(got)); n != maxChainCookies {
-			t.Errorf("应恰好收留 %d 个, 实际 %d 个", maxChainCookies, n)
+			t.Errorf("should take in exactly %d, got %d", maxChainCookies, n)
 		}
 		if strings.Contains(got, "big=") {
-			t.Error("超过单个上限的 cookie 不该被收留")
+			t.Error("a cookie over the per-cookie cap should not be taken in")
 		}
 		if len(got) > maxChainCookies*(maxChainCookieBytes+16) {
-			t.Errorf("Cookie 头长度 %d 超出了应有的上界", len(got))
+			t.Errorf("Cookie header length %d is beyond the upper bound it should have", len(got))
 		}
 	})
 
-	t.Run("多跳合计也只有一个上限", func(t *testing.T) {
+	t.Run("several hops together still have only one cap", func(t *testing.T) {
 		var atEnd strBox
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			set := func(prefix string) {
@@ -74,7 +74,7 @@ func TestChainCookiesAreBounded(t *testing.T) {
 			t.Fatal(err)
 		}
 		if n := len(cookieItems(atEnd.get())); n != maxChainCookies {
-			t.Errorf("两跳共下发 60 个, 整条链应只收留 %d 个, 实际 %d 个", maxChainCookies, n)
+			t.Errorf("two hops set 60 in total, the whole chain should take in only %d, got %d", maxChainCookies, n)
 		}
 	})
 }

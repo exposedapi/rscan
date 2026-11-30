@@ -20,10 +20,11 @@ import (
 	"github.com/r1s1226/rscan/internal/httpx"
 )
 
-// 这个文件里的测试只用 seedWellKnown 和公共的构造函数, 不引用任何新增符号,
-// 所以能原封不动地放到改动之前的代码上跑 —— 那正是"改前失败"的证据。
+// The tests in this file use only seedWellKnown and the public constructors, they reference no
+// newly added symbol, so they can be dropped unchanged onto the code from before the change --
+// which is exactly the evidence of "failing before the change".
 
-// wktSite 是一个记下每个请求的测试站点。
+// wktSite is a test site that records every request.
 type wktSite struct {
 	srv  *httptest.Server
 	mu   sync.Mutex
@@ -44,7 +45,7 @@ func (s *wktSite) reset() {
 	s.hits = nil
 }
 
-// count 数出请求里以 prefix 开头的个数。
+// count counts how many of the requests start with prefix.
 func (s *wktSite) count(prefix string) int {
 	n := 0
 	for _, h := range s.requests() {
@@ -55,10 +56,11 @@ func (s *wktSite) count(prefix string) int {
 	return n
 }
 
-// wktNextIP 给每个测试站点分一个不同的回环地址。
+// wktNextIP gives every test site a different loopback address.
 //
-// 单主机页数上限、按主机均摊都是按主机名算的 (不含端口), 而 httptest 起的站点
-// 主机名全是 127.0.0.1 —— 不分开的话, 几十个"不同主机"在账上是同一个。
+// The per-host page cap and the per-host even split are both computed by hostname (without the
+// port), while the sites httptest starts all have the hostname 127.0.0.1 -- without separating
+// them, dozens of "different hosts" are one and the same on the ledger.
 var wktNextIP atomic.Int32
 
 func wktListener() net.Listener {
@@ -73,7 +75,8 @@ func wktListener() net.Listener {
 	return l
 }
 
-// newWktSite 起一个站点。handler 拿到的 origin 是站点自己的地址, 方便在 sitemap 里写绝对地址。
+// newWktSite starts a site. The origin the handler receives is the site's own address, which
+// makes it easy to write absolute URLs inside a sitemap.
 func newWktSite(t *testing.T, handler func(w http.ResponseWriter, r *http.Request, origin string)) *wktSite {
 	t.Helper()
 	s := &wktSite{}
@@ -90,14 +93,16 @@ func newWktSite(t *testing.T, handler func(w http.ResponseWriter, r *http.Reques
 	return s
 }
 
-// wktCrawler 造一个不限速、不重试的爬虫。seeds 是喂入的 URL (通配符扫描里发现的主机就在这里)。
+// wktCrawler builds a crawler with no rate limit and no retries. seeds are the fed URLs (the
+// hosts discovered in a wildcard scan are in here).
 func wktCrawler(t *testing.T, targets, seeds []string, tune func(*config.Config, *Crawler)) *Crawler {
 	t.Helper()
 	cfg := config.Default()
 	cfg.Targets = targets
 	cfg.SeedURLs = seeds
-	// 测试站点在不同的回环地址上, 目标的子域规则盖不住它们。
-	// 真实的通配符扫描里由 --allow-host *.example.com 一条规则盖住所有发现的主机。
+	// The test sites are on different loopback addresses, the target's subdomain rule does not
+	// cover them. In a real wildcard scan one --allow-host *.example.com rule covers every
+	// discovered host.
 	for _, raw := range append(append([]string(nil), targets...), seeds...) {
 		if u, err := url.Parse(raw); err == nil && strings.HasPrefix(u.Hostname(), "127.") {
 			cfg.AllowHosts = append(cfg.AllowHosts, u.Hostname())
@@ -112,14 +117,14 @@ func wktCrawler(t *testing.T, targets, seeds []string, tune func(*config.Config,
 		tune(cfg, c)
 	}
 	if err := cfg.Compile(); err != nil {
-		t.Fatalf("配置编译失败: %v", err)
+		t.Fatalf("config compile failed: %v", err)
 	}
 	c.cli = httpx.New(cfg)
 	c.NoFingerprint = true
 	return c
 }
 
-// wktSeeds 跑一遍 seedWellKnown, 返回它交出的入口。
+// wktSeeds runs seedWellKnown once and returns the entries it hands out.
 func wktSeeds(t *testing.T, c *Crawler) []string {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -164,11 +169,12 @@ func wktIndex(locs ...string) string {
 	return b.String()
 }
 
-// gzip 压缩的 sitemap 要能读出来, 不多发请求。
+// A gzip-compressed sitemap must be readable, with no extra requests.
 //
-// sitemap.xml.gz 是大站点的常态 (单个文件上限 50MB, 压缩后才几 MB)。
-// 服务器通常把它标成 application/x-gzip, 传输层不会替它解压, 原先读到的
-// 是一堆二进制, 里面一条地址也认不出来 —— 整个 sitemap 静默地等于没有。
+// sitemap.xml.gz is the norm on large sites (a single file is capped at 50MB, only a few MB once
+// compressed). Servers usually label it application/x-gzip, the transport layer does not
+// decompress it for them, and what was read before was a pile of binary with not one URL
+// recognisable in it -- the whole sitemap silently amounted to nothing.
 func TestWellKnownGzipSitemapIsRead(t *testing.T) {
 	site := newWktSite(t, func(w http.ResponseWriter, r *http.Request, origin string) {
 		switch r.URL.Path {
@@ -178,7 +184,7 @@ func TestWellKnownGzipSitemapIsRead(t *testing.T) {
 			w.Header().Set("Content-Type", "application/x-gzip")
 			w.Write(wktGz(wktURLSet(origin+"/from-gz-a?g=1", origin+"/from-gz-b")))
 		case "/sm-b.xml":
-			// 文件名是 .xml, 内容却是压缩流: 只能认魔数
+			// the file name is .xml but the content is a compressed stream: only the magic number identifies it
 			w.Header().Set("Content-Type", "application/xml")
 			w.Write(wktGz(wktURLSet(origin + "/from-disguised-gz")))
 		default:
@@ -188,26 +194,27 @@ func TestWellKnownGzipSitemapIsRead(t *testing.T) {
 	seeds := wktSeeds(t, wktCrawler(t, []string{site.origin() + "/"}, nil, nil))
 	for _, p := range []string{"/from-gz-a?g=1", "/from-gz-b", "/from-disguised-gz"} {
 		if !wktHas(seeds, site.origin()+p) {
-			t.Errorf("gzip 压缩的 sitemap 里的 %s 没有读出来, 实际入口 %v", p, seeds)
+			t.Errorf("%s in the gzip-compressed sitemap was not read out, got entries %v", p, seeds)
 		}
 	}
-	// 压缩包本身不是页面, 不能当入口
+	// the archive itself is not a page, it cannot be an entry
 	for _, s := range seeds {
 		if strings.Contains(s, "sm-a.xml.gz") {
-			t.Errorf("压缩的 sitemap 文件自己不该成为入口: %s", s)
+			t.Errorf("the compressed sitemap file itself should not become an entry: %s", s)
 		}
 	}
-	// 解压是本地的事: 读这两个文件 + robots.txt 一共三个请求, 一个都不多
+	// decompression is local: reading those two files + robots.txt is three requests in all, not one more
 	if got := len(site.requests()); got != 3 {
-		t.Errorf("robots.txt + 两个 sitemap 应当恰好 3 个请求, 实际 %d: %v", got, site.requests())
+		t.Errorf("robots.txt + two sitemaps should be exactly 3 requests, got %d: %v", got, site.requests())
 	}
 }
 
-// 索引里的子文件按内容认, 不按后缀认。
+// Child files in an index are identified by content, not by suffix.
 //
-// 原先只有 .xml 结尾的 loc 才当 sitemap 读, 于是 sitemap.php?type=cats、
-// sitemap.xml.gz 这类子文件被当成普通页面塞进入口, 而它们里面的几千条地址
-// 一条也没读。这类写法在 WordPress 插件、各种 CMS 和自研系统里都很常见。
+// Before, only a loc ending in .xml was read as a sitemap, so child files like
+// sitemap.php?type=cats and sitemap.xml.gz were stuffed into the entries as ordinary pages while
+// not one of the thousands of URLs inside them was read. That style is very common in WordPress
+// plugins, in all kinds of CMSes and in home-grown systems.
 func TestWellKnownIndexChildrenAreReadByContent(t *testing.T) {
 	site := newWktSite(t, func(w http.ResponseWriter, r *http.Request, origin string) {
 		switch r.URL.Path {
@@ -230,20 +237,21 @@ func TestWellKnownIndexChildrenAreReadByContent(t *testing.T) {
 	seeds := wktSeeds(t, wktCrawler(t, []string{site.origin() + "/"}, nil, nil))
 	for _, p := range []string{"/cat/shoes", "/cat/hats", "/from-child-two", "/from-child-three"} {
 		if !wktHas(seeds, site.origin()+p) {
-			t.Errorf("索引子文件里的 %s 没有读出来, 实际入口 %v", p, seeds)
+			t.Errorf("%s in the index child files was not read out, got entries %v", p, seeds)
 		}
 	}
 	for _, s := range seeds {
 		if strings.Contains(s, "sitemap.php") || strings.Contains(s, ".xml") {
-			t.Errorf("索引里的子 sitemap 不是页面, 不该成为入口: %s", s)
+			t.Errorf("a child sitemap in the index is not a page, it should not become an entry: %s", s)
 		}
 	}
 }
 
-// 索引里新增的读法不能顺带打开一个通往破坏性操作的口子。
+// The newly added way of reading an index must not open a side door to a destructive action.
 //
-// sitemap.php?...、.xml.gz 这类子文件老代码从不去读, 现在要读, 就得过破坏性闸门 ——
-// 读它是一次 GET, 而 /logout、/purge 这类地址 GET 一下就生效。
+// The old code never read child files like sitemap.php?... and .xml.gz; now that they are read,
+// they have to pass the destructive gate -- reading one is a GET, and URLs like /logout and
+// /purge take effect on a single GET.
 func TestWellKnownNewIndexShapesGoThroughDangerGate(t *testing.T) {
 	site := newWktSite(t, func(w http.ResponseWriter, r *http.Request, origin string) {
 		switch r.URL.Path {
@@ -257,19 +265,20 @@ func TestWellKnownNewIndexShapesGoThroughDangerGate(t *testing.T) {
 	})
 	seeds := wktSeeds(t, wktCrawler(t, []string{site.origin() + "/"}, nil, nil))
 	if !reflect.DeepEqual(seeds, []string{site.origin() + "/from-ok-map"}) {
-		t.Errorf("入口应只有 /from-ok-map, 实际 %v", seeds)
+		t.Errorf("the only entry should be /from-ok-map, got %v", seeds)
 	}
 	for _, h := range site.requests() {
 		if strings.Contains(h, "logout") || strings.Contains(h, "purge") {
-			t.Errorf("破坏性地址不该被请求: %s (全部请求 %v)", h, site.requests())
+			t.Errorf("a destructive URL should not be requested: %s (all requests %v)", h, site.requests())
 		}
 	}
 }
 
-// 读取上限之外的子文件既不读, 也不能当页面入口。
+// Child files beyond the read cap are neither read nor allowed to be page entries.
 //
-// 原先索引超出 12 个名额时, 剩下的 .xml 子文件落进 add() 成了页面入口:
-// 每个白占一个入口名额、白抓一次, 抓回来的是一份 XML, 什么也长不出来。
+// Before, once an index went past the 12 slots, the remaining .xml child files fell into add()
+// and became page entries: each wasted one entry slot and one fetch, and what came back was an
+// XML file out of which nothing grows.
 func TestWellKnownUnreadIndexChildrenAreNotSeeds(t *testing.T) {
 	site := newWktSite(t, func(w http.ResponseWriter, r *http.Request, origin string) {
 		switch {
@@ -289,22 +298,23 @@ func TestWellKnownUnreadIndexChildrenAreNotSeeds(t *testing.T) {
 	})
 	seeds := wktSeeds(t, wktCrawler(t, []string{site.origin() + "/"}, nil, nil))
 	if got := site.count("/sm-sec"); got != maxSitemapFetches-2 {
-		t.Errorf("12 个名额里默认名占 2 个, 应当读 10 个子文件, 实际 %d", got)
+		t.Errorf("the default names take 2 of the 12 slots, 10 child files should be read, got %d", got)
 	}
 	for _, s := range seeds {
 		if strings.Contains(s, "/sm-sec") {
-			t.Errorf("没读的子 sitemap 不该被当成页面入口: %s", s)
+			t.Errorf("an unread child sitemap should not be treated as a page entry: %s", s)
 		}
 	}
 	if len(seeds) != maxSitemapFetches-2 {
-		t.Errorf("读了 10 个子文件、每个一条地址, 应当有 10 个入口, 实际 %d", len(seeds))
+		t.Errorf("10 child files were read with one URL each, there should be 10 entries, got %d", len(seeds))
 	}
 }
 
-// 对照: 不是索引的文件沿用老规则 —— urlset 里 .xml 结尾的 loc 仍然按 sitemap 读。
+// control: a file that is not an index keeps the old rule -- a loc ending in .xml inside a urlset
+// is still read as a sitemap.
 //
-// 有些站点把子 sitemap 错误地写进 urlset。老行为是读它、不把它当页面入口,
-// 这条不能被"按根元素分类"顺手改掉。
+// Some sites wrongly write a child sitemap into a urlset. The old behaviour is to read it and not
+// treat it as a page entry, and "classify by root element" must not change that in passing.
 func TestWellKnownURLSetKeepsXMLSuffixRule(t *testing.T) {
 	site := newWktSite(t, func(w http.ResponseWriter, r *http.Request, origin string) {
 		switch r.URL.Path {
@@ -319,14 +329,15 @@ func TestWellKnownURLSetKeepsXMLSuffixRule(t *testing.T) {
 	seeds := wktSeeds(t, wktCrawler(t, []string{site.origin() + "/"}, nil, nil))
 	want := []string{site.origin() + "/real-page", site.origin() + "/from-misfiled-child"}
 	if !reflect.DeepEqual(seeds, want) {
-		t.Errorf("入口应为 %v, 实际 %v", want, seeds)
+		t.Errorf("entry should be %v, got %v", want, seeds)
 	}
 	if site.count("/misfiled-child.xml") != 1 {
-		t.Errorf("urlset 里的 .xml 应当被当 sitemap 读一次, 实际请求 %v", site.requests())
+		t.Errorf(".xml inside a urlset should be read once as a sitemap, got requests %v", site.requests())
 	}
 }
 
-// 纯文本 sitemap (一行一个地址) 也要读, 而 200 状态的 HTML 错误页不能被误读。
+// A plain-text sitemap (one URL per line) must be read too, while an HTML error page served with
+// status 200 must not be misread.
 func TestWellKnownTextSitemap(t *testing.T) {
 	site := newWktSite(t, func(w http.ResponseWriter, r *http.Request, origin string) {
 		switch r.URL.Path {
@@ -342,12 +353,13 @@ func TestWellKnownTextSitemap(t *testing.T) {
 	seeds := wktSeeds(t, wktCrawler(t, []string{site.origin() + "/"}, nil, nil))
 	want := []string{site.origin() + "/t-one", site.origin() + "/t-two?q=1", site.origin() + "/t-three"}
 	if !reflect.DeepEqual(seeds, want) {
-		t.Errorf("文本 sitemap 应读出 %v, 实际 %v", want, seeds)
+		t.Errorf("the text sitemap should read out %v, got %v", want, seeds)
 	}
 }
 
-// 对照: 单页应用对任何路径都返回 200 的 HTML 外壳, 那不是 sitemap。
-// 外壳里满是 http 开头的地址 (脚本、样式、canonical), 一条都不能当入口。
+// control: a single-page application returns a 200 HTML shell for any path, and that is not a
+// sitemap. The shell is full of URLs starting with http (scripts, styles, canonical), not one of
+// which may become an entry.
 func TestWellKnownHTMLSoftErrorIsNotASitemap(t *testing.T) {
 	site := newWktSite(t, func(w http.ResponseWriter, r *http.Request, origin string) {
 		w.Header().Set("Content-Type", "text/html")
@@ -358,15 +370,16 @@ func TestWellKnownHTMLSoftErrorIsNotASitemap(t *testing.T) {
 	})
 	seeds := wktSeeds(t, wktCrawler(t, []string{site.origin() + "/"}, nil, nil))
 	if len(seeds) != 0 {
-		t.Errorf("HTML 外壳不是 sitemap, 不该读出入口, 实际 %v", seeds)
+		t.Errorf("an HTML shell is not a sitemap, no entry should be read out, got %v", seeds)
 	}
 }
 
-// 超过采纳上限时, 按形状轮转挑选, 而不是取文档顺序的前 500 条。
+// Past the adoption cap the selection is round-robin by shape, not the first 500 in document order.
 //
-// 这是实测过的形态: 一个 sitemap 里前 1500 条是同一个模板的文章,
-// 后面才是 /search、/account/orders 这几种不同的入口。取前 500 条,
-// 后面几种一个也轮不到 —— 请求数一样, 覆盖面差了一个数量级。
+// This is a shape seen in the field: the first 1500 entries of a sitemap are articles from one
+// template, and only after them come the few distinct entries /search, /account/orders and the
+// like. Take the first 500 and not one of those later kinds ever gets its turn -- the same number
+// of requests, coverage an order of magnitude worse.
 func TestWellKnownShapesBeatDocumentOrder(t *testing.T) {
 	distinct := []string{"/search", "/account/orders", "/tools/convert?fmt=pdf", "/support/tickets", "/api/v1/status"}
 	site := newWktSite(t, func(w http.ResponseWriter, r *http.Request, origin string) {
@@ -385,11 +398,11 @@ func TestWellKnownShapesBeatDocumentOrder(t *testing.T) {
 	})
 	seeds := wktSeeds(t, wktCrawler(t, []string{site.origin() + "/"}, nil, nil))
 	if len(seeds) != 500 {
-		t.Fatalf("采纳上限是 500 (不能放大也不能缩小), 实际 %d", len(seeds))
+		t.Fatalf("the adoption cap is 500 (it must be neither raised nor lowered), got %d", len(seeds))
 	}
 	for _, p := range distinct {
 		if !wktHas(seeds, site.origin()+p) {
-			t.Errorf("排在 1500 条同模板文章后面的 %s 被挤掉了", p)
+			t.Errorf("%s, which sits behind 1500 articles from one template, was squeezed out", p)
 		}
 	}
 	posts := 0
@@ -399,15 +412,16 @@ func TestWellKnownShapesBeatDocumentOrder(t *testing.T) {
 		}
 	}
 	if posts != 495 {
-		t.Errorf("5 种不同入口各取一个, 其余名额给文章 (495), 实际 %d", posts)
+		t.Errorf("one each for the 5 distinct entries, the remaining slots go to articles (495), got %d", posts)
 	}
 }
 
-// 根目录下的单页 (/about-us、/pricing) 不能被饿死。
+// Single pages at the root (/about-us, /pricing) must not be starved.
 //
-// 它们各自是一个形状。"每个形状只留 3 个、其余丢掉"的做法会把它们和
-// 几百篇文章同等对待 —— 这里的轮转是每个形状轮流取一个, 直到凑满,
-// 所以几百个各不相同的单页一个都不会少。
+// Each of them is a shape of its own. A "keep only 3 per shape and throw the rest away" approach
+// would treat them the same as several hundred articles -- the round-robin here takes one from
+// each shape in turn until the quota is full, so not one of several hundred all-different single
+// pages is lost.
 func TestWellKnownRootLevelPagesAreNotStarved(t *testing.T) {
 	site := newWktSite(t, func(w http.ResponseWriter, r *http.Request, origin string) {
 		if r.URL.Path != "/sitemap.xml" {
@@ -431,14 +445,15 @@ func TestWellKnownRootLevelPagesAreNotStarved(t *testing.T) {
 		}
 	}
 	if slugs != 300 {
-		t.Errorf("300 个各不相同的根目录单页应当全部保留 (老行为只留了 100 个), 实际 %d", slugs)
+		t.Errorf("all 300 all-different root-level single pages should be kept (the old behaviour kept only 100), got %d", slugs)
 	}
 	if len(seeds) != 500 {
-		t.Errorf("总数应恰好是 500, 实际 %d", len(seeds))
+		t.Errorf("the total should be exactly 500, got %d", len(seeds))
 	}
 }
 
-// 挑选是确定的: 同一份输入两次结果一字不差, 顺序也一样。
+// The selection is deterministic: the same input twice gives word-for-word the same result, in
+// the same order.
 func TestWellKnownSelectionIsDeterministic(t *testing.T) {
 	site := newWktSite(t, func(w http.ResponseWriter, r *http.Request, origin string) {
 		if r.URL.Path != "/sitemap.xml" {
@@ -461,13 +476,14 @@ func TestWellKnownSelectionIsDeterministic(t *testing.T) {
 	first := wktSeeds(t, wktCrawler(t, []string{site.origin() + "/"}, nil, nil))
 	second := wktSeeds(t, wktCrawler(t, []string{site.origin() + "/"}, nil, nil))
 	if !reflect.DeepEqual(first, second) {
-		t.Error("同样的输入两次挑出了不同的入口或顺序")
+		t.Error("the same input twice selected different entries or a different order")
 	}
 }
 
-// wktLegacySeedWellKnown 是改动之前 seedWellKnown 的原样拷贝, 只改了名字。
-// 它是"单目标扫描一切照旧"的对照基准: 新代码在不触及新能力的输入上,
-// 交出的入口列表、顺序和发出的请求都必须与它一字不差。
+// wktLegacySeedWellKnown is a verbatim copy of seedWellKnown from before the change, renamed and
+// nothing else. It is the control baseline for "a single-target scan stays exactly as it was": on
+// input that touches none of the new capabilities, the new code must hand out the same entry
+// list, in the same order, and send the same requests, word for word.
 func wktLegacySeedWellKnown(c *Crawler, ctx context.Context) []string {
 	seen := map[string]bool{}
 	var out []string
@@ -506,7 +522,7 @@ func wktLegacySeedWellKnown(c *Crawler, ctx context.Context) []string {
 			for _, m := range robotsSitemapRe.FindAllStringSubmatch(body, 20) {
 				sitemaps = append(sitemaps, m[1])
 			}
-			c.Log("robots.txt: %s 采纳 %d 条路径, 声明 %d 个 sitemap", origin, paths, len(sitemaps))
+			c.Log("robots.txt: %s adopted %d paths, declared %d sitemaps", origin, paths, len(sitemaps))
 		}
 
 		if len(sitemaps) == 0 {
@@ -526,7 +542,7 @@ func wktLegacySeedWellKnown(c *Crawler, ctx context.Context) []string {
 			n := 0
 			for _, m := range sitemapLocRe.FindAllStringSubmatch(body, 3000) {
 				loc := strings.TrimSpace(m[1])
-				// sitemap 索引文件里的 loc 指向的还是 sitemap
+				// a loc inside a sitemap index file still points at a sitemap
 				if strings.HasSuffix(strings.ToLower(loc), ".xml") && len(sitemaps) < maxSitemapFetches {
 					sitemaps = append(sitemaps, loc)
 					continue
@@ -535,20 +551,21 @@ func wktLegacySeedWellKnown(c *Crawler, ctx context.Context) []string {
 				n++
 			}
 			if n > 0 {
-				c.Log("sitemap: %s 采纳 %d 条地址", shortenURL(sitemaps[i]), n)
+				c.Log("sitemap: %s adopted %d URLs", shortenURL(sitemaps[i]), n)
 			}
 		}
 	}
 	return out
 }
 
-// wktParityFixtures 是几种常见的 robots.txt / sitemap 组合, 都是老代码能正确处理的形态。
-// 站点里的绝对地址用 origin 拼, 两次运行之间只有端口相同才可比, 所以同一个站点跑两遍。
+// wktParityFixtures is a handful of common robots.txt / sitemap combinations, all of them shapes
+// the old code handles correctly. Absolute URLs inside a site are built from origin, and two runs
+// are only comparable when the port is the same, so the same site is run twice.
 var wktParityFixtures = []struct {
 	name    string
 	handler func(w http.ResponseWriter, r *http.Request, origin string)
 }{
-	{"robots 与单个 sitemap", func(w http.ResponseWriter, r *http.Request, o string) {
+	{"robots and a single sitemap", func(w http.ResponseWriter, r *http.Request, o string) {
 		switch r.URL.Path {
 		case "/robots.txt":
 			fmt.Fprintf(w, "User-agent: *\nDisallow: /admin/\nDisallow: /export/*.csv\nAllow: /public\nDisallow: /*\nSitemap: %s/sm.xml\n", o)
@@ -558,7 +575,7 @@ var wktParityFixtures = []struct {
 			http.NotFound(w, r)
 		}
 	}},
-	{"没有 robots.txt, 默认两个名字都存在", func(w http.ResponseWriter, r *http.Request, o string) {
+	{"no robots.txt, both default names exist", func(w http.ResponseWriter, r *http.Request, o string) {
 		switch r.URL.Path {
 		case "/sitemap.xml":
 			fmt.Fprint(w, wktIndex(o+"/sm-a.xml", o+"/sm-b.xml"))
@@ -572,7 +589,7 @@ var wktParityFixtures = []struct {
 			http.NotFound(w, r)
 		}
 	}},
-	{"robots 声明多个 sitemap, 含重复地址之外的写法", func(w http.ResponseWriter, r *http.Request, o string) {
+	{"robots declares several sitemaps, including forms other than duplicate URLs", func(w http.ResponseWriter, r *http.Request, o string) {
 		switch r.URL.Path {
 		case "/robots.txt":
 			fmt.Fprintf(w, "Sitemap: %s/one.xml\nSitemap: %s/two.xml\nSitemap: %s/missing.xml\n", o, o, o)
@@ -584,15 +601,15 @@ var wktParityFixtures = []struct {
 			http.NotFound(w, r)
 		}
 	}},
-	{"只有 robots.txt", func(w http.ResponseWriter, r *http.Request, o string) {
+	{"robots.txt only", func(w http.ResponseWriter, r *http.Request, o string) {
 		if r.URL.Path == "/robots.txt" {
 			fmt.Fprint(w, "User-agent: *\nDisallow: /backup/\nDisallow: /cgi-bin/*\nDisallow: /tmp$\n")
 			return
 		}
 		http.NotFound(w, r)
 	}},
-	{"什么都没有", func(w http.ResponseWriter, r *http.Request, o string) { http.NotFound(w, r) }},
-	{"两级索引, 子文件都以 .xml 结尾", func(w http.ResponseWriter, r *http.Request, o string) {
+	{"nothing at all", func(w http.ResponseWriter, r *http.Request, o string) { http.NotFound(w, r) }},
+	{"two-level index, every child file ends in .xml", func(w http.ResponseWriter, r *http.Request, o string) {
 		switch r.URL.Path {
 		case "/sitemap.xml":
 			fmt.Fprint(w, wktIndex(o+"/lvl2.xml"))
@@ -604,9 +621,10 @@ var wktParityFixtures = []struct {
 			http.NotFound(w, r)
 		}
 	}},
-	// 目标源上 .xml 结尾的 sitemap 老代码从不过破坏性闸门, 原样保留 (不改覆盖面);
-	// 收紧只发生在老代码根本不会去读的新写法上, 见下面的专门测试。
-	{"名字带危险关键字的 .xml 子文件: 老行为原样保留", func(w http.ResponseWriter, r *http.Request, o string) {
+	// On a target origin the old code never puts a sitemap ending in .xml through the destructive
+	// gate, and that is kept as it was (coverage unchanged); the tightening happens only on the new
+	// forms the old code would never read at all, see the dedicated test below.
+	{".xml child file whose name carries a dangerous keyword: old behaviour kept as it was", func(w http.ResponseWriter, r *http.Request, o string) {
 		switch r.URL.Path {
 		case "/sitemap.xml":
 			fmt.Fprint(w, wktIndex(o+"/sitemap-delete-log.xml", o+"/sitemap-ok.xml"))
@@ -618,7 +636,7 @@ var wktParityFixtures = []struct {
 			http.NotFound(w, r)
 		}
 	}},
-	{"接近上限但没超: 480 条", func(w http.ResponseWriter, r *http.Request, o string) {
+	{"close to the cap but not over: 480 entries", func(w http.ResponseWriter, r *http.Request, o string) {
 		if r.URL.Path != "/sitemap.xml" {
 			http.NotFound(w, r)
 			return
@@ -629,7 +647,7 @@ var wktParityFixtures = []struct {
 		}
 		fmt.Fprint(w, wktURLSet(locs...))
 	}},
-	{"robots 路径加 sitemap 刚好 500 条", func(w http.ResponseWriter, r *http.Request, o string) {
+	{"robots paths plus sitemap come to exactly 500", func(w http.ResponseWriter, r *http.Request, o string) {
 		switch r.URL.Path {
 		case "/robots.txt":
 			var b strings.Builder
@@ -649,7 +667,8 @@ var wktParityFixtures = []struct {
 	}},
 }
 
-// 单目标扫描: 入口列表、顺序和发出的请求, 与改动之前一字不差。
+// Single-target scan: the entry list, the order and the requests sent are word for word the same
+// as before the change.
 func TestWellKnownSingleTargetParityWithLegacy(t *testing.T) {
 	for _, fx := range wktParityFixtures {
 		fx := fx
@@ -666,16 +685,17 @@ func TestWellKnownSingleTargetParityWithLegacy(t *testing.T) {
 			gotReqs := site.requests()
 
 			if !reflect.DeepEqual(got, legacy) {
-				t.Errorf("入口列表变了\n老: %v\n新: %v", legacy, got)
+				t.Errorf("the entry list changed\nold: %v\nnew: %v", legacy, got)
 			}
 			if !reflect.DeepEqual(gotReqs, legacyReqs) {
-				t.Errorf("请求序列变了\n老: %v\n新: %v", legacyReqs, gotReqs)
+				t.Errorf("the request sequence changed\nold: %v\nnew: %v", legacyReqs, gotReqs)
 			}
 		})
 	}
 }
 
-// 多个目标 (--url-file 的常见形态) 也一样: 候选不超上限时, 顺序是"逐个源: 先 robots 再 sitemap"。
+// Several targets (the common shape of --url-file) are the same: while the candidates stay under
+// the cap, the order is "origin by origin: robots first, then sitemap".
 func TestWellKnownMultiTargetParityWithLegacy(t *testing.T) {
 	a := newWktSite(t, wktParityFixtures[0].handler)
 	b := newWktSite(t, wktParityFixtures[1].handler)
@@ -687,14 +707,15 @@ func TestWellKnownMultiTargetParityWithLegacy(t *testing.T) {
 	legacy := wktLegacySeedWellKnown(wktCrawler(t, targets, nil, nil), ctx)
 	got := wktSeeds(t, wktCrawler(t, targets, nil, nil))
 	if !reflect.DeepEqual(got, legacy) {
-		t.Errorf("多目标入口列表变了\n老: %v\n新: %v", legacy, got)
+		t.Errorf("the multi-target entry list changed\nold: %v\nnew: %v", legacy, got)
 	}
 	if len(got) == 0 {
-		t.Error("对照夹具本身应当有入口")
+		t.Error("the control fixture itself should have entries")
 	}
 }
 
-// 喂入的 URL 都在目标主机上时, 不是"已发现的主机", 不多发任何请求。
+// When the fed URLs are all on the target host they are not "discovered hosts" and no extra
+// request is sent.
 func TestWellKnownSeedURLsOnTargetHostChangeNothing(t *testing.T) {
 	site := newWktSite(t, wktParityFixtures[0].handler)
 	target := []string{site.origin() + "/"}
@@ -708,24 +729,25 @@ func TestWellKnownSeedURLsOnTargetHostChangeNothing(t *testing.T) {
 
 	got := wktSeeds(t, wktCrawler(t, target, seedURLs, nil))
 	if !reflect.DeepEqual(got, legacy) {
-		t.Errorf("同主机的喂入 URL 不该改变入口\n老: %v\n新: %v", legacy, got)
+		t.Errorf("fed URLs on the same host should not change the entries\nold: %v\nnew: %v", legacy, got)
 	}
 	if !reflect.DeepEqual(site.requests(), legacyReqs) {
-		t.Errorf("同主机的喂入 URL 不该多发请求\n老: %v\n新: %v", legacyReqs, site.requests())
+		t.Errorf("fed URLs on the same host should not send extra requests\nold: %v\nnew: %v", legacyReqs, site.requests())
 	}
 }
 
-// 同一个 sitemap 只读一次。
+// The same sitemap is read only once.
 //
-// robots.txt 按 User-agent 分组重复写同一条 Sitemap 很常见, 索引也可能把自己
-// 再列一遍。老代码每出现一次读一次: 白花请求, 还白占 12 个读取名额。
+// It is very common for a robots.txt grouped by User-agent to repeat the same Sitemap line, and
+// an index may list itself again as well. The old code read it once per occurrence: wasted
+// requests, and wasted slots out of the 12 reads.
 func TestWellKnownDuplicateSitemapIsReadOnce(t *testing.T) {
 	site := newWktSite(t, func(w http.ResponseWriter, r *http.Request, origin string) {
 		switch r.URL.Path {
 		case "/robots.txt":
 			fmt.Fprintf(w, "User-agent: a\nSitemap: %[1]s/sm.xml\nUser-agent: b\nSitemap: %[1]s/sm.xml\n", origin)
 		case "/sm.xml":
-			// 索引把自己也列了一遍
+			// the index lists itself as well
 			fmt.Fprint(w, wktIndex(origin+"/sm.xml", origin+"/child.xml"))
 		case "/child.xml":
 			fmt.Fprint(w, wktURLSet(origin+"/from-child"))
@@ -735,18 +757,18 @@ func TestWellKnownDuplicateSitemapIsReadOnce(t *testing.T) {
 	})
 	seeds := wktSeeds(t, wktCrawler(t, []string{site.origin() + "/"}, nil, nil))
 	if !reflect.DeepEqual(seeds, []string{site.origin() + "/from-child"}) {
-		t.Errorf("入口应只有 /from-child, 实际 %v", seeds)
+		t.Errorf("the only entry should be /from-child, got %v", seeds)
 	}
 	if got := site.count("/sm.xml"); got != 1 {
-		t.Errorf("/sm.xml 应只读一次, 实际 %d 次: %v", got, site.requests())
+		t.Errorf("/sm.xml should be read only once, got %d times: %v", got, site.requests())
 	}
 }
 
-// 多个目标 (--url-file 的形态) 共用 500 的上限: 按形状轮转让每个主机都分到名额,
-// 而不是文档顺序里排在前面的主机把它吃光。
+// Several targets (the shape of --url-file) share the cap of 500: round-robin by shape gives every
+// host a slot instead of letting the hosts that come first in document order eat them all.
 //
-// 实测过: 20 个主机各 40 条 Disallow, 老代码只采纳了前 12 个主机的路径,
-// 后 8 个主机的 robots.txt 读了个寂寞。
+// Seen in the field: 20 hosts with 40 Disallow lines each, and the old code adopted the paths of
+// only the first 12 hosts, while the robots.txt of the remaining 8 hosts was read for nothing.
 func TestWellKnownMultiTargetCapSpreadsAcrossHosts(t *testing.T) {
 	var targets []string
 	for i := 0; i < 20; i++ {
@@ -763,7 +785,7 @@ func TestWellKnownMultiTargetCapSpreadsAcrossHosts(t *testing.T) {
 	}
 	seeds := wktSeeds(t, wktCrawler(t, targets, nil, nil))
 	if len(seeds) != maxWellKnownURLs {
-		t.Fatalf("800 条候选应被压到 %d, 实际 %d", maxWellKnownURLs, len(seeds))
+		t.Fatalf("800 candidates should be squeezed down to %d, got %d", maxWellKnownURLs, len(seeds))
 	}
 	per := map[string]int{}
 	for _, s := range seeds {
@@ -771,11 +793,12 @@ func TestWellKnownMultiTargetCapSpreadsAcrossHosts(t *testing.T) {
 		per[u.Host]++
 	}
 	if len(per) != 20 {
-		t.Errorf("20 个主机都该有入口, 实际只有 %d 个", len(per))
+		t.Errorf("all 20 hosts should have entries, got only %d", len(per))
 	}
 }
 
-// 端到端: 从 gzip sitemap 和索引子文件里读出的地址, 真的会被爬虫抓到。
+// end-to-end: the URLs read out of a gzip sitemap and out of index child files really are fetched
+// by the crawler.
 func TestWellKnownGzipAndIndexSeedsAreCrawled(t *testing.T) {
 	site := newWktSite(t, func(w http.ResponseWriter, r *http.Request, origin string) {
 		switch r.URL.Path {
@@ -790,7 +813,7 @@ func TestWellKnownGzipAndIndexSeedsAreCrawled(t *testing.T) {
 			w.Write(wktGz(wktURLSet(origin + "/only-in-gz-sitemap")))
 		case "/only-in-php-sitemap", "/only-in-gz-sitemap":
 			w.Header().Set("Content-Type", "text/html")
-			fmt.Fprint(w, "<html><body>到了</body></html>")
+			fmt.Fprint(w, "<html><body>arrived</body></html>")
 		case "/":
 			w.Header().Set("Content-Type", "text/html")
 			fmt.Fprint(w, "<html><body>home</body></html>")
@@ -807,7 +830,7 @@ func TestWellKnownGzipAndIndexSeedsAreCrawled(t *testing.T) {
 	seen := strings.Join(c.Pages(), "\n")
 	for _, p := range []string{"/only-in-php-sitemap", "/only-in-gz-sitemap"} {
 		if !strings.Contains(seen, p) {
-			t.Errorf("sitemap 里的 %s 没有被抓到, 实际页面:\n%s", p, seen)
+			t.Errorf("%s from the sitemap was not fetched, got pages:\n%s", p, seen)
 		}
 	}
 }

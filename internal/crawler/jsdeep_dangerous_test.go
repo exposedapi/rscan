@@ -12,18 +12,18 @@ import (
 	"github.com/r1s1226/rscan/internal/httpx"
 )
 
-// 从脚本正文里派生出去的下载 (source map 引用、惰性分包地址) 也必须过破坏性端点闸门。
+// Downloads derived from the script's own text (the source map reference, the lazy chunk URLs) must pass the destructive-endpoint gate too.
 //
-// 脚本本体的下载一直有 IsDangerous, 但 deepMine 取 sourceMappingURL 和分包时只过了
-// InScope + takeDeep —— 一个指向 /logout 之类地址的 sourceMappingURL 就能让扫描器真的 GET 过去,
-// 而带登录态扫描时那一下就把会话踢掉了。2026-10-09 审计发现, 当时已部署的代码里缺这一道。
+// The download of the script body itself has always had IsDangerous, but when deepMine fetched the sourceMappingURL and the chunks it only passed
+// InScope + takeDeep -- a sourceMappingURL pointing at a URL such as /logout was enough to make the scanner really GET it,
+// and in a scan carrying a logged-in session that one request kicked the session out. The audit of 2026-10-09 found that the code deployed at the time was missing this gate.
 func TestDeepMineSkipsDangerousDerivedURLs(t *testing.T) {
 	var mu sync.Mutex
 	hits := map[string]int{}
 	note := func(p string) { mu.Lock(); hits[p]++; mu.Unlock() }
 
 	mux := http.NewServeMux()
-	// 入口脚本: sourceMappingURL 指向 /logout, 分包地址里也塞一个破坏性地址。
+	// Entry script: the sourceMappingURL points at /logout, and a destructive URL is stuffed into the chunk URLs as well.
 	mux.HandleFunc("/app.js", func(w http.ResponseWriter, r *http.Request) {
 		note("/app.js")
 		w.Header().Set("Content-Type", "application/javascript")
@@ -52,30 +52,30 @@ func TestDeepMineSkipsDangerousDerivedURLs(t *testing.T) {
 	cfg.MaxDepth = 1
 	cfg.RateLimit = 0
 	if err := cfg.Compile(); err != nil {
-		t.Fatalf("配置编译失败: %v", err)
+		t.Fatalf("config compile failed: %v", err)
 	}
-	// 前置确认: 闸门确实认得出这两个地址, 否则这条测试什么都没测。
+	// Confirm up front: the gate really does recognise these two URLs, otherwise this test tests nothing.
 	if !cfg.IsDangerous(srv.URL + "/logout") {
-		t.Fatal("夹具前提不成立: /logout 没有被 IsDangerous 认出来")
+		t.Fatal("fixture precondition not met: /logout was not recognised by IsDangerous")
 	}
 	if cfg.IsDangerous(srv.URL + "/safe.chunk.js") {
-		t.Fatal("夹具前提不成立: /safe.chunk.js 不该被认成危险")
+		t.Fatal("fixture precondition not met: /safe.chunk.js should not be recognised as dangerous")
 	}
 
 	c := New(cfg, httpx.New(cfg))
 	if err := c.Run(context.Background()); err != nil {
-		t.Fatalf("抓取失败: %v", err)
+		t.Fatalf("crawl failed: %v", err)
 	}
 
 	mu.Lock()
 	defer mu.Unlock()
 	for _, p := range []string{"/logout", "/logout.chunk.js"} {
 		if hits[p] != 0 {
-			t.Errorf("破坏性地址 %s 被取了 %d 次 —— 从脚本正文派生出去的下载也必须过 IsDangerous", p, hits[p])
+			t.Errorf("destructive URL %s was fetched %d times -- downloads derived from the script's own text must pass IsDangerous too", p, hits[p])
 		}
 	}
-	// 同时确认闸门没有收得过头: 良性分包照取, 收益不丢。
+	// Confirm at the same time that the gate was not drawn too tight: benign chunks are still fetched, the yield is not lost.
 	if hits["/app.js"] == 0 {
-		t.Error("入口脚本都没取到, 这条测试没有意义")
+		t.Error("the entry script was not even fetched, this test is meaningless")
 	}
 }

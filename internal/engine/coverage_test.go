@@ -17,7 +17,7 @@ import (
 	"github.com/r1s1226/rscan/internal/scanner"
 )
 
-// memSink 把引擎的输出收进内存。
+// memSink collects the engine's output in memory.
 type memSink struct {
 	mu   sync.Mutex
 	logs []string
@@ -43,8 +43,9 @@ func (m *memSink) count() int {
 	return len(m.logs)
 }
 
-// notifySink 在 memSink 之上实现可选的 CapNotifier。
-// 不关心撞顶通知的 Sink (命令行、别的测试) 就是裸的 memSink, 必须照常工作。
+// notifySink implements the optional CapNotifier on top of memSink.
+// A Sink that does not care about cap notifications (the command line, other tests) is a bare
+// memSink and must keep working as usual.
 type notifySink struct {
 	memSink
 	capMu sync.Mutex
@@ -114,45 +115,48 @@ func fastWatch(t *testing.T) {
 	t.Cleanup(func() { watchInterval = old })
 }
 
-// 页数撞顶后, 覆盖留档要记下少抓了多少; 没撞顶时返回 nil (命令行 JSON 报告保持原样)。
+// Once the page cap is reached the coverage record must note how many pages were lost; when no cap
+// was reached it returns nil (the command line JSON report stays as it was).
 func TestCollectCoverage(t *testing.T) {
 	capped := farm(t, 26)
 	cfg, cw, cli := crawled(t, capped, 5, 0)
 	cov := collectCoverage(cfg, cw, cli, 0, nil)
 	if cov == nil || cov.PagesCapped == 0 {
-		t.Fatalf("页数撞顶了, 覆盖留档却没记: %+v", cov)
+		t.Fatalf("the page cap was reached, yet the coverage record did not note it: %+v", cov)
 	}
 	if cov.BudgetExhausted {
-		t.Error("预算远没用完, 不该标记耗尽")
+		t.Error("the budget is nowhere near used up, it should not be marked exhausted")
 	}
 
 	roomy := farm(t, 4)
 	cfg2, cw2, cli2 := crawled(t, roomy, 500, 0)
 	if cov2 := collectCoverage(cfg2, cw2, cli2, 0, nil); cov2 != nil {
-		t.Errorf("没被截断时应当返回 nil, 让 JSON 报告不多出 coverage 字段: %+v", cov2)
+		t.Errorf("should return nil when nothing was truncated, so the JSON report grows no coverage field: %+v", cov2)
 	}
 }
 
-// 预算耗尽要能从留档里看出来。
+// An exhausted budget must be visible from the record.
 func TestCollectCoverageBudgetExhausted(t *testing.T) {
 	srv := farm(t, 26)
 	cfg, cw, cli := crawled(t, srv, 500, 6)
 	cov := collectCoverage(cfg, cw, cli, 0, nil)
 	if !cov.BudgetExhausted {
-		t.Errorf("预算 6 个请求早就用完了, 留档却没标记: sent=%d %+v", cli.Sent(), cov)
+		t.Errorf("a budget of 6 requests was used up long ago, yet the record did not mark it: sent=%d %+v", cli.Sent(), cov)
 	}
 }
 
-// 通配符展开后超出主机数上限的主机数, 原样进留档。
+// The number of hosts beyond the host-count cap after the wildcard expansion goes into the record
+// unchanged.
 func TestCollectCoverageHostsDropped(t *testing.T) {
 	srv := farm(t, 3)
 	cfg, cw, cli := crawled(t, srv, 500, 0)
 	if cov := collectCoverage(cfg, cw, cli, 12, nil); cov.HostsDropped != 12 || !cov.Any() {
-		t.Errorf("整个没扫的主机数没进留档: %+v", cov)
+		t.Errorf("the number of hosts that went entirely unscanned did not reach the record: %+v", cov)
 	}
 }
 
-// 扫描进行中撞顶, 要立刻说一句并通知, 而且每种只说一次。
+// When a cap is reached while the scan is running, it must say a word at once and notify, and each
+// kind must be said only once.
 func TestWatchCapsSpeaksOnceAndNotifies(t *testing.T) {
 	fastWatch(t)
 	srv := farm(t, 26)
@@ -172,30 +176,31 @@ func TestWatchCapsSpeaksOnceAndNotifies(t *testing.T) {
 	for len(sink.capsCopy()) == 0 {
 		select {
 		case <-deadline:
-			t.Fatal("页数早已撞顶, 3 秒内没收到通知")
+			t.Fatal("the page cap was reached long ago, no notification within 3 seconds")
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
-	time.Sleep(150 * time.Millisecond) // 多跑几轮, 确认不重复
+	time.Sleep(150 * time.Millisecond) // a few more rounds, to confirm there is no repeat
 	if got := sink.capsCopy(); len(got) != 1 || got[0] != CapPages {
-		t.Errorf("应当只通知一次页数撞顶, 实际 %v", got)
+		t.Errorf("should notify about the page cap only once, got %v", got)
 	}
-	if n := strings.Count(sink.joined(), "已达到页数上限"); n != 1 {
-		t.Errorf("同一提示应当只说一次, 实际 %d 次:\n%s", n, sink.joined())
+	if n := strings.Count(sink.joined(), "the page cap was reached"); n != 1 {
+		t.Errorf("the same hint should be said only once, got %d times:\n%s", n, sink.joined())
 	}
-	if !strings.Contains(sink.joined(), "最多页数") {
-		t.Errorf("提示要点名该调哪个参数:\n%s", sink.joined())
+	if !strings.Contains(sink.joined(), "Max pages") {
+		t.Errorf("the hint must name the option to adjust:\n%s", sink.joined())
 	}
 
 	close(done)
 	select {
 	case <-finished:
 	case <-time.After(2 * time.Second):
-		t.Fatal("扫描结束后监视协程没有退出, 会泄漏")
+		t.Fatal("the watching goroutine did not exit after the scan ended, it will leak")
 	}
 }
 
-// 不关心撞顶通知的 Sink 照常工作: 日志里仍有提示, 只是没有结构化通知。
+// A Sink that does not care about cap notifications keeps working as usual: the hint is still in
+// the log, there is only no structured notification.
 func TestWatchCapsWorksWithPlainSink(t *testing.T) {
 	fastWatch(t)
 	srv := farm(t, 26)
@@ -204,7 +209,7 @@ func TestWatchCapsWorksWithPlainSink(t *testing.T) {
 	sink := &memSink{}
 	var asSink Sink = sink
 	if _, ok := asSink.(CapNotifier); ok {
-		t.Fatal("测试前提不成立: memSink 不该实现 CapNotifier")
+		t.Fatal("test precondition not met: memSink should not implement CapNotifier")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -212,12 +217,12 @@ func TestWatchCapsWorksWithPlainSink(t *testing.T) {
 	go func() { time.Sleep(200 * time.Millisecond); close(done) }()
 	watchCaps(ctx, done, nil, cfg, cw, cli, sink)
 
-	if got := sink.joined(); !strings.Contains(got, "已达到页数上限") {
-		t.Errorf("没有 CapNotifier 时日志里也要有提示:\n%s", got)
+	if got := sink.joined(); !strings.Contains(got, "the page cap was reached") {
+		t.Errorf("the hint must be in the log even without a CapNotifier:\n%s", got)
 	}
 }
 
-// 没撞任何上限时监视协程一句话都不该说。
+// When no cap at all was reached the watching goroutine should not say a single word.
 func TestWatchCapsSilentWhenNothingCapped(t *testing.T) {
 	fastWatch(t)
 	srv := farm(t, 4)
@@ -230,11 +235,12 @@ func TestWatchCapsSilentWhenNothingCapped(t *testing.T) {
 	go func() { time.Sleep(150 * time.Millisecond); close(done) }()
 	watchCaps(ctx, done, nil, cfg, cw, cli, sink)
 	if sink.count() != 0 || len(sink.capsCopy()) != 0 {
-		t.Errorf("没撞顶却说话了: logs=%q caps=%v", sink.joined(), sink.capsCopy())
+		t.Errorf("nothing was capped, yet it spoke: logs=%q caps=%v", sink.joined(), sink.capsCopy())
 	}
 }
 
-// 预算耗尽要说, 而且要点破"无回显"不等于没有反射 —— 这是使用者最容易读错的地方。
+// An exhausted budget must be said, and it must make the point that "no reflection" does not mean
+// there is no reflection -- this is the place the user misreads most easily.
 func TestWatchCapsBudgetWarning(t *testing.T) {
 	fastWatch(t)
 	srv := farm(t, 26)
@@ -254,22 +260,23 @@ func TestWatchCapsBudgetWarning(t *testing.T) {
 		}
 	}
 	if !found {
-		t.Fatalf("预算用尽却没通知: %v", sink.capsCopy())
+		t.Fatalf("the budget was used up, yet there was no notification: %v", sink.capsCopy())
 	}
-	if !strings.Contains(sink.joined(), "无回显") {
-		t.Errorf("预算耗尽的提示要点明进度里的「无回显」不可信:\n%s", sink.joined())
+	if !strings.Contains(sink.joined(), "no reflection") {
+		t.Errorf("the exhausted-budget hint must make clear that the \"no reflection\" in the progress log is not trustworthy:\n%s", sink.joined())
 	}
 }
 
-// 抓取结束之后不该再宣布页数撞顶: 结尾汇总已经说过, 而且"之后发现的新地址不再抓取"
-// 这句话在抓取已经结束时是错的。预算耗尽则要继续盯。
+// After the crawl has ended the page cap should no longer be announced: the closing summary has
+// already said it, and the sentence "newly discovered URLs will no longer be fetched" is wrong
+// once the crawl has ended. An exhausted budget, on the other hand, must keep being watched.
 func TestWatchCapsStopsAnnouncingPagesAfterCrawl(t *testing.T) {
 	fastWatch(t)
 	srv := farm(t, 26)
 	cfg, cw, cli := crawled(t, srv, 5, 0)
 
 	crawlDone := make(chan struct{})
-	close(crawlDone) // 抓取早就结束了
+	close(crawlDone) // the crawl ended long ago
 	sink := &notifySink{}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -278,7 +285,7 @@ func TestWatchCapsStopsAnnouncingPagesAfterCrawl(t *testing.T) {
 	watchCaps(ctx, done, crawlDone, cfg, cw, cli, sink)
 
 	if sink.count() != 0 || len(sink.capsCopy()) != 0 {
-		t.Errorf("抓取已结束, 不该再宣布页数撞顶: logs=%q caps=%v", sink.joined(), sink.capsCopy())
+		t.Errorf("the crawl has ended, the page cap should no longer be announced: logs=%q caps=%v", sink.joined(), sink.capsCopy())
 	}
 }
 
@@ -297,7 +304,7 @@ func TestWatchCapsStillWatchesBudgetAfterCrawl(t *testing.T) {
 	watchCaps(ctx, done, crawlDone, cfg, cw, cli, sink)
 
 	if got := sink.capsCopy(); len(got) != 1 || got[0] != CapBudget {
-		t.Errorf("抓取结束后预算耗尽仍要通知, 实际 %v", got)
+		t.Errorf("an exhausted budget must still be notified after the crawl ends, got %v", got)
 	}
 }
 
@@ -309,12 +316,12 @@ func TestHostCapNamesWording(t *testing.T) {
 		}
 		return hs
 	}
-	if got := hostCapNames(mk(2)); got != "h0.example.com、h1.example.com" {
-		t.Errorf("两个主机不该带\"等\": %q", got)
+	if got := hostCapNames(mk(2)); got != "h0.example.com, h1.example.com" {
+		t.Errorf("two hosts should carry no \"and ... in total\": %q", got)
 	}
 	got := hostCapNames(mk(5))
-	if !strings.HasPrefix(got, "h0.example.com、h1.example.com、h2.example.com 等共 5 个主机") ||
-		strings.Contains(got, "、等") {
-		t.Errorf("超过三个主机时措辞不对: %q", got)
+	if !strings.HasPrefix(got, "h0.example.com, h1.example.com, h2.example.com and 5 hosts in total") ||
+		strings.Contains(got, ", and") {
+		t.Errorf("the wording is wrong with more than three hosts: %q", got)
 	}
 }

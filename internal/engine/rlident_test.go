@@ -1,13 +1,19 @@
 package engine
 
-// 限速感知 (RL1L) 的"请求序列不变"测试: 只用基线树里就有的接口 (engine.Run、config、testapp),
-// 所以同一份文件能原样放进 BASE 树里跑出黄金记录, 再在改后的树里比对。
+// The "request sequence unchanged" test for rate-limit awareness (RL1L): it uses only the APIs that
+// already exist in the baseline tree (engine.Run, config, testapp), so the very same file can be
+// dropped into the BASE tree to produce the golden record and then compared against in the changed
+// tree.
 //
-// 做法: 靶场前面套一个限速夹具 (429 窗口 / 令牌桶 / 按路径 429 / 永久 429 / 503+Retry-After / 混合主机),
-// 夹具在服务端把收到的每个请求规范化后记下来 (方法、路径、查询值里的随机串抹掉、请求头), 整份记录取散列。
-// 顺序模式比有序记录, 并行模式比排序后的多重集合。黄金文件 testdata/ratelimit_golden.txt
-// 是在 base_v10a 树里跑出来的; 改动后的树必须得到完全一样的散列。
-// 不论目标限不限速: 方法、URL、请求头、次数、顺序都不得有任何变化, 发现也不得有任何变化。
+// How: a rate-limit fixture is wrapped in front of the practice target (429 window / token bucket /
+// 429 by path / permanent 429 / 503+Retry-After / mixed hosts), and the fixture records every
+// request it receives on the server side after normalising it (method, path, random strings in the
+// query values wiped out, request headers), then hashes the whole record. Sequential mode compares
+// the ordered record, parallel mode compares the sorted multiset. The golden file
+// testdata/ratelimit_golden.txt was produced in the base_v10a tree; the changed tree must come out
+// with exactly the same hash.
+// Whether the target rate limits or not: the methods, URLs, request headers, counts and order must
+// not change at all, and neither must the findings.
 
 import (
 	"context"
@@ -36,7 +42,8 @@ import (
 type rlSink struct {
 	mu   sync.Mutex
 	logs []string
-	// results 收集进度事件里每个注入点的结论文字 (「无回显」「无法判断 (被限速)」之类)。
+	// results collects the verdict text of every injection point in the progress events
+	// ("no reflection", "inconclusive (rate limited)" and the like).
 	results []string
 }
 
@@ -54,7 +61,7 @@ func (d *rlSink) ScanProgress(ev scanner.Event) {
 }
 func (d *rlSink) Finding(*model.Finding, int) {}
 
-// rlRecorder 记下夹具收到的每个请求。
+// rlRecorder records every request the fixture receives.
 type rlRecorder struct {
 	mu    sync.Mutex
 	lines []string
@@ -73,8 +80,11 @@ var (
 	rlNonce    = regexp.MustCompile(`[0-9a-f]{8,}|rscan[0-9a-z]{4,}|zq[0-9a-z]{4,}`)
 )
 
-// rlNormText 抹掉文本里的随机串: 探针 (基串 + a/b/c… 定界符)、组合定位用的单个标记、参数试探前缀、其余长十六进制串。
-// 做法是找出"后面跟着 a、并且同一段文本里还出现过它后面跟 b"的六位基串, 统一换成 P。
+// rlNormText wipes the random strings out of a text: the probes (base string + a/b/c... delimiter),
+// the single marks used for locating a combination, the param discovery prefix, and any other long
+// hexadecimal string.
+// It works by finding the six-character base strings that are "followed by a and whose occurrence
+// followed by b also appears in the same text", and replacing all of them with P.
 func rlNormText(s string) string {
 	for _, c := range rlBaseCand.FindAllString(s, -1) {
 		base := c[:6]
@@ -83,13 +93,14 @@ func rlNormText(s string) string {
 		}
 	}
 	s = rlXPCand.ReplaceAllString(s, "XP")
-	for i := 0; i < 2; i++ { // 单个标记 (只有 a 定界符) 出现在值的边界上; 相邻两个共用一个边界, 要跑两遍
+	for i := 0; i < 2; i++ { // a single mark (only the a delimiter) sits on a value boundary; two adjacent ones share a boundary, so this has to run twice
 		s = rlCanary.ReplaceAllString(s, "${1}P${2}")
 	}
 	return rlNonce.ReplaceAllString(s, "N")
 }
 
-// rlNormalize 把一个请求规范化成一行: 随机探针串抹掉, 请求头按名字排序带上。
+// rlNormalize normalises one request into a single line: the random probe strings are wiped out,
+// and the request headers are carried along sorted by name.
 func rlNormalize(tag string, r *http.Request) string {
 	var b strings.Builder
 	b.WriteString(tag + " " + r.Method + " " + r.URL.Path)
@@ -129,7 +140,7 @@ func rlNormalize(tag string, r *http.Request) string {
 	sort.Strings(hk)
 	var hb strings.Builder
 	for _, k := range hk {
-		if k == "Content-Length" { // 请求体里的随机串长度不同, 长度本身不是比对对象
+		if k == "Content-Length" { // the random strings in the body differ in length, and the length itself is not what is being compared
 			continue
 		}
 		hb.WriteString(" |" + k + "=" + strings.Join(r.Header[k], ","))
@@ -137,13 +148,13 @@ func rlNormalize(tag string, r *http.Request) string {
 	return line + rlNonce.ReplaceAllString(hb.String(), "N")
 }
 
-// 限速夹具的 429 响应写法。
+// The ways the rate-limit fixture writes a 429 response.
 const (
-	rlHTML  = "html"  // 带标题、体积超过拦截页上限: 不会被判成「被拦」(Blocked)
-	rlShort = "short" // 又短又没标题: 同时被判成「被拦」
-	rlJSON  = "json"  // JSON 体
+	rlHTML  = "html"  // has a title and a size over the block-page cap: it will not be judged "blocked" (Blocked)
+	rlShort = "short" // both short and title-less: it is judged "blocked" as well
+	rlJSON  = "json"  // a JSON body
 	rlRA503 = "ra503" // 503 + Retry-After
-	rlEcho  = "echo"  // 429, 带标题的大页面, 并且把请求的查询值和路径原样回显 (像一个有漏洞的错误页): 基线会对它继续补发请求
+	rlEcho  = "echo"  // 429, a large page with a title that also reflects the request's query values and path verbatim (like a vulnerable error page): the baseline keeps sending follow-up requests to it
 )
 
 func rlWrite(w http.ResponseWriter, r *http.Request, kind string) {
@@ -180,21 +191,27 @@ func rlWrite(w http.ResponseWriter, r *http.Request, kind string) {
 	}
 }
 
-// rlDecider 决定第 n 个请求 (从 1 数) 要不要被限速。
+// rlDecider decides whether the nth request (counting from 1) is to be rate limited.
 type rlDecider func(n int, r *http.Request) bool
 
 func rlWindow(from, to int) rlDecider {
 	return func(n int, _ *http.Request) bool { return n >= from && n < to }
 }
 
-// rlBucket: 前 free 个放行, 之后到第 until 个为止每 period 个里只放行一个 (令牌桶耗尽后的稀疏放行), 再往后恢复。
-// 计数窗口都落在抓取阶段 (顺序固定): 侦察阶段各注入点的先后在基线里本来就不确定, 按序号限速会让基线自己也飘。
-// 侦察阶段的限速由按路径的夹具覆盖 (与到达顺序无关)。
+// rlBucket: the first free requests are let through, after that and up to the until-th only one in
+// every period is let through (the sparse pass-through of an exhausted token bucket), and beyond
+// that it recovers.
+// The counting windows all fall inside the crawl stage (whose order is fixed): the order of the
+// individual injection points in the reconnaissance stage is already uncertain in the baseline, and
+// rate limiting by sequence number would make the baseline itself drift.
+// Rate limiting in the reconnaissance stage is covered by the by-path fixture (which does not
+// depend on arrival order).
 func rlBucket(free, until, period int) rlDecider {
 	return func(n int, _ *http.Request) bool { return n > free && n <= until && n%period != 0 }
 }
 
-// rlPerPath: 路径散列落在某几类里的永远 429 (与到达顺序无关, 并行模式下结果可复现)。
+// rlPerPath: the paths whose hash falls into certain classes always get 429 (which does not depend
+// on arrival order, so the result is reproducible in parallel mode).
 func rlPerPath(mod int) rlDecider {
 	return func(_ int, r *http.Request) bool {
 		h := fnv.New32a()
@@ -203,7 +220,9 @@ func rlPerPath(mod int) rlDecider {
 	}
 }
 
-// rlSmallSite 是第二个主机上的小站点: 内容和靶场完全不同, 免得两个主机上的相同路径互相干扰去重。
+// rlSmallSite is the small site on the second host: its content is completely different from the
+// practice target's, so that identical paths on the two hosts do not interfere with each other's
+// deduplication.
 func rlSmallSite(tag string, rec *rlRecorder) *httptest.Server {
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rec.add(rlNormalize(tag, r))
@@ -221,7 +240,8 @@ func rlSmallSite(tag string, rec *rlRecorder) *httptest.Server {
 
 func rlAlways() rlDecider { return func(int, *http.Request) bool { return true } }
 
-// rlServer 在靶场前面套限速夹具。decide 为 nil 表示不限速。
+// rlServer wraps the rate-limit fixture in front of the practice target. A nil decide means no rate
+// limiting.
 func rlServer(tag string, decide rlDecider, kind string, rec *rlRecorder) *httptest.Server {
 	app := testapp.New()
 	var n atomic.Int64
@@ -247,7 +267,7 @@ type rlRunResult struct {
 	Sink     *rlSink
 }
 
-// rlRun 对一组目标跑一次完整扫描 (无浏览器、无被动情报)。
+// rlRun runs one complete scan over a set of targets (no browser, no passive intelligence).
 func rlRun(t *testing.T, srvs []*httptest.Server, rec *rlRecorder, sequential bool, conc int, tune func(*config.Config)) rlRunResult {
 	t.Helper()
 	cfg := config.Default()
@@ -269,7 +289,7 @@ func rlRun(t *testing.T, srvs []*httptest.Server, rec *rlRecorder, sequential bo
 	defer cancel()
 	res, err := Run(ctx, cfg, Options{NoPassive: true, Sequential: sequential, NoRender: true}, sink)
 	if err != nil {
-		t.Fatalf("扫描失败: %v", err)
+		t.Fatalf("scan failed: %v", err)
 	}
 	norm := func(raw string) string {
 		for _, s := range srvs {
@@ -297,7 +317,7 @@ func rlRun(t *testing.T, srvs []*httptest.Server, rec *rlRecorder, sequential bo
 	return out
 }
 
-// rlNL 是换行 (排查用的转储写文件时拼接用)。
+// rlNL is the newline (used for joining when a troubleshooting dump is written to a file).
 const rlNL = "\n"
 
 func rlHash(lines []string) string {
@@ -309,17 +329,25 @@ func rlHash(lines []string) string {
 	return hex.EncodeToString(h.Sum(nil))[:16]
 }
 
-// rlIsProbe: 这一行是不是侦察阶段的探针请求 (带随机探针串或参数试探前缀)。
+// rlIsProbe: whether this line is a probe request from the reconnaissance stage (one carrying a
+// random probe string or the param discovery prefix).
 func rlIsProbe(line string) bool { return strings.Contains(line, "Pa") || strings.Contains(line, "XP") }
 
-// rlSummaryLine 是黄金文件里的一行: 场景名、请求数 (服务端实收)、日志散列、页面 / 注入点 / 发现的散列与个数。
+// rlSummaryLine is one line of the golden file: the scenario name, the request count (as actually
+// received by the server), the log hash, and the hashes and counts of the pages / injection points /
+// findings.
 //
-// log 是排序后的多重集合散列 (全部请求); crawl 是非探针请求 (抓取阶段) 按到达顺序的散列 ——
-// 侦察阶段各注入点的先后顺序在基线里本来就不确定 (点的来源是 map), 所以探针请求只比集合。
-// ordered 为假 (并行模式) 时抓取阶段的先后也不比。
+// log is the hash of the sorted multiset (all requests); crawl is the hash of the non-probe
+// requests (the crawl stage) in arrival order -- the order of the individual injection points in
+// the reconnaissance stage is already uncertain in the baseline (the points come out of a map), so
+// the probe requests are compared only as a set.
+// When ordered is false (parallel mode) the order of the crawl stage is not compared either.
 //
-// partial 为真 (两个主机的混合场景): 基线里两个主机的侦察先后相互影响, 请求集合本身就不确定 (同一棵树连跑两次也会差几个
-// 探针), 所以只比第二个主机 (内容固定的小站点) 的请求集合、抓取阶段的顺序和页面集合。
+// When partial is true (the mixed scenario with two hosts): in the baseline the reconnaissance
+// order of the two hosts influences each other, so the request set itself is uncertain (two
+// consecutive runs of the same tree differ by a few probes), and therefore only the request set of
+// the second host (the small site with fixed content), the order of the crawl stage and the page set
+// are compared.
 func rlSummaryLine(name string, r rlRunResult, ordered, partial bool) string {
 	logs := r.Log
 	if partial {
@@ -393,7 +421,7 @@ func rlScenarios() []rlScenario {
 	}
 }
 
-// rlRunAll 把所有场景各跑一遍, 返回 (场景名, 摘要行)。
+// rlRunAll runs every scenario once and returns (scenario names, summary lines).
 func rlRunAll(t *testing.T) (names, lines []string) {
 	t.Helper()
 	for _, sc := range rlScenarios() {
@@ -405,7 +433,7 @@ func rlRunAll(t *testing.T) (names, lines []string) {
 		}
 		names = append(names, sc.Name)
 		lines = append(lines, rlSummaryLine(sc.Name, r, sc.Sequential, strings.HasSuffix(sc.Name, "mixed")))
-		if dir := os.Getenv("RL_LOG_DIR"); dir != "" { // 排查用: 把规范化后的完整记录写出来
+		if dir := os.Getenv("RL_LOG_DIR"); dir != "" { // for troubleshooting: write out the complete normalised record
 			_ = os.WriteFile(dir+"/"+sc.Name+".log", []byte(strings.Join(r.Log, rlNL)+rlNL), 0o644)
 			_ = os.WriteFile(dir+"/"+sc.Name+".finds", []byte(strings.Join(r.Findings, rlNL)+rlNL), 0o644)
 		}
@@ -413,14 +441,20 @@ func rlRunAll(t *testing.T) (names, lines []string) {
 	return names, lines
 }
 
-// TestRateLimitRequestLogIdentity: 不论目标限不限速, 发出的请求序列 (方法、URL、请求头、次数) 与基线逐字相同,
-// 找到的页面、注入点、发现也逐字相同。基线记录来自 base_v10a 树 (同一份测试文件在那里跑出来的)。
+// TestRateLimitRequestLogIdentity: whether the target rate limits or not, the request sequence sent
+// (methods, URLs, request headers, counts) is word for word the same as the baseline's, and so are
+// the pages, injection points and findings that are found. The baseline record comes from the
+// base_v10a tree (produced there by this very same test file).
 //
-// 基线本身有少量不确定性 (侦察阶段各注入点的先后、个别序列确认探针是否出现, 同一棵树连跑也会不同),
-// 所以黄金文件里每个场景存的是基线连跑多次见到的全部摘要行 (去重); 这次的结果必须是其中之一。
+// The baseline itself carries a little uncertainty (the order of the individual injection points in
+// the reconnaissance stage, and whether the odd sequence-confirmation probe appears; consecutive
+// runs of the same tree differ too), so what the golden file stores for each scenario is every
+// summary line seen over several consecutive baseline runs (deduplicated); this run's result must
+// be one of them.
 //
-// RL_GOLDEN_WRITE=<文件> 时改为写出黄金记录 (只在基线树里用, 每个场景连跑 RL_GOLDEN_RUNS 次, 默认 12); 否则与
-// testdata/ratelimit_golden.txt 比对 (最多试三次, 排除偶发)。
+// With RL_GOLDEN_WRITE=<file> it writes out the golden record instead (for use in the baseline tree
+// only, running each scenario RL_GOLDEN_RUNS times in a row, 12 by default); otherwise it compares
+// against testdata/ratelimit_golden.txt (trying at most three times, to rule out a fluke).
 func TestRateLimitRequestLogIdentity(t *testing.T) {
 	if path := os.Getenv("RL_GOLDEN_WRITE"); path != "" {
 		runs := 12
@@ -442,7 +476,8 @@ func TestRateLimitRequestLogIdentity(t *testing.T) {
 				}
 			}
 		}
-		// 按场景顺序、同一场景内按字典序写出, 文件稳定。
+		// Write them out in scenario order and, within one scenario, in lexicographic order, so
+		// the file is stable.
 		var sorted []string
 		for _, n := range order {
 			var grp []string
@@ -461,7 +496,7 @@ func TestRateLimitRequestLogIdentity(t *testing.T) {
 	}
 	raw, err := os.ReadFile("testdata/ratelimit_golden.txt")
 	if err != nil {
-		t.Fatalf("读不到黄金记录: %v", err)
+		t.Fatalf("the golden record would not load: %v", err)
 	}
 	golden := map[string]bool{}
 	for _, l := range strings.Split(strings.TrimSpace(string(raw)), rlNL) {
@@ -483,6 +518,6 @@ func TestRateLimitRequestLogIdentity(t *testing.T) {
 		}
 	}
 	for n := range pending {
-		t.Errorf("场景 %s 的请求记录与基线不同 (连试三次都不在基线见过的摘要里):%c 这次: %s", n, 10, last[n])
+		t.Errorf("the request record of scenario %s differs from the baseline (three tries in a row and none was among the summaries seen in the baseline):%c this run: %s", n, 10, last[n])
 	}
 }

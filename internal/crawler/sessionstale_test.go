@@ -10,11 +10,13 @@ import (
 	"github.com/r1s1226/rscan/internal/config"
 )
 
-// 陈旧的会话令牌先到并失败, 不能让判重名额白白烧掉。
+// A stale session token that arrives first and fails must not burn the dedup slot for nothing.
 //
-// 喂入的种子 (--url-file、归档) 里常带着早已过期的 ;jsessionid=: 那条先被抓、被服务端 403 回来。
-// 之后从正确会话里链出来的有效令牌那一条如果因为"同一个页面已经见过"被挡下,
-// 私有区域整块就抓不到了 —— 比改动之前更少 (改动之前每种写法各抓一遍)。
+// The fed seeds (--url-file, the archives) often carry a ;jsessionid= that expired long ago: that
+// one is fetched first and comes back from the server as a 403. If the one with the valid token
+// that is linked out of the correct session afterwards is then blocked because "this page has
+// already been seen", the whole private area cannot be fetched -- less than before the change
+// (before the change every variant was fetched once).
 func TestStaleSessionSeedDoesNotShadowTheValidLink(t *testing.T) {
 	hl := &rcHits{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -45,15 +47,15 @@ func TestStaleSessionSeedDoesNotShadowTheValidLink(t *testing.T) {
 
 	got := strings.Join(hl.all(), " ")
 	if !strings.Contains(got, "/app/list;jsessionid=DEAD") {
-		t.Fatalf("测试前提不成立: 陈旧令牌的种子应当先被抓: %v", hl.all())
+		t.Fatalf("test precondition not met: the seed with the stale token should be fetched first: %v", hl.all())
 	}
 	if !strings.Contains(got, "/app/list;jsessionid=VALID") {
-		t.Fatalf("有效令牌的链接被陈旧令牌的那一条挡下了: %v", hl.all())
+		t.Fatalf("the link with the valid token was blocked by the one with the stale token: %v", hl.all())
 	}
 	if !strings.Contains(got, "/app/private;jsessionid=VALID") {
-		t.Errorf("私有区域应当抓得到: %v", hl.all())
+		t.Errorf("the private area should have been fetched: %v", hl.all())
 	}
-	// 失败的写法只抓一次, 不会被反复重取
+	// the failing variant is fetched only once and is not re-fetched over and over
 	n := 0
 	for _, h := range hl.all() {
 		if strings.Contains(h, "jsessionid=DEAD") {
@@ -61,12 +63,13 @@ func TestStaleSessionSeedDoesNotShadowTheValidLink(t *testing.T) {
 		}
 	}
 	if n != 1 {
-		t.Errorf("失效的那条链接只该抓 1 次, 实际 %d 次", n)
+		t.Errorf("the expired link should be fetched only once, got %d times", n)
 	}
 	_ = cw
 }
 
-// 对照: 成功的地址照旧占着名额 —— 每条链接都换新令牌的站点仍然只抓一遍 (放大被挡住)。
+// control: a URL that succeeded holds its slot as before -- a site that swaps in a new token on
+// every link is still fetched only once (the amplification is blocked).
 func TestSuccessfulTokenVariantsStillDedupe(t *testing.T) {
 	hl := &rcHits{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -83,15 +86,18 @@ func TestSuccessfulTokenVariantsStillDedupe(t *testing.T) {
 	t.Cleanup(srv.Close)
 	rcCrawl(t, []string{srv.URL + "/"}, nil)
 	if got := len(hl.all()); got > 30 {
-		t.Errorf("每条链接换新令牌的站点应当被去重挡住, 却发了 %d 个请求", got)
+		t.Errorf("a site that swaps in a new token on every link should be blocked by the dedup, yet %d requests were sent", got)
 	}
 }
 
-// 传输错误 (连接被掐断) 也要释放名额, 不只是状态码 >= 400 才释放。
+// A transport error (the connection is cut) has to release the slot as well, not only a status
+// code >= 400.
 //
-// 陈旧令牌的那一条如果落在一个会掐连接的后端上, 出错路径不释放的话, 名额白白烧掉,
-// 之后从有效会话里链出来的那一条 (这里是下一层才出现的) 就被挡在外面。
-// 这里没有同一批里的备用: 有效写法要到下一层才出现, 只有释放名额它才进得来。
+// If the one with the stale token lands on a backend that cuts connections, then without a release
+// on the error path the slot is burned for nothing, and the one linked out of the valid session
+// afterwards (here it only turns up on the next level) is shut out.
+// There is no same-batch spare here: the valid variant only turns up on the next level, and only
+// releasing the slot lets it in.
 func TestTransportErrorReleasesTheSessionKey(t *testing.T) {
 	hl := &rcHits{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -107,7 +113,7 @@ func TestTransportErrorReleasesTheSessionKey(t *testing.T) {
 		case strings.Contains(p, "jsessionid=DEAD"):
 			conn, _, err := w.(http.Hijacker).Hijack()
 			if err == nil {
-				conn.Close() // 不回任何响应: 客户端拿到的是传输错误, 不是状态码
+				conn.Close() // no response at all: what the client gets is a transport error, not a status code
 			}
 		case strings.HasPrefix(p, "/app/list"):
 			fmt.Fprint(w, `<html><body><a href="/app/private;jsessionid=VALID?x=1">p</a></body></html>`)
@@ -123,18 +129,21 @@ func TestTransportErrorReleasesTheSessionKey(t *testing.T) {
 		cfg.Retries = 0
 	})
 	if !hl.has("/app/list;jsessionid=DEAD") {
-		t.Fatalf("测试前提不成立: 陈旧写法应当先被抓: %v", hl.all())
+		t.Fatalf("test precondition not met: the stale variant should be fetched first: %v", hl.all())
 	}
 	if !hl.has("/app/list;jsessionid=VALID") || !hl.has("/app/private;jsessionid=VALID?x=1") {
-		t.Errorf("传输错误之后名额没有释放, 后一层里的有效写法被挡下了: %v", hl.all())
+		t.Errorf("the slot was not released after the transport error, the valid variant on the later level was blocked: %v", hl.all())
 	}
 }
 
-// 失败过的写法被页面再次链到时不重抓 (deadVariant 在 collect 里参与判重)。
+// A variant that has failed is not re-fetched when a page links to it again (deadVariant takes
+// part in the dedup inside collect).
 //
-// 名额是失败时释放的, 光靠 seenURL 挡不住同一条失效链接: 站点每个页面页脚都挂着一条
-// 过期的 ;jsessionid= 链接的话, 每一层都会把它当成"新名额"再抓一遍。改动之前同一个地址只抓一次。
-// (原来的测试里失效的地址只出现在种子里、没有被页面再次链到, 这一支判重没被碰到过。)
+// The slot is released on failure, and seenURL on its own cannot block the same expired link: if
+// every page of a site carries an expired ;jsessionid= link in its footer, every level would take
+// it for a "new slot" and fetch it again. Before the change the same URL was fetched only once.
+// (In the original test the expired URL only appeared in the seeds and was never linked to again
+// by a page, so this dedup branch had never been touched.)
 func TestRelinkedDeadVariantIsNotRefetched(t *testing.T) {
 	hl := &rcHits{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -143,7 +152,7 @@ func TestRelinkedDeadVariantIsNotRefetched(t *testing.T) {
 		p := r.URL.Path
 		switch {
 		case p == "/":
-			// 页面里再次链到那条失效的写法, 同时给出有效写法
+			// the page links to that expired variant again and gives the valid variant at the same time
 			fmt.Fprint(w, `<html><body><a href="/app/list;jsessionid=DEAD">d</a><a href="/app/list;jsessionid=VALID">v</a></body></html>`)
 		case strings.Contains(p, "jsessionid=DEAD"):
 			w.WriteHeader(http.StatusNotFound)
@@ -166,36 +175,39 @@ func TestRelinkedDeadVariantIsNotRefetched(t *testing.T) {
 		}
 	}
 	if n != 1 {
-		t.Errorf("失效的写法被页面再次链到, 也只该抓 1 次, 实际 %d 次: %v", n, hl.all())
+		t.Errorf("the expired variant should be fetched only once even when a page links to it again, got %d times: %v", n, hl.all())
 	}
 	if !hl.has("/app/private;jsessionid=VALID?x=1") {
-		t.Errorf("有效写法应当照常抓到私有区域: %v", hl.all())
+		t.Errorf("the valid variant should reach the private area as usual: %v", hl.all())
 	}
 }
 
-// deadVariant 有硬上限 (maxDeadVariants): 满了之后不再记、也不再释放名额, 退回先到先得。
+// deadVariant has a hard cap (maxDeadVariants): once it is full nothing more is recorded and no
+// slot is released any more, falling back to first come first served.
 //
-// 整站的会话令牌都是坏的时, 每个失败的地址都往里记一条; 不设上限它就随失败数无界增长。
-// 第 maxDeadVariants+1 个失败者照旧占着名额 (行为和改动之前一样), 只是不再被记下来。
+// When the session tokens of a whole site are broken, every failing URL records one entry in it;
+// without a cap it would grow without bound along with the number of failures.
+// Failure number maxDeadVariants+1 holds its slot as before (the behaviour is the same as before
+// the change), it is simply no longer recorded.
 func TestDeadVariantRecordIsCapped(t *testing.T) {
 	c := rcBare(t)
 	var last string
-	for i := 0; i <= maxDeadVariants; i++ { // 比上限多一个
+	for i := 0; i <= maxDeadVariants; i++ { // one more than the cap
 		last = fmt.Sprintf("http://a.example.com/p%d;jsessionid=T%d", i, i)
-		c.seenURL[sessionKey(last)] = true // 相当于 collect 已经放行了它
+		c.seenURL[sessionKey(last)] = true // as if collect had already let it through
 		c.releaseSessionKey(last)
 	}
 	if got := len(c.deadVariant); got != maxDeadVariants {
-		t.Errorf("deadVariant 记了 %d 条, 上限 %d", got, maxDeadVariants)
+		t.Errorf("deadVariant recorded %d entries, cap %d", got, maxDeadVariants)
 	}
 	if c.deadVariant[last] {
-		t.Error("超出上限的失败写法不该再被记下")
+		t.Error("a failing variant beyond the cap should no longer be recorded")
 	}
 	if !c.seenURL[sessionKey(last)] {
-		t.Error("超出上限之后不再释放名额: 第 maxDeadVariants+1 个失败者应当仍占着 (先到先得)")
+		t.Error("no slot is released beyond the cap: failure number maxDeadVariants+1 should still be holding it (first come first served)")
 	}
-	// 上限之内的照旧释放
+	// the ones within the cap are released as before
 	if c.seenURL[sessionKey("http://a.example.com/p0;jsessionid=T0")] {
-		t.Error("上限之内的失败写法应当已经释放名额")
+		t.Error("a failing variant within the cap should already have released its slot")
 	}
 }

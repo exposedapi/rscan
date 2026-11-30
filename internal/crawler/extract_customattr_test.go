@@ -9,17 +9,23 @@ import (
 	"testing"
 )
 
-// 不带 data- 前缀的自定义地址属性。
+// Custom URL attributes without the data- prefix.
 //
-// 实测某门户首页: div@requesturl 挂在 49 个广告位上 (一个端点签名 ads.example.com/q?app=…), iframe/script@_src 是
-// g.example.com/r?…、/jr?…, body@aria-url 是无障碍版页面 (另有 58 个 @_url 是 .js 静态数据源, 一个 logourl 指向 .jpg)。
-// 前缀规则 data-*-url 只管 data- 开头的名字, 这批一个都没读到。
-// 这一档是改动之前没有的一类请求, 所以闸比 data-* 那一档只严不松:
-// 名字过允许名单 + 动作 / 资源词黑名单, 取值不是静态文件, 媒体标签排除, 和 data-* 共用 dataURLExtraCap 名额。
+// Measured on one portal's home page: div@requesturl hung on 49 ad slots (one endpoint signature,
+// ads.example.com/q?app=...), iframe/script@_src were g.example.com/r?..., /jr?..., and body@aria-url was
+// the accessible version of the page (there were also 58 @_url pointing at .js static data sources, and
+// one logourl pointing at a .jpg).
+// The prefix rule data-*-url only covers names beginning with data-, so not one of this batch was read.
+// This tier is a class of request that did not exist before the change, so its gate is only stricter
+// than the data-* tier, never looser:
+// the name passes the allow-list plus the action / resource word blacklist, the value is not a static
+// file, media tags are excluded, and it shares the dataURLExtraCap slots with data-*.
 //
-// 复审之后的收紧: 该门户的 requesturl 不再读 —— request 这个词在别的站点上常常是动作端点 (/cart/clear、/user/follow/9),
-// 名字闸里不能有它; 光秃秃的 url= / uri= 也不收。下面用 ajaxurl / lazy-src / aria-url 这些只读词代表"合法写法",
-// TestCustomURLAttributeRequestStemAndBareURLRejected 单独守住被拿掉的两样。
+// The tightening after review: that portal's requesturl is no longer read -- the word request is often an
+// action endpoint on other sites (/cart/clear, /user/follow/9), so the name gate must not contain it; a
+// bare url= / uri= is not taken either. Below, the read-only words ajaxurl / lazy-src / aria-url stand
+// for "a legitimate form", and TestCustomURLAttributeRequestStemAndBareURLRejected guards the two that
+// were taken away on its own.
 
 func TestCustomURLAttributeWithoutDataPrefix(t *testing.T) {
 	body := `<html><body aria-url="/a11y/index_a11y.html">
@@ -34,12 +40,14 @@ func TestCustomURLAttributeWithoutDataPrefix(t *testing.T) {
 		"https://ex.com/ads/jr?site=1", "https://ex.com/ads/mixedcase?k=1",
 	} {
 		if !hasLink(links, want) {
-			t.Errorf("缺少 %s, Links=%v", want, links)
+			t.Errorf("missing %s, Links=%v", want, links)
 		}
 	}
 }
 
-// 不该收的: 名字自己说了是动作 / 资源, 或者不认识的名字; 框架属性; 标准属性; 取值是静态文件 / 模板 / 不像路径; 媒体标签。
+// The ones that must not be taken: the name itself says action / resource, or the name is not
+// recognised; framework attributes; standard attributes; a value that is a static file / a template /
+// not path-like; media tags.
 func TestCustomURLAttributeRejects(t *testing.T) {
 	body := `<html><body>
 <div deleteurl="/r/delete-it?x=1"></div>
@@ -62,12 +70,13 @@ func TestCustomURLAttributeRejects(t *testing.T) {
 <div onclickurl="/r/onclickurl?x=1" manifesturl_="/r/trailing-underscore?x=1"></div>
 </body></html>`
 	for _, l := range linksOf(t, "https://ex.com/", body) {
-		t.Errorf("不该收却收了: %s", l)
+		t.Errorf("should not have been accepted but was: %s", l)
 	}
 }
 
-// 与允许名单同口径: 去掉后缀之后的名字里每个词都得认得, 一个陌生词整条跳过。
-// 对照: 认得的词 (lazy / ajax / search …) 和空名字 (_src) 照收。
+// Same rule as the allow-list: once the suffix is taken off, every word in the name has to be
+// recognised, and one unfamiliar word makes the whole thing skipped.
+// control: a recognised word (lazy / ajax / search ...) and an empty name (_src) are taken.
 func TestCustomURLAttributeNameGate(t *testing.T) {
 	cases := []struct {
 		name string
@@ -75,23 +84,24 @@ func TestCustomURLAttributeNameGate(t *testing.T) {
 	}{
 		{"ajaxurl", true}, {"ajaxUrl", true}, {"_src", true}, {"_url", true}, {"-src", true}, {"aria-url", true},
 		{"lazy-src", true}, {"lazy_src", true}, {"ajax-url", true}, {"search_url", true}, {"ga4-search-url", true},
-		{"feedurl", true}, {"newsfeedurl", false}, // 去掉后缀剩下的是一个整词, 且在允许名单里才收: newsfeed 不是名单里的词
+		{"feedurl", true}, {"newsfeedurl", false}, // what is left after the suffix is taken off is one whole word, and it is taken only if it is in the allow-list: newsfeed is not a word in the list
 		{"deleteurl", false}, {"logouturl", false}, {"logourl", false}, {"refundurl", false}, {"buyurl", false},
 		{"poweroffurl", false}, {"order-url", false}, {"pay_url", false}, {"unknown-url", false}, {"img_src", false},
 		{"data-search-url", false}, {"data-src", false}, {"src", false}, {"href", false}, {"action", false}, {"poster", false},
 		{"onload", false}, {"id", false}, {"class", false}, {"style", false}, {"", false},
-		// 复审收紧: request 词干和光秃秃的 url / uri 不收
+		// tightened after review: the request stem and a bare url / uri are not taken
 		{"requesturl", false}, {"requestUrl", false}, {"request-url", false}, {"request_url", false}, {"url", false}, {"uri", false},
 		{"URL", false}, {"Uri", false},
 	}
 	for _, c := range cases {
 		if got := customURLAttr(c.name); got != c.want {
-			t.Errorf("customURLAttr(%q) = %v, 期望 %v", c.name, got, c.want)
+			t.Errorf("customURLAttr(%q) = %v, want %v", c.name, got, c.want)
 		}
 	}
 }
 
-// 名额: 自定义属性和 data-* 共用 dataURLExtraCap 个新端点, 没有新的每页上限。
+// Slots: the custom attributes share the dataURLExtraCap new endpoints with data-*, and there is no new
+// per-page cap.
 func TestCustomURLAttributeSharesTheExtraCap(t *testing.T) {
 	var b strings.Builder
 	b.WriteString("<html><body>")
@@ -100,10 +110,10 @@ func TestCustomURLAttributeSharesTheExtraCap(t *testing.T) {
 	}
 	b.WriteString("</body></html>")
 	if n := len(linksOf(t, "https://ex.com/", b.String())); n != dataURLExtraCap {
-		t.Errorf("20 个不同端点的自定义属性应当只收 %d 条 (共用名额), 实际 %d", dataURLExtraCap, n)
+		t.Errorf("custom attributes for 20 different endpoints should take only %d (shared slots), got %d", dataURLExtraCap, n)
 	}
 
-	// 同一个端点的 20 个实例 (广告位): 只算 1 个新端点
+	// 20 instances of the same endpoint (ad slots): counts as only 1 new endpoint
 	b.Reset()
 	b.WriteString("<html><body>")
 	for i := 0; i < 20; i++ {
@@ -111,16 +121,17 @@ func TestCustomURLAttributeSharesTheExtraCap(t *testing.T) {
 	}
 	b.WriteString("</body></html>")
 	if links := linksOf(t, "https://ex.com/", b.String()); len(links) != 1 {
-		t.Errorf("同一端点的 20 个实例应当只收 1 条, 实际 %d: %v", len(links), links)
+		t.Errorf("20 instances of the same endpoint should take only 1, got %d: %v", len(links), links)
 	}
 }
 
-// data-* 先用名额: 自定义属性排在文档前面也不能把原来能入账的 data-* 地址挤出去 (不能负优化);
-// 自定义属性只补剩下的名额。
+// data-* takes the slots first: a custom attribute coming earlier in the document still must not squeeze
+// out a data-* URL that used to be booked in (no negative optimisation);
+// the custom attributes only top up the slots that are left.
 func TestCustomURLAttributeNeverDisplacesDataAttrs(t *testing.T) {
 	var b strings.Builder
 	b.WriteString("<html><body>")
-	for i := 0; i < 20; i++ { // 文档里排在前面
+	for i := 0; i < 20; i++ { // earlier in the document
 		fmt.Fprintf(&b, `<div ajaxurl="/ad/c%s?p=1"></div>`, daName(i))
 	}
 	for i := 0; i < 5; i++ {
@@ -130,14 +141,15 @@ func TestCustomURLAttributeNeverDisplacesDataAttrs(t *testing.T) {
 	links := linksOf(t, "https://ex.com/", b.String())
 	for i := 0; i < 5; i++ {
 		if want := "https://ex.com/dat/d" + daName(i) + "?p=1"; !hasLink(links, want) {
-			t.Errorf("data-* 地址 %s 被自定义属性挤掉了", want)
+			t.Errorf("data-* URL %s was squeezed out by a custom attribute", want)
 		}
 	}
 	if len(links) != dataURLExtraCap {
-		t.Errorf("总数应当恰好用满名额 %d, 实际 %d", dataURLExtraCap, len(links))
+		t.Errorf("the total should use exactly the %d slots, got %d", dataURLExtraCap, len(links))
 	}
 
-	// 8 个 data-* 把名额用满: 自定义属性一条也进不来, 结果和没有自定义属性时完全一样
+	// 8 data-* use the slots up: not one custom attribute gets in, and the result is exactly the same as
+	// when there is no custom attribute
 	b.Reset()
 	b.WriteString("<html><body>")
 	for i := 0; i < dataURLExtraCap; i++ {
@@ -146,38 +158,42 @@ func TestCustomURLAttributeNeverDisplacesDataAttrs(t *testing.T) {
 	with := b.String() + `<div ajaxurl="/ad/never?p=1"></div></body></html>`
 	without := b.String() + `</body></html>`
 	if a, c := linksOf(t, "https://ex.com/", with), linksOf(t, "https://ex.com/", without); strings.Join(a, " ") != strings.Join(c, " ") {
-		t.Errorf("名额已被 data-* 用满时自定义属性不该改变结果:\n有: %v\n无: %v", a, c)
+		t.Errorf("when data-* has already used the slots up a custom attribute must not change the result:\nwith: %v\nwithout: %v", a, c)
 	}
 }
 
-// 自定义属性的取值也要过 collect 同一套闸 (作用域、IsDangerous): 这里只验证提取层不绕过 inertAssetPath 之类的现有过滤,
-// 页面上别处已经有的地址不重复登记。
+// A custom attribute's value also has to pass the same set of gates as collect (scope, IsDangerous):
+// this only verifies that the extraction layer does not bypass existing filters such as inertAssetPath,
+// and that a URL already present elsewhere on the page is not registered again.
 func TestCustomURLAttributeDedupesAgainstPageLinks(t *testing.T) {
 	body := `<html><body><a href="/ads/q?app=1">x</a><div ajaxurl="/ads/q?app=2"></div><div ajaxurl="/ads/other?app=1"></div></body></html>`
 	links := linksOf(t, "https://ex.com/", body)
 	if len(links) != 2 || !hasLink(links, "https://ex.com/ads/q?app=1") || !hasLink(links, "https://ex.com/ads/other?app=1") {
-		t.Errorf("同端点 (参数值不同) 不占名额也不重复登记, 期望 /ads/q?app=1 与 /ads/other?app=1, 实际 %v", links)
+		t.Errorf("the same endpoint (different parameter value) takes no slot and is not registered again, want /ads/q?app=1 and /ads/other?app=1, got %v", links)
 	}
 }
 
-// 次闸自己拦得住: 假设主闸 (允许名单) 什么都放行, 动作 / 资源类的名字也要被 skippedDataName 挡掉。
-// 主闸本来就挡得住这些 (名单里没有这些词), 所以这条只证明两道闸互相独立。
+// The secondary gate blocks on its own: assuming the primary gate (the allow-list) lets everything
+// through, an action / resource name still has to be blocked by skippedDataName.
+// The primary gate blocks these anyway (the list does not have these words), so this one only proves
+// that the two gates are independent of each other.
 func TestCustomURLAttributeSecondGateStandsAlone(t *testing.T) {
 	permissive := func(string) bool { return true }
 	for _, n := range []string{"deleteurl", "logouturl", "logourl", "remove_url", "log-out-url", "sign_out_url", "cancel-url", "imageurl", "cdn_url"} {
 		if customURLAttrWith(n, permissive) {
-			t.Errorf("次闸应当挡住 %s", n)
+			t.Errorf("the secondary gate should block %s", n)
 		}
 	}
 	for _, n := range []string{"requesturl", "_src", "aria-url", "foo-url", "unknown_src"} {
 		if !customURLAttrWith(n, permissive) {
-			t.Errorf("主闸放行时 %s 应当通过次闸", n)
+			t.Errorf("when the primary gate lets it through, %s should pass the secondary gate", n)
 		}
 	}
 }
 
-// 抓取层: 自定义属性里的端点真的被请求 (一条 GET), 名字或取值说是动作 / 危险的一个请求也不发。
-// 取值走的是 collect 同一套闸 (config.IsDangerous 不放松)。
+// The crawl layer: an endpoint inside a custom attribute really is requested (one GET), and where the
+// name or the value says action / dangerous not one request is sent.
+// The value goes through the same set of gates as collect (config.IsDangerous is not relaxed).
 func TestCustomURLAttributeIsFetchedButGuardsHold(t *testing.T) {
 	var mu sync.Mutex
 	var paths []string
@@ -206,34 +222,38 @@ func TestCustomURLAttributeIsFetchedButGuardsHold(t *testing.T) {
 	got := strings.Join(paths, " ")
 	for _, want := range []string{"/ads/q", "/lazy/f"} {
 		if !strings.Contains(got, want) {
-			t.Errorf("应当请求 %s, 实际 %s", want, got)
+			t.Errorf("should request %s, got %s", want, got)
 		}
 	}
 	for _, bad := range []string{"delete", "/safe/", "news.js"} {
 		if strings.Contains(got, bad) {
-			t.Errorf("不该请求含 %q 的地址: %s", bad, got)
+			t.Errorf("must not request a URL containing %q: %s", bad, got)
 		}
 	}
 }
 
-// 额外允许词 (customStemAllow) 本身不能是动作 / 资源类的词, 也不能和主允许名单的词重复登记 (否则等于悄悄放开了 data-*-url 那一档)。
+// An extra allowed word (customStemAllow) must not itself be an action / resource word, and must not be
+// registered a second time alongside a word in the main allow-list (that would quietly open up the
+// data-*-url tier).
 func TestCustomStemAllowIsClean(t *testing.T) {
 	for w := range customStemAllow {
 		if skippedDataName("data-" + w) {
-			t.Errorf("额外允许词 %q 被动作 / 资源类词表挡着, 不该放进来", w)
+			t.Errorf("extra allowed word %q is blocked by the action / resource word list and should not be let in", w)
 		}
 		if dataURLNameAllow[w] {
-			t.Errorf("额外允许词 %q 已经在 dataURLNameAllow 里了, 不必重复", w)
+			t.Errorf("extra allowed word %q is already in dataURLNameAllow, no need to repeat it", w)
 		}
-		// 不能因为多放了词就放开 data-*-url 那一档: data-request-url / data-aria-url 仍然不收
+		// adding a word must not open up the data-*-url tier: data-request-url / data-aria-url are still not taken
 		if dataURLExtraAttr("data-" + w + "-url") {
-			t.Errorf("data-%s-url 不该被 data-* 那一档收下", w)
+			t.Errorf("data-%s-url should not be taken by the data-* tier", w)
 		}
 	}
 }
 
-// 复审证明过的两处过宽: request 词干 (requesturl / request-url 在别的站点上是动作端点) 和光秃秃的 url= / uri= (没有名字可挑)。
-// 提取层一个都不收; 对照: 带只读词的写法 (ajaxurl / lazy-src / aria-url) 和带下划线的空词干 (_src / _url) 照收。
+// The two places the review proved too wide: the request stem (requesturl / request-url is an action
+// endpoint on other sites) and a bare url= / uri= (there is no name to pick).
+// The extraction layer takes neither; control: the forms carrying a read-only word (ajaxurl / lazy-src /
+// aria-url) and the empty stem with an underscore (_src / _url) are taken.
 func TestCustomURLAttributeRequestStemAndBareURLRejected(t *testing.T) {
 	body := `<html><body>
 <div requesturl="/cart/clear?x=1"></div>
@@ -244,17 +264,18 @@ func TestCustomURLAttributeRequestStemAndBareURLRejected(t *testing.T) {
 <div URL="/rpc/restartServer3?x=1"></div>
 </body></html>`
 	for _, l := range linksOf(t, "https://ex.com/", body) {
-		t.Errorf("不该收却收了: %s", l)
+		t.Errorf("should not have been accepted but was: %s", l)
 	}
 	ok := linksOf(t, "https://ex.com/", `<html><body><div ajaxurl="/ok/a?x=1"></div><div lazy-src="/ok/b?x=1"></div><div _src="/ok/c?x=1"></div></body></html>`)
 	for _, want := range []string{"https://ex.com/ok/a?x=1", "https://ex.com/ok/b?x=1", "https://ex.com/ok/c?x=1"} {
 		if !hasLink(ok, want) {
-			t.Errorf("对照: 合法写法 %s 应当照收, Links=%v", want, ok)
+			t.Errorf("control: the legitimate form %s should be taken, Links=%v", want, ok)
 		}
 	}
 }
 
-// 抓取层: 三种被拿掉的写法一个请求都不发 (GET /cart/clear 之类)。
+// The crawl layer: the three forms that were taken away send not one request (the likes of GET
+// /cart/clear).
 func TestCustomURLAttributeRequestStemSendsNoRequest(t *testing.T) {
 	var mu sync.Mutex
 	var paths []string
@@ -281,10 +302,10 @@ func TestCustomURLAttributeRequestStemSendsNoRequest(t *testing.T) {
 	got := strings.Join(paths, " ")
 	for _, bad := range []string{"/cart/clear", "/user/follow", "/rpc/restartServer"} {
 		if strings.Contains(got, bad) {
-			t.Errorf("不该请求 %s: %s", bad, got)
+			t.Errorf("must not request %s: %s", bad, got)
 		}
 	}
 	if !strings.Contains(got, "/ok/ajax") {
-		t.Errorf("对照: ajaxurl 应当照常请求, 实际 %s", got)
+		t.Errorf("control: ajaxurl should be requested as usual, got %s", got)
 	}
 }

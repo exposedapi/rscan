@@ -5,24 +5,27 @@ import (
 	"testing"
 )
 
-// 注入脚本里不能出现裸的换行字符串字面量。
+// There must be no bare newline string literal in the injected scripts.
 //
-// 这条守卫是拿一次静默归零换来的。
+// This guard was bought with one silent drop to zero.
 //
-// 钩子和状态采集脚本都放在 Go 的反引号原始字符串里, 所以 JS 的 \n 转义
-// 写起来很容易出事: 编辑时被某一层工具吞掉反斜杠, 就会变成
+// The hook and the state-collection scripts both sit inside Go raw strings in backticks, which
+// makes JS \n escapes very easy to get wrong: let one layer of tooling swallow the backslash
+// while editing and it turns into
 //
 //	"...".split("
 //	")
 //
-// 也就是一个跨行的、没闭合的字符串字面量。浏览器抛 SyntaxError,
-// 整段采集脚本一行都不执行 —— 而扫描器把 Visit 的错误当成"这页没东西",
-// 于是每一个页面都"干干净净"。实测后果: 一次真实扫描从三百多条掉到零条,
-// 全程没有一句报错。
+// that is, a string literal that spans two lines and is never closed. The browser throws a
+// SyntaxError and not one line of the whole collection script executes -- and the scanner takes
+// an error from Visit to mean "nothing on this page", so every single page comes out
+// "spotlessly clean". The measured consequence: one real scan went from over three hundred
+// findings to zero, without a single error message anywhere along the way.
 //
-// 所以这类字符串一律用 String.fromCharCode(10), 不依赖任何一层的转义。
+// So strings of this kind always use String.fromCharCode(10), which depends on no layer's
+// escaping at all.
 func TestInjectedJSHasNoRawNewlineInStringLiteral(t *testing.T) {
-	// 四段注入脚本全都要查 —— 它们都在反引号原始字符串里, 风险一样。
+	// All four injected scripts have to be checked -- they are all inside raw strings in backticks, so the risk is the same.
 	for name, src := range map[string]string{
 		"hookJS":         hookJS,
 		"pageStateJS":    pageStateJS,
@@ -30,8 +33,9 @@ func TestInjectedJSHasNoRawNewlineInStringLiteral(t *testing.T) {
 		"extractLinksJS": extractLinksJS,
 	} {
 		for i, line := range strings.Split(src, "\n") {
-			// 数一行里有多少个没被转义的双引号。奇数就说明这行里
-			// 有一个字符串literal 跨到了下一行 —— JS 里那是语法错误。
+			// Count how many unescaped double quotes there are in one line. An odd number means
+			// a string literal on this line spans into the next one -- and in JS that is a
+			// syntax error.
 			n := 0
 			for j := 0; j < len(line); j++ {
 				if line[j] != '"' {
@@ -43,39 +47,42 @@ func TestInjectedJSHasNoRawNewlineInStringLiteral(t *testing.T) {
 				n++
 			}
 			if n%2 != 0 {
-				t.Errorf("%s 第 %d 行有奇数个双引号, 字符串跨行了:\n  %s",
+				t.Errorf("%s line %d has an odd number of double quotes, a string spans lines:\n  %s",
 					name, i+1, strings.TrimSpace(line))
 			}
 		}
 	}
 }
 
-// 采集脚本必须返回一个对象字面量, 而且带上我们依赖的那几个字段。
+// The collection script must return an object literal, and it must carry the few fields we
+// depend on.
 //
-// 字段名对不上时不会报错, 只会让对应的能力悄悄失效 —— 跟上面那条一样,
-// 表现是"什么都没发现", 而不是"出错了"。
+// When a field name does not match, nothing is reported as an error, it just makes the
+// corresponding capability fail silently -- the same as the item above, the symptom is "nothing
+// was found", not "something went wrong".
 func TestStateJSReturnsExpectedFields(t *testing.T) {
 	for _, field := range []string{
 		"polluted:", "pollutedBy:", "hits:", "libs:",
 	} {
 		if !strings.Contains(pageStateJS, field) {
-			t.Errorf("采集脚本里没有 %s 字段, 对应能力会静默失效", field)
+			t.Errorf("the collection script has no %s field, the corresponding capability will fail silently", field)
 		}
 	}
 }
 
-// 钩子里的原型链污染陷阱必须把值真的存下来。
+// The prototype-chain pollution trap in the hook must really store the value.
 //
-// setter 只记录不存值的话, ({})["__rscanPP__"] !== undefined 永远为假,
-// 污染反而测不出来 —— 加了个"增强"却把原有能力弄没了。
+// If the setter only records and does not store, ({})["__rscanPP__"] !== undefined is always
+// false and the pollution cannot be detected at all -- an "improvement" that was added and did
+// away with an existing capability.
 func TestPollutionTrapStoresTheValue(t *testing.T) {
 	if !strings.Contains(hookJS, "__rscanPPStack") {
-		t.Fatal("钩子里没有污染调用栈的陷阱")
+		t.Fatal("the hook has no trap for the pollution call stack")
 	}
-	// 陷阱的 setter 必须在记录之后把值定义成自有属性
+	// The trap's setter must define the value as an own property after recording it
 	i := strings.Index(hookJS, "__rscanPPStack")
 	tail := hookJS[i:]
 	if !strings.Contains(tail, "Object.defineProperty(this, PPMARK") {
-		t.Error("陷阱的 setter 没有把值存下来, 污染会测不出来")
+		t.Error("the trap's setter does not store the value, the pollution will not be detectable")
 	}
 }

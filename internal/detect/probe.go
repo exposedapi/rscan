@@ -9,40 +9,45 @@ import (
 	"github.com/r1s1226/rscan/internal/model"
 )
 
-// specials 是决定 payload 可行性的关键字符集。
-// 顺序固定, 探针的定界符按下标一一对应。
+// specials is the set of key characters that decides whether a payload is viable.
+// The order is fixed, and the probe's delimiters correspond to the indices one by one.
 var specials = []byte{
 	'<', '>', '"', '\'', '`', '/', 0x5c, '(', ')', '{', '}', ';', '=', ':', '-', '+', '&',
 	'$', '*', ' ', ',',
 }
 
-// SpecialChars 返回被探测的字符集副本。
+// SpecialChars returns a copy of the character set that is probed.
 func SpecialChars() []byte { return append([]byte(nil), specials...) }
 
-// Probe 是一次"字符存活探测"。
+// Probe is one "character survival probe".
 //
-// 思路: 直接把一堆特殊字符拼在一起发过去, 回来只能看到一个整体结果,
-// 分不清到底是哪个字符被过滤了。所以这里在每个字符前后各插一个唯一定界符,
-// 回显时按定界符切片, 就能逐个字符判断它是原样保留、被实体编码, 还是被直接删掉。
-// 一个请求同时拿到两份关键信息: 反射上下文, 以及每个字符的命运。
+// The idea: send a pile of special characters concatenated together and all that comes back is
+// one overall result, with no way to tell which character was filtered.
+// So a unique delimiter is inserted before and after each character here, and when it is
+// reflected the slices are cut by the delimiters, which makes it possible to judge, character
+// by character, whether it was kept verbatim, entity-encoded, or simply deleted.
+// One request gets two pieces of key information at once: the reflection context, and the fate
+// of each character.
 type Probe struct {
-	Base    string   // 随机基串
-	Markers []string // len(chars)+1 个定界符
-	Value   string   // 实际注入的探针字符串
-	chars   []byte   // 这一支探针负责测哪些字符
+	Base    string   // the random base string
+	Markers []string // len(chars)+1 delimiters
+	Value   string   // the probe string actually injected
+	chars   []byte   // which characters this one probe is responsible for testing
 }
 
-// Chars 返回这支探针测的字符集。
+// Chars returns the character set this probe tests.
 func (p *Probe) Chars() []byte { return append([]byte(nil), p.chars...) }
 
-// NewProbe 生成一个全新的探针。基串随机, 保证不同注入点之间互不干扰。
+// NewProbe generates a brand-new probe. The base string is random, which guarantees that
+// different injection points do not interfere with each other.
 func NewProbe() *Probe { return NewProbeFor(specials) }
 
-// NewProbeFor 生成一支只测指定字符的探针。
+// NewProbeFor generates a probe that tests only the specified characters.
 //
-// 全量探针有两百多个字符。真实站点上参数常有长度限制, 探针被截断之后
-// 后半截的字符就问不出结论了。这时改用只含关键字符的短探针重测一次,
-// 就能在同样的长度限制下把该问的问清楚。
+// The full probe has more than two hundred characters. On real sites parameters often have a
+// length limit, and once the probe is truncated no conclusion can be drawn about the characters
+// in the second half. Switching to a short probe containing only the key characters and
+// retesting once then gets what needs asking asked clearly under the same length limit.
 func NewProbeFor(chars []byte) *Probe {
 	base := randToken(6)
 	p := &Probe{Base: base, chars: append([]byte(nil), chars...)}
@@ -59,45 +64,54 @@ func NewProbeFor(chars []byte) *Probe {
 	return p
 }
 
-// Canary 返回可用于定位的首个定界符。它只含小写字母数字,
-// 不会被任何编码器改写, 所以"找不到它"就等于"这个参数没有反射"。
+// Canary returns the first delimiter, which can be used for locating. It contains only
+// lowercase letters and digits, so no encoder will rewrite it, and therefore "it cannot be
+// found" is equivalent to "this parameter has no reflection".
 func (p *Probe) Canary() string { return p.Markers[0] }
 
-// Survival 描述探针在响应中一处落点的完整分析结果。
+// Survival describes the complete analysis of one reflection site of the probe in the response.
 type Survival struct {
 	Offset   int
 	Context  model.Context
 	TagName  string
 	AttrName string
-	Quote    byte // 所处属性的引号类型, 决定逃逸时该用哪种引号闭合
+	Quote    byte // the quote type of the attribute it sits in, which decides which quote to close with when escaping
 	Snippet  string
 
-	Kept     map[byte]bool   // 原样活下来的字符
-	Raw      map[byte]string // 每个字符实际回显成了什么, 如 < -> &lt;
-	Complete bool            // 所有定界符都找到了, 结果可信
+	Kept     map[byte]bool   // the characters that survived verbatim
+	Raw      map[byte]string // what each character was actually reflected as, e.g. < -> &lt;
+	Complete bool            // all the delimiters were found, so the result is trustworthy
 
-	// SeqRaw 记录每个被问过的序列实际回显成了什么。
+	// SeqRaw records what each sequence that was asked about was actually reflected as.
 	//
-	// 只记"活没活"是不够的。同一个 </script, 实测三家给出三种写法:
-	// 某门户的社区站转成 &lt;/script, 它搜索站的 sm 参数转成 </script,
-	// 同站的 dtm_source 转成 <\/script。这三者背后是三套不同的处理逻辑,
-	// 对着手工找绕过的人来说, 知道"被改成什么"比知道"没打通"有用得多。
+	// Recording only "did it survive" is not enough. For one and the same </script, three sites
+	// gave three different forms in practice: a portal's community site turns it into
+	// &lt;/script, the sm parameter of its search site turns it into </script, and the
+	// dtm_source of the same site turns it into <\/script. Behind those three are three
+	// different pieces of handling logic, and for someone looking for a bypass by hand, knowing
+	// "what it was changed into" is far more useful than knowing "it did not go through".
 	SeqRaw map[string]string
 
-	// Seqs 记录多字符序列的存活情况, 键是序列本身。
+	// Seqs records whether multi-character sequences survived, keyed by the sequence itself.
 	//
-	// 单独一份是因为字符探针问不出这件事: 它在每个字符之间插了定界符,
-	// 那几个字符从来没有相邻出现过, 而防护完全可以只盯着相邻的那一串。
-	// 没问过的序列不在表里, 这时按"允许"处理, 判定维持原样。
+	// It is a separate record because the character probe cannot ask this question: it inserted
+	// a delimiter between every character, so those characters never occurred adjacent to each
+	// other, while the protection is perfectly free to watch only the adjacent run.
+	// A sequence that was not asked about is not in the table, and in that case it is handled
+	// as "allowed", leaving the verdict as it was.
 	Seqs map[string]bool
 }
 
-// AllowsSeq 判断某个多字符序列能否原样穿过。
+// AllowsSeq decides whether a given multi-character sequence can pass through verbatim.
 //
-// 没问过就返回 true: 这里的语气和 Allows 相反, 是刻意的。
-// Allows 面对"没问出结论"的字符返回 false (保守, 不凭空 claim 可利用);
-// 而序列默认是不问的, 如果一律返回 false, 所有依赖序列的判定会被连坐掉,
-// 那不是保守, 是把一整类真漏洞判没了。问过才作数。
+// It returns true when the question was never asked: the stance here is the opposite of Allows,
+// and that is deliberate.
+// Allows returns false for a character where "no conclusion was reached" (conservative, no
+// claiming exploitability out of thin air);
+// sequences, however, are not asked about by default, and if false were returned across the
+// board every verdict that depends on a sequence would be dragged down with it, which is not
+// conservative, it is judging a whole class of real vulnerabilities out of existence. Only what
+// was asked counts.
 func (s *Survival) AllowsSeq(seq string) bool {
 	if s.Seqs == nil {
 		return true
@@ -109,7 +123,8 @@ func (s *Survival) AllowsSeq(seq string) bool {
 	return v
 }
 
-// NoteSeq 记下一次序列探测的结果, got 是它实际回显成的样子。
+// NoteSeq records the result of one sequence probe, where got is the form it was actually
+// reflected as.
 func (s *Survival) NoteSeq(seq string, kept bool, got string) {
 	if s.Seqs == nil {
 		s.Seqs = map[string]bool{}
@@ -124,12 +139,14 @@ func (s *Survival) NoteSeq(seq string, kept bool, got string) {
 	if len(got) > 60 {
 		got = got[:60]
 	}
-	s.SeqRaw[seq] = strings.Clone(got) // got 多半是响应正文的子串, 复制后才不会钉住整页
+	s.SeqRaw[seq] = strings.Clone(got) // got is most likely a substring of the response body, and only after copying does it stop pinning the whole page
 }
 
-// BlockedSeqs 返回被拦下的序列及其实际写法, 供报告说明防护现状。
+// BlockedSeqs returns the sequences that were blocked along with their actual form, for the
+// report to explain the state of the protection.
 //
-// 顺序固定, 保证同一次结论每次输出一致。
+// The order is fixed, which guarantees that one and the same conclusion is printed identically
+// every time.
 func (s *Survival) BlockedSeqs() []string {
 	if len(s.SeqRaw) == 0 {
 		return nil
@@ -143,14 +160,15 @@ func (s *Survival) BlockedSeqs() []string {
 	for _, k := range keys {
 		got := s.SeqRaw[k]
 		if got == "" {
-			got = "(删除)"
+			got = "(deleted)"
 		}
 		out = append(out, k+" -> "+got)
 	}
 	return out
 }
 
-// Allows 判断给定的字符全部原样保留。payload 选型直接依赖它。
+// Allows decides that all of the given characters were kept verbatim. Payload selection depends
+// on it directly.
 func (s *Survival) Allows(chars ...byte) bool {
 	for _, c := range chars {
 		if !s.Kept[c] {
@@ -160,7 +178,8 @@ func (s *Survival) Allows(chars ...byte) bool {
 	return true
 }
 
-// KeptString 返回保留下来的字符串形式, 用于报告展示。
+// KeptString returns the string form of the characters that were kept, for display in the
+// report.
 func (s *Survival) KeptString() string {
 	var b strings.Builder
 	for _, c := range specials {
@@ -171,7 +190,8 @@ func (s *Survival) KeptString() string {
 	return b.String()
 }
 
-// FilteredString 返回被过滤或编码的字符及其结果, 用于说明防护现状。
+// FilteredString returns the characters that were filtered or encoded along with their result,
+// to explain the state of the protection.
 func (s *Survival) FilteredString() string {
 	var parts []string
 	for _, c := range specials {
@@ -180,18 +200,20 @@ func (s *Survival) FilteredString() string {
 		}
 		got := s.Raw[c]
 		if got == "" {
-			got = "(删除)"
+			got = "(deleted)"
 		}
 		parts = append(parts, string(c)+" -> "+got)
 	}
 	return strings.Join(parts, ", ")
 }
 
-// 单个字符回显后的最大长度。实体编码最长形如 &#x27; 也就几个字节,
-// 设一个上界可以避免探针被截断时跨整篇文档乱找。
+// The maximum length of a single character after reflection. The longest entity encoding, of
+// the form &#x27;, is only a few bytes, and setting an upper bound avoids searching wildly
+// across the whole document when the probe is truncated.
 const maxEchoLen = 96
 
-// Inspect 在响应体中定位探针的所有落点, 并逐字符判定存活情况。
+// Inspect locates every reflection site of the probe in the response body and judges survival
+// character by character.
 func (p *Probe) Inspect(body string) []Survival {
 	starts := FindAll(body, p.Markers[0])
 	if len(starts) == 0 {
@@ -207,9 +229,13 @@ func (p *Probe) Inspect(body string) []Survival {
 			Raw:    make(map[byte]string, len(p.chars)),
 		}
 		if i < len(refs) {
-			// 这些字符串都是响应正文的子串或与正文共用内存的串。侦察结论会一直留到后面的阶段
-			// (keepRecon), 子串不复制的话,只要还有一个几十字节的片段被引用,整页响应 (最大 8 MB)
-			// 就释放不了 —— 实测一个通配符扫描的服务进程因此多占了 2 GB 以上。复制只有几十到几百字节。
+			// These strings are all substrings of the response body, or strings sharing memory
+			// with it. The reconnaissance conclusion stays around all the way into the later
+			// stages (keepRecon), and without copying the substrings, as long as even one
+			// fragment of a few dozen bytes is still referenced the whole page of the response
+			// (8 MB at most) cannot be released -- in practice a service process doing a
+			// wildcard scan held on to more than 2 GB extra because of this. The copies are
+			// only a few dozen to a few hundred bytes.
 			s.Context = refs[i].Context
 			s.TagName = strings.Clone(refs[i].TagName)
 			s.AttrName = strings.Clone(refs[i].AttrName)
@@ -235,7 +261,7 @@ func (p *Probe) Inspect(body string) []Survival {
 				break
 			}
 			seg := body[cur : cur+rel]
-			s.Raw[c] = strings.Clone(seg) // 复制: 不让一小段回显钉住整页正文, 见上
+			s.Raw[c] = strings.Clone(seg) // copy: do not let one small reflected fragment pin the whole page of the body, see above
 			s.Kept[c] = len(seg) == 1 && seg[0] == c
 			cur = cur + rel + len(next)
 		}
@@ -245,27 +271,31 @@ func (p *Probe) Inspect(body string) []Survival {
 	return out
 }
 
-// randToken 生成指定长度的小写字母数字随机串。
-// 刻意不含特殊字符, 这样它一定能穿过任何编码器活着回来。
+// randToken generates a random string of lowercase letters and digits of the given length.
+// It deliberately contains no special characters, so that it is certain to come back alive
+// through any encoder.
 func randToken(n int) string {
 	const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
 	var buf [8]byte
 	b := make([]byte, n)
 	for i := 0; i < n; i++ {
 		if _, err := rand.Read(buf[:]); err != nil {
-			// crypto/rand 在正常系统上不会失败; 真失败了也要给出可用的串
+			// crypto/rand does not fail on a normal system; even if it really does, a usable
+			// string still has to be produced
 			b[i] = alphabet[i%len(alphabet)]
 			continue
 		}
 		v := binary.LittleEndian.Uint64(buf[:])
 		b[i] = alphabet[v%uint64(len(alphabet))]
 	}
-	// 首字符固定为字母, 避免纯数字开头在某些场景被当作数值处理
+	// The first character is fixed to a letter, to avoid an all-digit start being handled as a
+	// number in some situations
 	if b[0] >= '0' && b[0] <= '9' {
 		b[0] = 'x'
 	}
 	return string(b)
 }
 
-// RandToken 对外暴露随机串生成, 存储型检测的关联令牌会用到。
+// RandToken exposes the random-string generation publicly; the correlation token of stored
+// detection uses it.
 func RandToken(n int) string { return randToken(n) }

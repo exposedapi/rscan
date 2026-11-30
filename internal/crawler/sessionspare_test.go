@@ -11,25 +11,32 @@ import (
 	"github.com/r1s1226/rscan/internal/config"
 )
 
-// 这一组测试守的是"同一个页面的令牌变体放在同一批里, 备用写法补回被先到者挡下的那一个"。
+// What this group of tests guards is "when the token variants of one and the same page land in
+// one batch, the spare variant brings back the one the earlier arrival blocked".
 //
-// 背景: 抓取判重按 sessionKey (令牌取值不进键), 令牌每条链接一换的站点因此不再成倍放大请求。
-// 代价是同一批里同一个页面带着两个不同令牌出现时, 只放行先到的那个。先到的若恰好是陈旧令牌,
-// 抓下来是 403, 后到的有效令牌那条已经被挡在外面 —— 私有区域整块丢了。改动之前每种写法各抓一遍,
-// 这里是比改动之前更少的地方。释放名额 (releaseSessionKey) 只在有效那条到得更晚 (下一批、下一层)
-// 时才有用。
+// Background: the crawl dedup keys on sessionKey (the token value does not go into the key), so a
+// site that swaps the token on every link no longer multiplies requests. The cost is that when
+// the same page turns up twice in one batch with two different tokens, only the earlier arrival is
+// let through. If the earlier one happens to carry a stale token, what comes back is a 403, and
+// the valid token that arrived later has already been shut out -- the whole private area is lost.
+// Before the change every variant was fetched once, so this is a place where less is fetched than
+// before the change. Releasing the slot (releaseSessionKey) only helps when the valid one arrives
+// later still (the next batch, the next level).
 //
-// 备用 (variantSlot): 每个键至多留一个, 占位者抓取失败才抓, 占位者成功就不抓 ——
-// 所以每条链接一换令牌、页面又都正常的站点请求数不变, 页面都失败的站点每个键每层至多多抓一次。
+// The spare (variantSlot): at most one is kept per key, it is fetched only once the claimant's
+// fetch has failed and is not fetched at all when the claimant succeeds -- so a site that swaps
+// the token on every link and whose pages are all healthy sends the same number of requests, and
+// a site whose pages all fail fetches at most one extra time per key per level.
 
-// spareSite 起一个"根页面链到 /app/list 的若干令牌写法"的站点。
+// spareSite starts a site where "the root page links to several token variants of /app/list".
 //
-//	/                    链到 rootLinks 给的各个写法
-//	/app/list;...=VALID  有效, 链到 /app/private;jsessionid=VALID?x=1
-//	/app/list;...=其他   陈旧, 按 dead 给的方式失败
-//	其余                 普通页面
+//	/                    links to each of the variants rootLinks gives
+//	/app/list;...=VALID  valid, links to /app/private;jsessionid=VALID?x=1
+//	/app/list;...=other  stale, fails in the way dead asks for
+//	everything else      an ordinary page
 //
-// dead 取 "403" (无标题短页, 会被当成防护拦截)、"404"、"500" 或 "reset" (服务端直接掐断连接, 传输错误)。
+// dead takes "403" (a short page with no title, which is taken for blocked by the WAF),
+// "404", "500" or "reset" (the server cuts the connection outright, a transport error).
 func spareSite(t *testing.T, rootLinks []string, dead string) (*httptest.Server, *rcHits) {
 	t.Helper()
 	hl := &rcHits{}
@@ -37,7 +44,8 @@ func spareSite(t *testing.T, rootLinks []string, dead string) (*httptest.Server,
 		hl.add(r.URL.RequestURI())
 		p := r.URL.Path
 		w.Header().Set("Content-Type", "text/html")
-		// 每个请求一条新连接: 否则 net/http 会在被复用的连接被掐断时自己悄悄重发一次, 请求数就不准了。
+		// A new connection for every request: otherwise net/http quietly resends once by
+		// itself when a reused connection is cut, and the request count is no longer accurate.
 		w.Header().Set("Connection", "close")
 		switch {
 		case p == "/":
@@ -79,7 +87,7 @@ func spareSite(t *testing.T, rootLinks []string, dead string) (*httptest.Server,
 	return srv, hl
 }
 
-// count 数出请求里带 sub 的有几个。
+// count counts how many of the requests contain sub.
 func spareCount(hl *rcHits, sub string) int {
 	n := 0
 	for _, h := range hl.all() {
@@ -90,10 +98,12 @@ func spareCount(hl *rcHits, sub string) int {
 	return n
 }
 
-// 证明夹具 (验证方给出的 zzb_sess): 同一批里陈旧令牌先、有效令牌后。
+// The proof fixture (the zzb_sess the verifier supplied): in one batch the stale token first, the
+// valid token second.
 //
-// 改动之前两个写法都抓, 到得了 /app/private; 只放行先到者时只抓陈旧的那个, 私有区域丢失。
-// 有效令牌在前时三方都到得了 —— 那一半当对照。
+// Before the change both variants were fetched and /app/private was reachable; when only the
+// earlier arrival is let through just the stale one is fetched and the private area is lost.
+// With the valid token in front all three are reachable -- that half serves as the control.
 func TestSameBatchStaleTokenFirstStillReachesPrivateArea(t *testing.T) {
 	const dead = "/app/list;jsessionid=DEAD"
 	const valid = "/app/list;jsessionid=VALID"
@@ -102,16 +112,16 @@ func TestSameBatchStaleTokenFirstStillReachesPrivateArea(t *testing.T) {
 		srv, hl := spareSite(t, []string{dead, valid}, "403")
 		rcCrawl(t, []string{srv.URL + "/"}, nil)
 		if !hl.has(valid) {
-			t.Fatalf("有效令牌的写法被同一批里先到的陈旧写法挡下了: %v", hl.all())
+			t.Fatalf("the variant with the valid token was blocked by the stale variant that arrived earlier in the same batch: %v", hl.all())
 		}
 		if !hl.has("/app/private;jsessionid=VALID?x=1") {
-			t.Errorf("私有区域应当抓得到: %v", hl.all())
+			t.Errorf("the private area should have been fetched: %v", hl.all())
 		}
 		if n := spareCount(hl, "jsessionid=DEAD"); n != 1 {
-			t.Errorf("陈旧的那条只该抓 1 次, 实际 %d 次", n)
+			t.Errorf("the stale one should be fetched only once, got %d times", n)
 		}
-		if n := spareCount(hl, "jsessionid=VALID"); n != 2 { // 列表页一次、私有页一次
-			t.Errorf("有效令牌的请求应为 2 个 (列表页、私有页), 实际 %d 个: %v", n, hl.all())
+		if n := spareCount(hl, "jsessionid=VALID"); n != 2 { // once for the list page, once for the private page
+			t.Errorf("the valid token should account for 2 requests (the list page, the private page), got %d: %v", n, hl.all())
 		}
 	})
 
@@ -119,18 +129,21 @@ func TestSameBatchStaleTokenFirstStillReachesPrivateArea(t *testing.T) {
 		srv, hl := spareSite(t, []string{valid, dead}, "403")
 		rcCrawl(t, []string{srv.URL + "/"}, nil)
 		if !hl.has("/app/private;jsessionid=VALID?x=1") {
-			t.Errorf("私有区域应当抓得到: %v", hl.all())
+			t.Errorf("the private area should have been fetched: %v", hl.all())
 		}
-		// 先到的有效写法成功了: 备用不该被抓 (令牌每条链接一换的站点靠这个不放大)
+		// The valid variant that arrived first succeeded: the spare should not be fetched
+		// (this is what keeps a site that swaps the token on every link from being amplified)
 		if n := spareCount(hl, "jsessionid=DEAD"); n != 0 {
-			t.Errorf("占位者成功之后备用不该被抓, 实际抓了 %d 次: %v", n, hl.all())
+			t.Errorf("the spare should not be fetched once the claimant has succeeded, but it was fetched %d times: %v", n, hl.all())
 		}
 	})
 }
 
-// 占位者失败的四种方式, 备用都要顶上: 防护拦截 (403 无标题短页)、404、500、传输错误 (连接被掐断)。
+// The spare has to take over in all four ways the claimant can fail: blocked by the WAF (a 403
+// short page with no title), 404, 500, and a transport error (the connection is cut).
 //
-// 传输错误那一支同时守着 releaseSessionKey 在出错路径上的调用: 出错路径不调它, 备用就永远轮不到。
+// The transport-error branch also guards the call to releaseSessionKey on the error path: if the
+// error path does not call it, the spare never gets its turn.
 func TestSpareTakesOverWhenFirstVariantFails(t *testing.T) {
 	for _, dead := range []string{"403", "404", "500", "reset"} {
 		t.Run(dead, func(t *testing.T) {
@@ -139,20 +152,22 @@ func TestSpareTakesOverWhenFirstVariantFails(t *testing.T) {
 				"/app/list;jsessionid=VALID",
 			}, dead)
 			rcCrawl(t, []string{srv.URL + "/"}, func(cfg *config.Config, c *Crawler) {
-				cfg.Retries = 0 // 传输错误不重试, 请求数才好数
+				cfg.Retries = 0 // no retry on a transport error, so the requests are easy to count
 			})
 			if !hl.has("/app/private;jsessionid=VALID?x=1") {
-				t.Errorf("%s: 备用没有顶上, 私有区域丢了: %v", dead, hl.all())
+				t.Errorf("%s: the spare did not take over, the private area was lost: %v", dead, hl.all())
 			}
 			if n := spareCount(hl, "jsessionid=DEAD"); n != 1 {
-				t.Errorf("%s: 失败的写法只该抓 1 次, 实际 %d 次", dead, n)
+				t.Errorf("%s: the failing variant should be fetched only once, got %d times", dead, n)
 			}
 		})
 	}
 }
 
-// 对照: 两个写法都正常时只抓先到的那个 —— 备用不能变成"每个变体都抓一遍"。
-// 这是改动之前 (每个写法各抓一遍) 和现在的分界线; 令牌每条链接一换的正常站点全靠它不放大。
+// control: when both variants are healthy only the earlier arrival is fetched -- the spare must
+// not turn into "fetch every variant once".
+// This is the dividing line between before the change (every variant fetched once) and now; a
+// healthy site that swaps the token on every link relies entirely on it not to be amplified.
 func TestSpareNotFetchedWhenFirstVariantSucceeds(t *testing.T) {
 	hl := &rcHits{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -173,12 +188,14 @@ func TestSpareNotFetchedWhenFirstVariantSucceeds(t *testing.T) {
 		}
 	}
 	if len(got) != 1 || got[0] != "/p;jsessionid=AAAA" {
-		t.Errorf("三个令牌写法都正常, 只该抓先到的那个, 实际 %v", got)
+		t.Errorf("all three token variants are healthy, only the earlier arrival should be fetched, got %v", got)
 	}
 }
 
-// 备用至多一个, 顶上之后再失败也不再往下找: 同一批里三个写法 (陈旧、陈旧、有效) 时抓前两个,
-// 第三个不抓。这是上界, 不是愿望 —— 每个键每层至多多抓一次, 才谈得上"不把放大放回来"。
+// There is at most one spare, and once it has taken over and failed in turn nothing further is
+// looked for: with three variants in one batch (stale, stale, valid) the first two are fetched and
+// the third is not. This is an upper bound, not a wish -- only at most one extra fetch per key per
+// level makes "not putting the amplification back" worth saying.
 func TestSpareGivesUpAfterOneAttempt(t *testing.T) {
 	srv, hl := spareSite(t, []string{
 		"/app/list;jsessionid=DEAD1",
@@ -187,17 +204,21 @@ func TestSpareGivesUpAfterOneAttempt(t *testing.T) {
 	}, "404")
 	rcCrawl(t, []string{srv.URL + "/"}, nil)
 	if n := spareCount(hl, "/app/list"); n != 2 {
-		t.Errorf("同一批里三个写法, 该抓 2 个 (占位者 + 一个备用), 实际 %d 个: %v", n, hl.all())
+		t.Errorf("three variants in one batch, 2 should be fetched (the claimant + one spare), got %d: %v", n, hl.all())
 	}
 }
 
-// 令牌每条链接都换、页面又全是错误页的站点 (验证方的 fresh404 / fresh403): 请求数必须有界。
+// A site that swaps the token on every single link and whose pages are all error pages (the
+// verifier's fresh404 / fresh403): the request count must be bounded.
 //
-// 改动之前每个新令牌都是新页面, 每层成倍放大 (这里深度 6 时上千个请求)。名额随失败释放之后
-// 每个键每层只抓一个; 备用最多再多抓一个 —— 每个键每层至多 2 次, 上界是 1 + 2 x 键数 x 深度。
-// 页面都正常的对照站点则一个都不多抓: 根页 + 每个键一次。
+// Before the change every new token was a new page and every level multiplied (over a thousand
+// requests at depth 6 here). Once the slot is released along with the failure, only one is fetched
+// per key per level; the spare adds at most one more -- at most 2 per key per level, an upper
+// bound of 1 + 2 x keys x depth.
+// On the control site whose pages are all healthy nothing extra is fetched at all: the root page +
+// once per key.
 func TestFreshTokenFailingPagesStayBounded(t *testing.T) {
-	const keys = 8 // 每个页面链到 /sec/1../sec/6、/find、/about
+	const keys = 8 // every page links to /sec/1../sec/6, /find, /about
 	run := func(t *testing.T, status, depth int) int {
 		var seq atomic.Int64
 		hl := &rcHits{}
@@ -234,48 +255,53 @@ func TestFreshTokenFailingPagesStayBounded(t *testing.T) {
 			t.Run(fmt.Sprintf("%d-depth%d", status, depth), func(t *testing.T) {
 				got, max := run(t, status, depth), 1+2*keys*depth
 				if got > max {
-					t.Errorf("状态 %d 深度 %d: 服务端见到 %d 个请求, 上界 %d (每个键每层至多 2 次)", status, depth, got, max)
+					t.Errorf("status %d depth %d: the server saw %d requests, upper bound %d (at most 2 per key per level)", status, depth, got, max)
 				}
-				t.Logf("状态 %d 深度 %d: %d 个请求 (上界 %d)", status, depth, got, max)
+				t.Logf("status %d depth %d: %d requests (upper bound %d)", status, depth, got, max)
 			})
 		}
 	}
 	t.Run("healthy-control", func(t *testing.T) {
-		// 页面都正常: 根页 + 每个键一次, 之后的层里所有键都已被占住, 一个新请求都没有。
+		// All pages healthy: the root page + once per key; on the levels after that every key
+		// is already claimed, so there is not a single new request.
 		if got, want := run(t, http.StatusOK, 6), 1+keys; got != want {
-			t.Errorf("页面都正常的站点应恰好抓 %d 个 (根页 + 每个键一次), 实际 %d 个", want, got)
+			t.Errorf("a site whose pages are all healthy should fetch exactly %d (the root page + once per key), got %d", want, got)
 		}
 	})
 }
 
-// 顶上的备用要受页数上限管: 占位者和备用都是页面, 上限用完了就不再抓。
-// (备用不走 collect 的闸门, 所以这一道得在顶上的那一刻自己看。)
+// A spare that takes over is subject to the page cap: the claimant and the spare are both pages,
+// and once the cap is used up nothing more is fetched.
+// (The spare does not go through collect's gate, so this one has to be checked by itself at the
+// moment it takes over.)
 func TestSpareRespectsThePageCap(t *testing.T) {
 	links := []string{"/app/list;jsessionid=DEAD", "/app/list;jsessionid=VALID"}
 
-	// 根页 + 陈旧页 (404 也算一个页面) 已经占满两个页数, 备用不该再抓。
+	// The root page + the stale page (a 404 counts as a page too) already fill both pages, so the spare should not be fetched.
 	srv, hl := spareSite(t, links, "404")
 	rcCrawl(t, []string{srv.URL + "/"}, func(cfg *config.Config, c *Crawler) { cfg.MaxPages = 2 })
 	if hl.has("/app/list;jsessionid=VALID") {
-		t.Errorf("页数上限用完之后备用不该被抓: %v", hl.all())
+		t.Errorf("the spare should not be fetched once the page cap is used up: %v", hl.all())
 	}
 
-	// 对照: 多留一个名额, 备用就抓得到 (证明上面不是备用整体坏了)。
+	// control: leave one more slot and the spare is fetched (proof that the case above is
+	// not the spare being broken altogether).
 	srv, hl = spareSite(t, links, "404")
 	rcCrawl(t, []string{srv.URL + "/"}, func(cfg *config.Config, c *Crawler) { cfg.MaxPages = 3 })
 	if !hl.has("/app/list;jsessionid=VALID") {
-		t.Errorf("页数上限还有余量时备用应当被抓: %v", hl.all())
+		t.Errorf("the spare should be fetched while the page cap still has room: %v", hl.all())
 	}
 }
 
-// 起始地址和喂入的种子走 Run 里那条判重: 同一页面的两个令牌写法 (陈旧的先、有效的后) 也要有备用。
-// 改动之前两个都抓。
+// The start URL and the fed seeds go through the dedup inside Run: two token variants of the same
+// page (the stale one first, the valid one second) have to get a spare as well.
+// Before the change both were fetched.
 func TestSeedTokenVariantsGetASpare(t *testing.T) {
 	srv, hl := spareSite(t, nil, "403")
 	rcCrawl(t, []string{srv.URL + "/app/list;jsessionid=DEAD"}, func(cfg *config.Config, c *Crawler) {
 		cfg.SeedURLs = []string{srv.URL + "/app/list;jsessionid=VALID"}
 	})
 	if !hl.has("/app/list;jsessionid=VALID") || !hl.has("/app/private;jsessionid=VALID?x=1") {
-		t.Errorf("种子里的有效写法被同一批里先到的陈旧写法挡下了: %v", hl.all())
+		t.Errorf("the valid variant in the seeds was blocked by the stale variant that arrived earlier in the same batch: %v", hl.all())
 	}
 }

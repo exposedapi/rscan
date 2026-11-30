@@ -7,11 +7,13 @@ import (
 	"github.com/r1s1226/rscan/internal/model"
 )
 
-// WriteHTML 输出自包含的 HTML 报告, 单文件即可分发给研发团队。
+// WriteHTML writes a self-contained HTML report; a single file is enough to hand to the
+// development team.
 //
-// 模板用 html/template 而不是字符串拼接, 因为报告里要展示的恰恰是
-// XSS payload 原文。用 text/template 或手工拼接的话, 这份报告自己就会被
-// 它所报告的 payload 打穿 —— 安全工具出这种问题是很难看的。
+// The template goes through html/template rather than string concatenation, because what the
+// report has to display is precisely the raw text of the XSS payloads. With text/template or
+// hand-rolled concatenation this report would itself be popped by the very payloads it reports --
+// an ugly thing for a security tool to get wrong.
 func (r *Report) WriteHTML(path string) error {
 	if err := ensureDir(path); err != nil {
 		return err

@@ -27,38 +27,40 @@ func sampleDiagnostics() *report.Diagnostics {
 	}
 }
 
-// 网页版的历史记录一律带完整账目 (命令行 JSON 里它只在退化的扫描里才有),
-// 这样没有任何上限撞顶时界面也能说清楚"发现的地址为什么没抓"。
+// The web history record always carries the full ledger (in the command-line JSON it is only there
+// for degenerate scans), so that even when no cap was reached the UI can still spell out "why
+// discovered URLs were not fetched".
 func TestFinishKeepsFullDiagnosticsInHistory(t *testing.T) {
 	s := newDiagScan()
 	res := &engine.Result{
-		Report:      report.Build(nil, time.Now(), nil, report.Summary{Pages: 20, Endpoints: 9}), // 正常多页扫描: 报告里没有账目
+		Report:      report.Build(nil, time.Now(), nil, report.Summary{Pages: 20, Endpoints: 9}), // a normal multi-page scan: no ledger in the report
 		Diagnostics: sampleDiagnostics(),
 	}
 	if res.Report.Summary.Diagnostics != nil {
-		t.Fatal("前提不成立: 报告里不该有账目")
+		t.Fatal("test precondition not met: the report should not carry a ledger")
 	}
 	s.finish(res, nil, false)
 	if s.Summary == nil || s.Summary.Diagnostics == nil || s.Summary.Diagnostics.Crawl.SigFolded != 37 {
-		t.Fatalf("历史记录应当带完整账目: %+v", s.Summary)
+		t.Fatalf("the history record should carry the full ledger: %+v", s.Summary)
 	}
 	if s.Summary.Coverage == nil || s.Summary.Coverage.Any() {
-		t.Errorf("账目不影响 coverage 的补零逻辑: %+v", s.Summary.Coverage)
+		t.Errorf("the ledger does not affect coverage's zero-filling logic: %+v", s.Summary.Coverage)
 	}
-	// 引擎结果自己的报告没被改动 (命令行 JSON 不受影响)。
+	// The engine result's own report is untouched (the command-line JSON is unaffected).
 	if res.Report.Summary.Diagnostics != nil {
-		t.Error("finish 不该改动引擎的报告")
+		t.Error("finish should not modify the engine's report")
 	}
 
-	// 对照: 引擎没给账目 (nil) 时照旧, 不 panic。
+	// control: when the engine gives no ledger (nil) it behaves as before, no panic.
 	s2 := newDiagScan()
 	s2.finish(&engine.Result{Report: report.Build(nil, time.Now(), nil, report.Summary{Pages: 3})}, nil, false)
 	if s2.Summary == nil || s2.Summary.Diagnostics != nil {
-		t.Errorf("没有账目时记录里也不该有: %+v", s2.Summary)
+		t.Errorf("with no ledger there should be none in the record either: %+v", s2.Summary)
 	}
 }
 
-// 老历史文件 (没有 diagnostics) 读得进来, 新记录写出再读回来一致。
+// An old history file (with no diagnostics) loads, and a new record written out and read back is
+// identical.
 func TestHistoryRoundTripWithDiagnostics(t *testing.T) {
 	old := `{"id":"x","target":"a.com","state":"done","started":"2026-09-22T19:04:00Z","findings":[],
 	  "opts":{"target":"a.com"},"summary":{"requests":10,"pages":2,"endpoints":1,"injection_points":1,
@@ -66,7 +68,7 @@ func TestHistoryRoundTripWithDiagnostics(t *testing.T) {
 	  "by_severity":{},"by_kind":{},"by_confidence":{},"coverage":{}}}`
 	var s Scan
 	if err := json.Unmarshal([]byte(old), &s); err != nil || s.Summary == nil || s.Summary.Diagnostics != nil {
-		t.Fatalf("老记录读取失败: %v %+v", err, s.Summary)
+		t.Fatalf("reading the old record failed: %v %+v", err, s.Summary)
 	}
 
 	n := newDiagScan()
@@ -79,35 +81,38 @@ func TestHistoryRoundTripWithDiagnostics(t *testing.T) {
 	var back Scan
 	if err := json.Unmarshal(b, &back); err != nil || back.Summary.Diagnostics == nil ||
 		back.Summary.Diagnostics.Entry[0].Redirect != "idp.example.net" {
-		t.Errorf("往返失败: %v %+v", err, back.Summary)
+		t.Errorf("the round trip failed: %v %+v", err, back.Summary)
 	}
 }
 
-// 列表接口不带账目 (几 KB × 几十上百条会让每次打开列表多传几百 KB), 详情接口带。
+// The list endpoint omits the ledger (a few KB × tens or hundreds of records would add a few
+// hundred KB to every list load), the detail endpoint carries it.
 func TestListSummaryOmitsDiagnostics(t *testing.T) {
 	full := &report.Summary{Pages: 4, Coverage: &report.Coverage{PagesCapped: 2}, Diagnostics: sampleDiagnostics()}
 	got := listSummary(full)
 	if got.Diagnostics != nil || got.Pages != 4 || got.Coverage == nil || got.Coverage.PagesCapped != 2 {
-		t.Errorf("列表摘要应当去掉账目、保留其他: %+v", got)
+		t.Errorf("the list summary should drop the ledger, keep the rest: %+v", got)
 	}
 	if full.Diagnostics == nil {
-		t.Error("不能改动原记录")
+		t.Error("the original record must not be modified")
 	}
 	if listSummary(nil) != nil {
-		t.Error("nil 应当原样返回")
+		t.Error("nil should be returned unchanged")
 	}
 	plain := &report.Summary{Pages: 1}
 	if listSummary(plain) != plain {
-		t.Error("没有账目时应当原样返回同一个指针 (不多分配)")
+		t.Error("with no ledger the same pointer should be returned unchanged (no extra allocation)")
 	}
 }
 
-// 界面渲染账目: 用 node 真跑一遍 app.js 里的渲染函数 (没有 node 就跳过)。
-// 重点是转义: 主机名、地址、错误文本都来自被扫描的站点, 当不可信输入。
+// The UI rendering the ledger: actually run the render functions in app.js through node (skipped
+// when there is no node).
+// The point is escaping: host names, URLs and error text all come from the site being scanned, so
+// they are treated as untrusted input.
 func TestDiagnosticsPanelRendersAndEscapes(t *testing.T) {
 	node, err := exec.LookPath("node")
 	if err != nil {
-		t.Skip("没有 node, 跳过界面渲染测试")
+		t.Skip("no node, skipping the UI rendering test")
 	}
 	dir := t.TempDir()
 	harness := filepath.Join(dir, "harness.js")
@@ -119,11 +124,11 @@ func TestDiagnosticsPanelRendersAndEscapes(t *testing.T) {
 	cmd.Env = append(os.Environ(), "UI_DIR="+uiDir)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("node 执行失败: %v\n%s", err, out)
+		t.Fatalf("running node failed: %v\n%s", err, out)
 	}
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(out, &raw); err != nil {
-		t.Fatalf("harness 输出不是 JSON: %v\n%s", err, out)
+		t.Fatalf("the harness output is not JSON: %v\n%s", err, out)
 	}
 	res := map[string]string{}
 	for k, v := range raw {
@@ -133,78 +138,63 @@ func TestDiagnosticsPanelRendersAndEscapes(t *testing.T) {
 		}
 	}
 
-	// 两种语言的词典键必须一模一样 (缺一条就会在那种语言下直接显示成键名);
-	// 账目用到的动态键 (失败原因的名字) 也都要有。
-	var zhKeys, enKeys []string
-	_ = json.Unmarshal(raw["zh_keys"], &zhKeys)
+	// The dictionary has to be complete (a missing entry is displayed as the key name itself);
+	// the dynamic keys the ledger uses (the names of the failure causes) all have to be there too.
+	var enKeys []string
 	_ = json.Unmarshal(raw["en_keys"], &enKeys)
-	if len(zhKeys) < 100 {
-		t.Fatalf("只读出 %d 个中文键, harness 多半失效了", len(zhKeys))
+	if len(enKeys) < 100 {
+		t.Fatalf("only read %d English keys, the harness is probably broken", len(enKeys))
 	}
-	zhSet, enSet := map[string]bool{}, map[string]bool{}
-	for _, k := range zhKeys {
-		zhSet[k] = true
-	}
+	enSet := map[string]bool{}
 	for _, k := range enKeys {
 		enSet[k] = true
 	}
-	for k := range zhSet {
-		if !enSet[k] {
-			t.Errorf("英文词典缺 %q", k)
-		}
-	}
-	for k := range enSet {
-		if !zhSet[k] {
-			t.Errorf("中文词典缺 %q", k)
-		}
-	}
 	for _, c := range []string{"dns", "refused", "reset", "timeout", "tls", "budget", "skipped_scope", "skipped_dangerous", "other"} {
-		if !zhSet["dg_c_"+c] || !enSet["dg_c_"+c] {
-			t.Errorf("账目的失败原因名 dg_c_%s 两种语言都要有", c)
+		if !enSet["dg_c_"+c] {
+			t.Errorf("the ledger's failure-cause name dg_c_%s has to be in the dictionary", c)
 		}
 	}
 
-	evil := []string{"<img", "<script", "</script"} // 转义后 onerror=alert(1) 只是一段文本, 没有 < 就不是标签
-	for _, lang := range []string{"zh", "en"} {
-		hostile := res["hostile_"+lang]
-		if hostile == "" {
-			t.Fatalf("%s: 恶意数据渲染出来是空的", lang)
-		}
-		for _, bad := range evil {
-			if strings.Contains(hostile, bad) {
-				t.Errorf("%s: 输出里有未转义的 %q:\n%s", lang, bad, hostile)
-			}
-		}
-		if !strings.Contains(hostile, "&lt;img") || !strings.Contains(hostile, "&lt;script") {
-			t.Errorf("%s: 恶意内容应当被转义显示:\n%s", lang, hostile)
-		}
-		// 入口被跳走: 醒目提示 (始终展开) + 账目折叠块
-		if !strings.Contains(hostile, `class="dg-warn"`) || !strings.Contains(hostile, `<details class="dg" open>`) {
-			t.Errorf("%s: 入口没进站点时应当有醒目提示且账目默认展开:\n%s", lang, hostile)
-		}
-		// 正常多页扫描: 只有折叠的账目块, 没有醒目提示
-		normal := res["normal_"+lang]
-		if strings.Contains(normal, "dg-warn") || !strings.Contains(normal, `<details class="dg">`) || strings.Contains(normal, " open") {
-			t.Errorf("%s: 正常扫描应当只有折叠的账目块:\n%s", lang, normal)
+	evil := []string{"<img", "<script", "</script"} // once escaped, onerror=alert(1) is only text; with no < it is not a tag
+	hostile := res["hostile_en"]
+	if hostile == "" {
+		t.Fatal("the hostile data rendered empty")
+	}
+	for _, bad := range evil {
+		if strings.Contains(hostile, bad) {
+			t.Errorf("the output contains an unescaped %q:\n%s", bad, hostile)
 		}
 	}
-	if !strings.Contains(res["hostile_zh"], "超出作用域") || !strings.Contains(res["hostile_en"], "out of scope") {
-		t.Error("两种语言的入口提示文案不对")
+	if !strings.Contains(hostile, "&lt;img") || !strings.Contains(hostile, "&lt;script") {
+		t.Errorf("hostile content should be shown escaped:\n%s", hostile)
+	}
+	// The entry was redirected away: a prominent warning (always expanded) plus the ledger block
+	if !strings.Contains(hostile, `class="dg-warn"`) || !strings.Contains(hostile, `<details class="dg" open>`) {
+		t.Errorf("when the entry did not get into the site there should be a prominent warning and the ledger should be expanded by default:\n%s", hostile)
+	}
+	// A normal multi-page scan: only the collapsed ledger block, no prominent warning
+	normal := res["normal_en"]
+	if strings.Contains(normal, "dg-warn") || !strings.Contains(normal, `<details class="dg">`) || strings.Contains(normal, " open") {
+		t.Errorf("a normal scan should have nothing but the collapsed ledger block:\n%s", normal)
+	}
+	if !strings.Contains(res["hostile_en"], "out of scope") {
+		t.Error("the entry warning copy is wrong")
 	}
 	if res["old_record"] != "" || res["empty_diag"] != "" {
-		t.Errorf("老记录 / 空账目应当什么都不画: old=%q empty=%q", res["old_record"], res["empty_diag"])
+		t.Errorf("an old record / an empty ledger should draw nothing: old=%q empty=%q", res["old_record"], res["empty_diag"])
 	}
-	// 账目字段类型全是错的 (数字、字符串、数组、null): 不能抛异常, 也不画账目块
-	// (只抓到 1 页时入口提示仍然该有, 它只看 pages / endpoints)。
+	// Every ledger field has the wrong type (number, string, array, null): it must not throw, and it
+	// must not draw the ledger block either (with only 1 page fetched the entry warning should still
+	// be there, it only looks at pages / endpoints).
 	if res["garbage"] == "" || strings.Contains(res["garbage"], "<details") {
-		t.Errorf("乱数据应当只剩入口提示、没有账目块: %q", res["garbage"])
+		t.Errorf("garbage data should leave only the entry warning, with no ledger block: %q", res["garbage"])
 	}
-	if !strings.Contains(res["zero_pages"], "refused") && !strings.Contains(res["zero_pages"], "连接被拒绝") && !strings.Contains(res["zero_pages_en"], "connection refused") {
-		t.Errorf("0 页时应当点名主要失败原因: %q / %q", res["zero_pages"], res["zero_pages_en"])
+	if !strings.Contains(res["zero_pages"], "connection refused") {
+		t.Errorf("with 0 pages the main failure cause should be named: %q", res["zero_pages"])
 	}
-	// 未知的失败原因字符串不能让界面显示键名
+	// An unknown failure-cause string must not make the UI display the key name
 	if strings.Contains(res["unknown_class"], "dg_c_") {
-		t.Errorf("未知失败原因不该露出键名: %q", res["unknown_class"])
+		t.Errorf("an unknown failure cause should not leak the key name: %q", res["unknown_class"])
 	}
 }
 
@@ -215,13 +205,13 @@ const i18n = fs.readFileSync(path.join(dir, 'i18n.js'), 'utf8');
 const app = fs.readFileSync(path.join(dir, 'app.js'), 'utf8');
 
 const escMatch = app.match(/const esc = \(s\) =>[\s\S]*?\[c\]\)\);/);
-if (!escMatch) throw new Error('找不到 esc');
-const a = app.indexOf('// ---------- 抓取账目 (summary.diagnostics) ----------');
+if (!escMatch) throw new Error('cannot find esc');
+const a = app.indexOf('// ---------- crawl ledger (summary.diagnostics) ----------');
 const b = app.indexOf('function renderCover(live) {');
-if (a < 0 || b < a) throw new Error('找不到账目渲染函数');
+if (a < 0 || b < a) throw new Error('cannot find the ledger render function');
 const region = app.slice(a, b);
 
-const ctx = { localStorage: { getItem() { return null; }, setItem() {} }, navigator: { language: 'zh-CN' },
+const ctx = { localStorage: { getItem() { return null; }, setItem() {} }, navigator: { language: 'en' },
   document: { documentElement: {} }, out: {} };
 vm.createContext(ctx);
 vm.runInContext(i18n + '\n' + escMatch[0] + '\n' + region + '\n' + ` + "`" + `
@@ -239,21 +229,14 @@ const hostile = {
   },
 };
 const normal = { pages: 30, endpoints: 12, diagnostics: { crawl: { sig_folded: 7, sig_families: 2 } } };
-for (const lang of ['zh', 'en']) {
-  setLang(lang);
-  out['hostile_' + lang] = diagHtml(hostile);
-  out['normal_' + lang] = diagHtml(normal);
-}
-setLang('zh');
+out.hostile_en = diagHtml(hostile);
+out.normal_en = diagHtml(normal);
 out.old_record = diagHtml({ pages: 5, endpoints: 2 });
 out.empty_diag = diagHtml({ pages: 5, diagnostics: {} });
 out.garbage = diagHtml({ pages: 1, diagnostics: { entry: 5, fetch: 'x', crawl: [], render: null } });
 out.zero_pages = diagHtml({ pages: 0, diagnostics: { fetch: { attempts: 3, failures: 3, errors: [{ class: 'refused', count: 3, example: 'dial tcp: refused' }] } } });
-setLang('en');
-out.zero_pages_en = diagHtml({ pages: 0, diagnostics: { fetch: { attempts: 3, failures: 3, errors: [{ class: 'refused', count: 3, example: 'dial tcp: refused' }] } } });
 out.unknown_class = diagHtml({ pages: 0, diagnostics: { fetch: { attempts: 1, failures: 1, errors: [{ class: 'zzz', count: 1 }] } } });
 ` + "`" + `, ctx);
-ctx.out.zh_keys = vm.runInContext('Object.keys(DICT.zh)', ctx);
 ctx.out.en_keys = vm.runInContext('Object.keys(DICT.en)', ctx);
 process.stdout.write(JSON.stringify(ctx.out));
 `

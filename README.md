@@ -1,14 +1,14 @@
 # rscan
 
-XSS 扫描器，覆盖反射型和 DOM 型。
+XSS scanner, covering Reflected and DOM types.
 
-这个扫描器帮作者在微软漏洞赏金项目（MSRC）和 YesWeHack 上，靠 XSS 拿到了数万美元赏金。
+This scanner has earned its author tens of thousands of dollars in XSS bounties on Microsoft's bug bounty programme (MSRC) and on YesWeHack.
 
-![MSRC 的部分赏金支付记录](docs/bounty-msrc.png)
+![Some of the MSRC bounty payment records](docs/bounty-msrc.png)
 
-![YesWeHack 上提交的 XSS 报告](docs/bounty-ywh.png)
+![XSS reports submitted on YesWeHack](docs/bounty-ywh.png)
 
-> **English summary** — rscan is an XSS scanner covering reflected and DOM-based
+> **Summary** — rscan is an XSS scanner covering reflected and DOM-based
 > vulnerabilities. It has earned its author tens of thousands of dollars in XSS
 > bounties, on Microsoft's MSRC program and on YesWeHack.
 >
@@ -27,48 +27,51 @@ XSS 扫描器，覆盖反射型和 DOM 型。
 > without touching the target, runtime network capture in a headless browser,
 > and endpoints mined out of bundled JavaScript. `rscan serve` opens a local
 > web UI for running scans and reading results.
->
-> The rest of this document is in Chinese.
 
 ---
 
-## 它默认不打攻击载荷
+## It sends no attack payloads by default
 
-多数扫描器的做法是对每个参数轮番发送 `alert(1)`、`<script>`、`onerror=` 这类载荷，
-看哪条能打通。问题是这些请求的特征太明显：有防护的站点会立刻拦下，
-甚至把整个来源 IP 的策略收紧，之后连正常侦察都做不了，
-而手工调绕过的机会也一并丢掉了。
+What most scanners do is fire payloads like `alert(1)`, `<script>` and `onerror=` at
+every parameter in turn and see which one goes through. The problem is that these requests
+have far too obvious a signature: a protected site blocks them immediately, and may even
+tighten the policy for the whole source IP, after which even ordinary reconnaissance
+becomes impossible, and the chance to craft a bypass by hand is lost along with it.
 
-rscan 默认只发无害探针。探针由随机字母和一组特殊字符拼成，
-不含 `alert`、`script`、`onerror` 任何关键字，一个请求同时问清两件事：
+rscan sends only a harmless probe by default. The probe is made of random letters plus a
+set of special characters, contains none of the keywords `alert`, `script` or `onerror`,
+and one request answers two things at once:
 
-- 参数回显在 HTML 的哪个语法位置（文本节点、属性值、脚本字符串、注释……）
-- 每个特殊字符各自的命运（原样保留、被实体编码、还是被直接删掉）
+- which syntactic position in the HTML the parameter is reflected in (text node, attribute value, JS string, comment...)
+- the fate of each individual special character (kept verbatim, entity-encoded, or simply deleted)
 
-有了这两点，"这里能不能注入"就已经有答案了，不需要再打一发载荷去证明。
-报告会给出上下文、存活字符、以及几条针对该上下文的建议载荷，
-**但扫描器并不发送它们**。最后一步交给人，因为绕过高度依赖具体场景，
-人比穷举变体有效率得多。
+With those two, "can this be injected?" already has an answer; there is no need to fire a
+payload to prove it. The report gives the context, the chars kept, and a few payloads
+suggested for that context, **but the scanner does not send them**. The last step is left
+to a human, because bypasses depend heavily on the specific situation and a human is far
+more efficient than brute-forcing variants.
 
-需要自动验证执行时，加 `--confirm` 就会在侦察之后继续发送载荷并用无头浏览器确认。
-这个模式适合自有测试环境。
+When you want execution verified automatically, adding `--confirm` makes it go on to send
+payloads after the reconnaissance and confirm them in a headless browser. That mode suits
+your own test environment.
 
 ---
 
-## 覆盖的 XSS 类型
+## XSS types covered
 
-| 类型 | 说明 |
+| Type | Description |
 | --- | --- |
-| 反射型 | 查询参数、表单字段、JSON 字段、Cookie、请求头 |
-| DOM 型 | 运行时污点追踪，6 类输入源 × 24 个 sink |
-| 客户端模板注入 | AngularJS、Vue 的 `{{}}` 表达式求值 |
+| Reflected | query parameters, form fields, JSON fields, cookies, request headers |
+| DOM | runtime taint tracking, 6 classes of input source × 24 sinks |
+| Client-side template injection | `{{}}` expression evaluation in AngularJS and Vue |
 
-**输入源**不只是 URL。除了片段（整段、`#?a=b`、`#a=b` 三种读法）和查询串，
-还覆盖 `window.name`、`document.referrer`、`postMessage`、`localStorage`、`document.cookie`。
-这几个都不在 URL 里，必须在页面脚本跑起来之前先布置好，否则页面读到的是空值，
-这几条数据流就永远测不出来。
+**Input sources** are not just the URL. Besides the fragment (three readings: the whole
+fragment, `#?a=b`, `#a=b`) and the query string, `window.name`, `document.referrer`,
+`postMessage`, `localStorage` and `document.cookie` are covered too. None of these is in
+the URL; they have to be set up before the page scripts run, otherwise the page reads an
+empty value and those data flows can never be tested.
 
-**sink** 覆盖这些：
+**Sinks** covered:
 
 ```
 innerHTML  outerHTML  shadowRoot.innerHTML  insertAdjacentHTML  setHTML
@@ -81,300 +84,375 @@ location.href  location.assign  location.replace  window.open
 jQuery: html append prepend before after replaceWith wrap parseHTML globalEval
 ```
 
-每个 sink 配对应形态的载荷：innerHTML 收 HTML 片段，eval 和 Function 收 JS 代码，
-`a.href` 和 `location` 收的是 URL 只能用伪协议。用同一条载荷打所有 sink 是打不中的。
+Each sink gets a payload of the matching form: innerHTML takes an HTML fragment, eval and
+Function take JS code, `a.href` and `location` take a URL and only a pseudo-protocol works
+there. Firing one single payload at every sink hits nothing.
 
-靶场里有 17 条 DOM 用例，每条对应一种真实写法，`TestDOMCoverage` 要求全部检出 —— 
-这是"覆盖是否全面"唯一说得清的验证方式。目前 17/17，其中 16 条经浏览器确认执行。
+The practice target carries 17 DOM cases, each one matching a real-world coding pattern,
+and `TestDOMCoverage` requires every one of them to be detected -- that is the only way to
+say anything definite about "whether coverage is complete". It currently stands at 17/17,
+16 of them with execution confirmed in the browser.
 
-**URL 类 sink 另有一条判据。** `a.href`、`img.src`、`location.href` 这些接收的是 URL，
-而 `javascript:` 伪协议必须占满整个 URL 才生效。落在 `/page?x=<污点>` 中间就只是一段文本。
+**URL-class sinks have one more criterion.** `a.href`, `img.src` and `location.href`
+receive a URL, and the `javascript:` pseudo-protocol only takes effect if it fills the
+whole URL. Landing in the middle of `/page?x=<taint>` makes it just a piece of text.
 
-这条不做的后果实测过：很多站点会把当前页面的 URL 拼回到某个链接里（语言切换、分享按钮、canonical），
-于是往地址里加任何一个参数，它都会出现在某个 `a.href` 里。一个站点因此报出两百多条
-"任意参数流入 a.href"，全是噪声。
+The cost of not doing this was measured: many sites splice the current page URL back into
+some link (a language switcher, a share button, canonical), so adding any parameter at all
+to the address makes it show up in some `a.href`. One site reported more than two hundred
+"any parameter flows into a.href" items because of it, all of them noise.
 
-判据是：污点占住取值开头就报，否则必须实际确认执行才报。
-不能只看探针位置 —— 批量探针往片段里放了很多污点，"整段片段"这条位置上污点天然不在开头，
-但真实载荷 `#javascript:alert(1)` 是在开头的，只看位置会误杀真漏洞。
+The criterion is: report it when the taint occupies the start of the value, otherwise only
+report it once execution is actually confirmed. The probe position alone is not enough to
+go on -- a batch probe puts many taints into the fragment, and at the "whole fragment"
+position the taint is naturally not at the start, yet the real payload
+`#javascript:alert(1)` is at the start, so going by position alone kills real
+vulnerabilities.
 
-**同一种数据流最多报四条。** 站点页面由同一套模板生成时，同一条数据流会在几十个页面上重复。
-每种留几个实例够定位了，其余折叠成一行统计。
+**At most four items are reported per data flow.** When a site's pages come out of one
+template, the same data flow repeats on dozens of pages. A few instances of each are enough
+to locate it; the rest are folded into one statistics line.
 
-**跨框架执行也能抓到。** 载荷在 `srcdoc` 或动态 iframe 里执行时，调用的是那个框架自己的
-`alert`，父页面的钩子看不到。解决办法有两条：钩子记录事件时同时往顶层窗口写一份，
-再加上监听浏览器级别的原生对话框事件兜底。
-
----
-
-## 资产收集：从一个域名到注入点
-
-一个扫描器能报出多少漏洞，上限不在判定逻辑，而在**它到底看见了多少入口**。
-参数没被发现，后面再准的上下文分析也无处可用。所以只给一个裸域名时，
-真正的工作量在前半程：
-
-```
-一个域名 / 通配符
-   │
-   ├─ ① 子域发现     证书透明度、被动 DNS（crt.sh、CertSpotter、HackerTarget）
-   │
-   ├─ ② 主机筛选     存活探测 · 内网地址过滤 · 按响应指纹归并重复站点
-   │
-   ├─ ③ 地址收集     历史归档：Wayback、Common Crawl、OTX、URLScan（不碰目标）
-   │                 页面渲染 · 运行期网络抓取 · 打包脚本里的端点与参数
-   │                 robots / sitemap · 表单与链接 · 技术指纹的已知入口
-   │
-   ├─ ④ 端点归并     按签名去重，按"带参数优先"排序分配预算
-   │
-   └─ ⑤ 注入点       同一路径上的同一参数只测一次
-```
-
-每一步都在做减法，不是因为"少即是好"，而是预算有限：几万条归档地址直接扔进队列，
-请求会被同一批参数的重复组合吃光。实测一个真实域名，93 个子域筛到 24 个值得扫的主机
-只花了 16 秒；另一个站点的归档地址按端点签名归并后，5199 个"注入点"里九成以上
-是重复。
-
-两条路子值得单独一提，因为它们拿到的东西别处拿不到：
-
-**历史归档全程不向目标发请求**，目标侧完全无感，却能查到已经下线、服务端其实还能
-访问的老接口，以及每条地址真实用过的参数名 —— 参数名恰恰是主动爬虫最难拿全的东西。
-
-**运行期网络抓取**是最可靠的一类发现：页面自己会把真实接口连同真实参数原样发出去，
-监听记录即可，不存在猜错的问题。
-
-这一整段只读公开记录和应用自己暴露的东西，不猜、不爆破目录。需要对已知端点批量
-试探候选参数名时，用 `--param-fuzz` 显式开启 —— 它请求量大也容易触发防护，默认关闭。
-
-下面两节是这条链路的展开：[通配符扫描](#通配符扫描)讲 ①②，
-[侦察能力](#侦察能力)讲 ③④，连同每处取舍是怎么踩出来的。
+**Cross-frame execution is caught too.** When a payload executes inside `srcdoc` or a
+dynamic iframe, it calls that frame's own `alert`, which the parent page's hook cannot see.
+There are two remedies: when the hook records an event it also writes a copy to the
+top-level window, plus listening for browser-level native dialog events as a fallback.
 
 ---
 
-## 通配符扫描
+## Asset collection: from one domain to injection points
 
-目标可以直接给一个通配符，扫描器会把这个域名下的主机找出来再逐个扫：
+How many vulnerabilities a scanner can report is capped not by its verdict logic but by
+**how many entry points it actually saw**. If a parameter is never discovered, no amount of
+accurate context analysis later has anywhere to be applied. So when all you give it is a
+bare domain, the real work is in the first half:
+
+```
+one domain / wildcard
+   │
+   ├─ 1. subdomain discovery   certificate transparency, passive DNS (crt.sh, CertSpotter, HackerTarget)
+   │
+   ├─ 2. host filtering        liveness probe · internal-address filter · merge duplicate sites by response fingerprint
+   │
+   ├─ 3. URL collection        web archives: Wayback, Common Crawl, OTX, URLScan (does not touch the target)
+   │                           page rendering · runtime network capture · endpoints and parameters inside bundled scripts
+   │                           robots / sitemap · forms and links · known entry points from technology fingerprints
+   │
+   ├─ 4. endpoint merging      dedupe by signature, allocate the budget sorted "with parameters first"
+   │
+   └─ 5. injection points      the same parameter on the same path is tested only once
+```
+
+Every step subtracts, not because "less is better" but because the budget is finite: throw
+tens of thousands of archive URLs straight into the queue and the requests get eaten by
+repeated combinations of the same parameters. Measured on a real domain, filtering 93
+subdomains down to 24 hosts worth scanning took only 16 seconds; on another site, after
+merging the archive URLs by endpoint signature, more than nine tenths of the 5199
+"injection points" were duplicates.
+
+Two of these routes deserve a separate mention, because what they get cannot be had
+anywhere else:
+
+**Web archives never send a single request to the target**, so the target side notices
+nothing at all, yet they turn up old interfaces that have been taken down but are in fact
+still reachable on the server, plus the parameter names each URL really used -- and
+parameter names are exactly what an active crawler finds hardest to collect in full.
+
+**Runtime network capture** is the most reliable class of discovery: the page itself sends
+out the real interfaces together with the real parameters verbatim, so you only have to
+listen and record, and there is no question of guessing wrong.
+
+This whole stage only reads public records and what the application exposes itself; it does
+not guess and does not brute-force directories. When you want to try candidate parameter
+names in bulk against known endpoints, turn it on explicitly with `--param-fuzz` -- it is
+request-heavy and trips protection easily, so it is off by default.
+
+The next two sections expand this chain: [Wildcard scanning](#wildcard-scanning) covers 1
+and 2, [Reconnaissance](#reconnaissance) covers 3 and 4, together with how each trade-off
+was arrived at the hard way.
+
+---
+
+## Wildcard scanning
+
+The target can be given as a wildcard directly; the scanner finds the hosts under that
+domain and then scans them one by one:
 
 ```bash
 ./rscan "*.example.com" --max-hosts 40 --pages-per-host 40
 ```
 
-分三步走，每一步都在做减法：
+It goes in three steps, each of them subtracting:
 
-**找齐。** 从 crt.sh、CertSpotter、HackerTarget 把子域收集出来。
+**Collect them all.** Gather the subdomains from crt.sh, CertSpotter and HackerTarget.
 
-**探活。** 逐个解析并请求。不解析的丢掉；解析到内网地址的丢掉，
-从公网侧根本够不着，发请求只会一路超时；被防护拦下的也标出来。
+**Probe for liveness.** Resolve and request each one. Drop those that do not resolve; drop
+those that resolve to an internal address, since they cannot be reached from the public
+side at all and a request would only time out all the way; those blocked by the WAF are
+flagged too.
 
-**注入点按参数去重。** 同一个路径上的同一个参数只测一次。
-这一条看着平常，实际影响巨大：端点签名里含全部参数名，于是 `?a=1` 和 `?a=1&b=2`
-算两个端点，参数 `a` 就被测两遍。归档数据里一个路径往往有几十种参数组合，
-实测某站点因此撑出 5199 个注入点，九成以上是同一批参数的重复。
-路径归一也补强了，8 位起的十六进制串、UUID、随机令牌段都会归并 ——
-某图片服务用 25 位大写十六进制 ID，不归一的话每张图都算一个独立端点。
+**Injection points are deduplicated by parameter.** The same parameter on the same path is
+tested only once. The rule looks ordinary and matters enormously: an endpoint signature
+contains all the parameter names, so `?a=1` and `?a=1&b=2` count as two endpoints and
+parameter `a` gets tested twice. In archive data one path often has dozens of parameter
+combinations; measured on one site, that blew up to 5199 injection points, more than nine
+tenths of them repeats of the same set of parameters. Path normalisation was strengthened
+too: hexadecimal strings of 8 characters or more, UUIDs and random token segments are all
+merged -- one image service uses 25-character uppercase hexadecimal IDs, and without
+normalisation every image would count as its own endpoint.
 
-**归并。** 按响应指纹把内容一致的主机并成一个。几十个子域共用一个停放页、
-或者一起跳到 www，是非常常见的情况，每个都扫一遍纯属浪费 —— 它们背后是同一套代码。
-指纹取状态码、标题、Server 头和百字节粒度的体积，容得下域名回显和时间戳这类微小差异。
+**Merge.** Hosts whose content is identical are merged into one by response fingerprint.
+Dozens of subdomains sharing one parking page, or all redirecting to www, is extremely
+common, and scanning each of them is pure waste -- the same code sits behind them all. The
+fingerprint takes the status code, the title, the Server header and the size at
+hundred-byte granularity, which leaves room for small differences such as a reflected
+domain name or a timestamp.
 
-实测一个真实域名：
+Measured on a real domain:
 
-| 阶段 | 数量 |
+| Stage | Count |
 | --- | --- |
-| 子域发现 | 93 |
-| 内容重复（已归并） | 29 |
-| 不可达 | 27 |
-| 被防护拦截 | 10 |
-| 解析到内网地址 | 3 |
-| **值得扫描** | **24** |
+| subdomain discovery | 93 |
+| duplicate content (merged) | 29 |
+| unreachable | 27 |
+| blocked by the WAF | 10 |
+| resolved to an internal address | 3 |
+| **worth scanning** | **24** |
 
-93 个减到 24 个，探测只花了 16 秒。筛出来的里面有 `recette.esigate`、
-`qa.souscription`、`rct-smartconnect` 这类预发布环境，防护通常比生产弱。
+93 down to 24, and the probing took only 16 seconds. Among those that came through were
+pre-release environments such as `recette.esigate`, `qa.souscription` and
+`rct-smartconnect`, whose protection is usually weaker than production's.
 
-**每个主机单独限量。** `--pages-per-host` 是必须的：几十个主机共用一份全局页数预算，
-其中随便一个内容站点就能把预算吃光，剩下的主机连首页都轮不到。
+**Each host gets its own limit.** `--pages-per-host` is a necessity: dozens of hosts share
+one global page budget, and any one content-heavy site among them can eat the whole budget,
+leaving the remaining hosts without even a turn at their home page.
 
-企业内网里扫描时加 `--allow-private`，否则解析到内网地址的主机会被当作够不着而跳过。
+Add `--allow-private` when scanning inside a corporate network, otherwise hosts that
+resolve to an internal address are treated as unreachable and skipped.
 
 ---
 
-## 侦察能力
+## Reconnaissance
 
-扫描器的上限由它能发现多少入口决定。只给一个裸域名时，路径和参数都要靠自己挖出来。
-rscan 用五条独立的路子，互相补位：
+A scanner's ceiling is decided by how many entry points it can discover. Given only a bare
+domain, it has to mine out the paths and the parameters by itself. rscan uses five
+independent routes that cover for each other:
 
-**历史归档。** 开扫之前先向 Wayback Machine、Common Crawl、AlienVault OTX、URLScan.io
-查询这个域名被归档过的地址。全程不向目标发一个请求，目标侧完全无感。
+**Web archives.** Before the scan starts, query Wayback Machine, Common Crawl, AlienVault
+OTX and URLScan.io for the archived URLs of this domain. Not a single request goes to the
+target, so the target side notices nothing at all.
 
-价值在两处：归档里常有已经下线、但服务端其实还能访问的老接口；
-每条历史地址都带着真实用过的参数名，而参数名恰恰是主动爬虫最难拿全的东西。
-实测一个金融站点查回 27218 条地址，里面有 `sessionDataKey`、`commonAuthCallerPath`、
-`relyingParty`、`tenantDomain` 这些认证参数，还有 `q6`、`x1`、`esl-k` 这类
-任何字典里都不会有的业务参数。
+The value lies in two places: archives often hold old interfaces that have been taken down
+but are in fact still reachable on the server; and every historical URL carries the
+parameter names that were really used, and parameter names are exactly what an active
+crawler finds hardest to collect in full. Measured on a finance site, 27218 URLs came back,
+among them authentication parameters such as `sessionDataKey`, `commonAuthCallerPath`,
+`relyingParty` and `tenantDomain`, plus business parameters like `q6`, `x1` and `esl-k`
+that no word list would ever contain.
 
-几万条地址不能直接扔进扫描队列。按端点签名归并之后是 7972 个不同端点，
-再按"带参数的优先"排序取前 9600 个（配额跟 `--max-requests` 走），产出上万个注入点。
-排序这一步很要紧：归档条数超出预算时必然要丢一部分，按先后丢等于随机取样，
-而带参数的端点才是能注入的地方。加上这条之后注入点数涨了 27 倍。
+Tens of thousands of URLs cannot go straight into the scan queue. After merging by endpoint
+signature there are 7972 distinct endpoints, and sorting them "with parameters first" and
+taking the top 9600 (the quota follows `--max-requests`) yields tens of thousands of
+injection points. The sorting step matters a great deal: when the number of archived
+entries exceeds the budget some of them must be dropped, and dropping by arrival order
+amounts to a random sample, while endpoints with parameters are the places that can be
+injected. Adding this rule multiplied the injection point count by 27.
 
-但排序不能一路排到底、直接砍前 N 个。把手头全部真实站点报告统计了一遍，
-12 条反射型发现里有 **10 条（83%）出自"参数名认不出来"那一档** ——
-`centerLatitude`、`dtm_source`、`idx`、`sm` 这类站点自造的名字。
-`q`、`search`、`page` 这些开发者天天看见、也天天在防；没人记得的参数才没人转义。
-纯排序的后果是高分端点一超配额，低分那一档一个都进不去（实测某大型门户：
-25927 个端点、配额 914，低分档零名额）。所以低分档有 50% 的保底名额。
+But the sort cannot simply run all the way down and cut the top N. Counting across every
+real-site report on hand, **10 of the 12 Reflected findings (83%) came from the "parameter
+name unrecognisable" band** -- site-invented names like `centerLatitude`, `dtm_source`,
+`idx` and `sm`. `q`, `search` and `page` are what developers see every day and guard
+against every day; it is the parameters nobody remembers that nobody encodes. The
+consequence of a pure sort is that once the high-scoring endpoints exceed the quota, not
+one from the low-scoring band gets in (measured on a large portal: 25927 endpoints, quota
+914, zero slots for the low band). So the low band has a guaranteed 50% of the slots.
 
-**Common Crawl 直接读索引文件，不走它的查询接口。** `index.commoncrawl.org`
-长期不可用——实测连着两天、三次测量、换本机代理再试，一律连接超时零字节，
-而同一个代理下 example.com 秒回，挂的是它自己。但索引数据好好地放在
-`data.commoncrawl.org` 这个 CDN 上，七百毫秒就能连上。
+**Common Crawl is read straight from the index files, not through its query API.**
+`index.commoncrawl.org` has been unavailable for a long time -- measured over two
+consecutive days, three measurements, retried through a different local proxy, always a
+connect timeout with zero bytes, while example.com came back instantly through the same
+proxy: the broken thing is its own service. But the index data sits safely on the
+`data.commoncrawl.org` CDN, reachable in seven hundred milliseconds.
 
-索引的组织方式让"只取需要的那部分"成为可能：`cluster.idx` 是按 SURT 键排序的
-块索引，`cdx-000NN.gz` 是三百个分片、每段独立压缩可单独解压。所以做法是对
-`cluster.idx` 做 Range 二分定位，再 Range 取回目标域名对应的那几段——
-只下几十 MB，而不是 114 MB 的全量索引。
+The way the index is organised makes "fetch only the part you need" possible:
+`cluster.idx` is a block index sorted by SURT key, and `cdx-000NN.gz` is three hundred
+shards, each segment compressed independently and decompressible on its own. So the
+approach is a Range binary search over `cluster.idx`, then Range requests for the few
+segments belonging to the target domain -- only tens of MB to download instead of the full
+114 MB index.
 
-实测对比（同一个大型门户站点）：
+Measured comparison (the same large portal site):
 
-| | Wayback | Common Crawl（直读索引） |
+| | Wayback | Common Crawl (index read directly) |
 | --- | --- | --- |
-| 地址数 | 52555 | **61345** |
-| 不同端点 | — | **32520** |
-| 耗时 | 2 分 12 秒 | **18 秒** |
-| 带参数比例 | 低 | **60%** |
+| URLs | 52555 | **61345** |
+| distinct endpoints | -- | **32520** |
+| time taken | 2 min 12 s | **18 s** |
+| share with parameters | low | **60%** |
 
-差别的根源是两家索引的性质不同：Wayback 记的是"任何人存过的任何快照"，
-于是几百万篇用户博客文章把键空间淹掉；Common Crawl 记的是
-"这一轮真正抓过的页面"，密度高得多，带查询串的地址一条不少。
+The difference comes from the different nature of the two indexes: Wayback records "any
+snapshot anyone ever saved", so millions of user blog posts flood the key space; Common
+Crawl records "the pages actually crawled in this round", which is far denser and loses
+none of the URLs carrying a query string.
 
-两个参数是踩出来才定下来的：
+Two parameters were only settled the hard way:
 
-- **能全取就全取，不抽样。** 取前 N 个块会按 SURT 字母序截断
-  （跟 Wayback 当初 `limit=` 是同一个毛病）；改成均匀抽样后，
-  158 个块里抽 8 个仍然是 5% 采样率，对任何具体端点还是抽奖。
-- **按年份铺开取三期，不是取最近三期。** 同一个域名在各期里的抓取量差一个
-  数量级：实测某门户在 2024 年那期占 158 个块，到 2026 年只剩 17 个。
-  而老批次里那些已经下线、服务端却还能访问的接口，恰恰是最容易出货的。
+- **Fetch everything when everything can be fetched; do not sample.** Taking the first N
+  blocks truncates by SURT alphabetical order (the same flaw Wayback's `limit=` had
+  originally); after switching to uniform sampling, 8 blocks out of 158 is still a 5%
+  sampling rate, which for any specific endpoint is still a lottery.
+- **Take three crawls spread across the years, not the three most recent.** How much of
+  one domain was crawled differs by an order of magnitude between crawls: measured on one
+  portal, the 2024 crawl covered 158 blocks and by 2026 only 17 were left. And the
+  interfaces in the older batches that have been taken down but are still reachable on the
+  server are exactly the ones most likely to pay out.
 
-**逐个主机查，小主机一条不漏。** 归档索引按"主机名倒写 + 路径"排序，
-各主机占的区间大小差几千倍。实测一个大型门户（`*.example.com`）共 40472 页：
+**Query host by host, so no small host loses a single entry.** The archive index is sorted
+by "hostname reversed + path", and the size of the range each host occupies differs by a
+factor of thousands. Measured on a large portal (`*.example.com`), 40472 pages in all:
 
-| 主机 | 页数 |
+| Host | Pages |
 | --- | --- |
 | blog.example.com | 5563 |
 | cafe.example.com | 2610 |
 | search.example.com | 701 |
 | admin.pay.example.com | 2 |
-| sh.game / gf.game / isale.land | 各 1 |
+| sh.game / gf.game / isale.land | 1 each |
 
-一次查整个域只能抽样二十几个点，而前三大主机就占掉 97% 的键空间 ——
-抽样点几乎必然全落进巨站内部，小主机根本没有被抽中的机会。
-那不是运气不好，是结构性的。而小主机恰恰最值钱：`admin.pay`、`api-guestbook`、
-`apis.fleamarket` 这些管理后台和接口站防护更弱，也少有人扫。
+Querying the whole domain at once can only sample twenty-odd points, and the three largest
+hosts take up 97% of the key space -- the sample points almost inevitably all land inside
+the giant sites, and a small host has no chance of being picked at all. That is not bad
+luck, it is structural. And the small hosts are exactly the valuable ones: admin back ends
+and API sites like `admin.pay`, `api-guestbook` and `apis.fleamarket` have weaker
+protection and are rarely scanned.
 
-所以域级查询之后再按主机各查一遍。32 页以内的整个取回，一条不落；
-更大的留给域级抽样（它们的归档以内容页为主，接口面反而不大）。
-实测九个主机 76 秒，八个完整取回共 9019 条，其中就有本项目早先报出过的
-那条反射型漏洞所在的端点 —— 它挂在一个归档里只有一页的活动站上。
-现在是确定性取回，不再靠抽样运气。
+So after the domain-level query, each host is queried again on its own. Hosts with 32 pages
+or fewer are fetched in their entirety, not one entry missed; larger ones are left to the
+domain-level sample (their archives are mostly content pages, and their interface surface
+is in fact not large). Measured across nine hosts in 76 seconds, eight were fetched in full
+for 9019 entries in all, and among them was the endpoint of the Reflected vulnerability
+this project reported earlier -- it hung on a campaign site with only one page in the
+archives. It is a deterministic fetch now, no longer a matter of sampling luck.
 
-内网目标会自动跳过这一步。那些服务查不到任何东西，而"我们正在扫这个域名"
-这件事本身反倒泄露给了第三方。
+Internal targets skip this step automatically. Those services would turn up nothing, while
+the fact that "we are scanning this domain" would itself be leaked to a third party
+instead.
 
-**证书透明度与被动 DNS。** `--passive-subdomains` 会额外查询 crt.sh、CertSpotter、
-HackerTarget，把目标的子域挖出来。查出来的子域还有第二个用处：
-上面那一步会拿它们逐个去查归档。同一个站点实测查出 182 个子域，其中不乏
-`rct-`、`int-`、`www-pp` 这类预发布和内部环境 —— 这类资产往往防护更弱。
-发现的子域仍要过作用域闸门：归档里查得到不等于你有权扫描它。
+**Certificate transparency and passive DNS.** `--passive-subdomains` additionally queries
+crt.sh, CertSpotter and HackerTarget to mine out the target's subdomains. The subdomains
+found have a second use: the step above queries the archives for each of them. Measured on
+the same site, 182 subdomains came back, plenty of them pre-release and internal
+environments such as `rct-`, `int-` and `www-pp` -- assets of that kind usually have weaker
+protection. Discovered subdomains still have to pass the scope gate: being findable in an
+archive does not mean you are authorised to scan it.
 
-**页面渲染。** 每个页面都交给无头浏览器真正跑一遍，从渲染后的 DOM 提取链接。
-现代前端把整个站点做成一个空壳，服务端返回的 HTML 只有一个挂载点和一段 bundle 引用，
-只解析原始 HTML 的爬虫在这种站点上一条链接都找不到。
+**Page rendering.** Every page is handed to a headless browser and really run, and links
+are extracted from the rendered DOM. A modern front end turns the whole site into an empty
+shell: the HTML the server returns holds nothing but a mount point and a bundle reference,
+and a crawler that only parses the raw HTML finds not one link on such a site.
 
-**运行期网络抓取。** 页面跑起来时，它自己会把真实的接口连同真实的参数原原本本发出去，
-监听记录即可。这是最可靠的一类发现：端点确实存在，参数名和取值都是业务本来就在用的，
-不存在猜错的问题。实测一个前端渲染的站点，这条路子把端点数从 16 个提到了 40 个。
+**Runtime network capture.** When the page runs, it sends out the real interfaces together
+with the real parameters exactly as they are, and you only have to listen and record. This
+is the most reliable class of discovery: the endpoint definitely exists, and the parameter
+names and values are the ones the business already uses, so there is no question of
+guessing wrong. Measured on a front-end-rendered site, this route raised the endpoint count
+from 16 to 40.
 
-**脚本里的端点与参数。** 应用自己的代码里写着每个端点接受哪些参数，照着读就行。
-真实案例里的一段代码长这样：
+**Endpoints and parameters inside scripts.** The application's own code states which
+parameters each endpoint accepts, and all you have to do is read it. A piece of code from a
+real case looks like this:
 
 ```js
 "/in/imageReader.xhtml?id=" ... .concat(a ? "&ark=/ark:/".concat(a) : "")
 ```
 
-路径和参数名写在同一次 URL 拼接里，相距 63 个字符。按邻近关系把它们关联起来，
-就得到了 `/in/imageReader.xhtml` 接受 `id`、`ark`、`highlight` 三个参数。
-其中 `ark` 既不在任何链接里也不在任何表单里，只存在于这段打包后的代码中。
+The path and the parameter names are written in the same URL concatenation, 63 characters
+apart. Associating them by proximity gives you that `/in/imageReader.xhtml` accepts the
+three parameters `id`, `ark` and `highlight`. Of these, `ark` is in no link and in no form;
+it exists only in this bundled code.
 
-**robots.txt 与 sitemap。** 一共几个请求，换来一批平时爬不到的路径。
-robots 的 `Disallow` 条目尤其有价值：站点主动写出来不让爬的地方，
-往往正是后台、导出接口、调试页面。
+**robots.txt and sitemap.** A handful of requests in all, in exchange for a batch of paths
+a crawl would not normally reach. The `Disallow` entries in robots are especially valuable:
+the places a site goes out of its way to declare off limits to crawlers are often exactly
+the back end, the export interfaces and the debug pages.
 
-**表单与链接。** 最传统的一条，但表单的 `action` 必须单独加进抓取队列 ——
-很多搜索页只有表单指过去，没有任何 `a` 标签链到它。
+**Forms and links.** The most traditional route, but a form's `action` has to be added to
+the crawl queue separately -- many search pages are only pointed at by a form, with no `a`
+tag linking to them at all.
 
-**技术指纹与已知入口。** 有些主机根本没有可爬的内容。一个 API 网关的根路径可能只返回：
+**Technology fingerprints and known entry points.** Some hosts have no crawlable content
+whatsoever. The root path of an API gateway may return nothing but:
 
 ```json
 {"fault":{"code":404,"type":"Status report","message":"Not Found"}}
 ```
 
-页面上零链接零表单零脚本，前面五条路子全部失效。但这段错误结构本身就是证据 ——
-它是 WSO2 的标准输出格式。认出产品之后，就知道它会暴露哪些端点：
-`/authenticationendpoint/error.do` 接受 `status` 和 `statusMsg`，
-后者直接渲染进 HTML。实测这条路子是这类主机唯一的入口来源。
+Zero links, zero forms, zero scripts on the page, and all five routes above fail. But that
+error structure is itself the evidence -- it is WSO2's standard output format. Once the
+product is identified, you know which endpoints it exposes:
+`/authenticationendpoint/error.do` accepts `status` and `statusMsg`, and the latter is
+rendered straight into the HTML. Measured in practice, this route is the only source of
+entry points for hosts of this kind.
 
-收录标准是三条：路径写在产品文档或公开资料里、无需认证可访问、参数取值会进入页面。
-目前覆盖 14 个产品、34 条入口，和动辄几万条的目录字典是完全不同的东西 ——
-只对**识别出来的**产品探测，而且每个产品只有十来条。
+There are three criteria for inclusion: the path is written in the product documentation or
+in public material, it is reachable without authentication, and the parameter value reaches
+the page. 14 products and 34 entry points are covered so far, which is an entirely
+different thing from a directory word list of tens of thousands of entries -- only
+**identified** products are probed, and each product has only a dozen or so entries.
 
-这几条都是在读应用自己暴露出来的东西，或是读公开记录，不是猜。
-需要对已知端点批量试探候选参数名时，用 `--param-fuzz` 显式开启，
-它会产生较多请求也容易触发防护，所以默认关闭。
+All of these routes read what the application exposes itself, or read public records; they
+do not guess. When you want to try candidate parameter names in bulk against known
+endpoints, turn it on explicitly with `--param-fuzz`; it produces a good many requests and
+trips protection easily, so it is off by default.
 
 ---
 
-## 快速开始
+## Quick start
 
-不想装 Go 的话，[Releases](https://github.com/r1s1226/rscan/releases) 里有各平台的预编译包
-（Windows / Linux / macOS，x86-64 与 arm64），解开就能跑，同时附了 `SHA256SUMS.txt` 供校验。
+If you would rather not install Go, [Releases](https://github.com/r1s1226/rscan/releases)
+has pre-built packages for every platform (Windows / Linux / macOS, x86-64 and arm64) that
+run as soon as they are unpacked, with `SHA256SUMS.txt` alongside for verification.
 
-装了 Go 的话：
+If you do have Go:
 
 ```bash
 go install github.com/r1s1226/rscan/cmd/rscan@latest
 ```
 
-或者从源码编译：
+Or build from source:
 
 ```bash
 go build -o rscan ./cmd/rscan
 ```
 
-另外需要本机装有 Chrome 或 Edge。没有也能跑，但会自动降级：
-DOM 型检测不可用，置信度最高只到 probable，前端渲染的站点也爬不动。
-浏览器装在非常规位置时用 `--browser-path` 指出来。
+Chrome or Edge also has to be installed on the machine. It will still run without one, but
+it degrades automatically: DOM detection is unavailable, confidence reaches probable at
+most, and front-end-rendered sites cannot be crawled either. Point `--browser-path` at the
+browser when it is installed somewhere unusual.
 
-先拿内置靶场验证工具本身：
+First verify the tool itself against the bundled practice target:
 
 ```bash
 go build -o rscan-testapp ./cmd/rscan-testapp && ./rscan-testapp -addr 127.0.0.1:18080
 ```
 
-另开一个终端：
+In another terminal:
 
 ```bash
 ./rscan http://127.0.0.1:18080/ --rate 0 --html report.html
 ```
 
-靶场里既有真实漏洞也有防护正确的端点，两边都要验：前者要全找出来，后者要一条不报。
+The practice target holds both real vulnerabilities and endpoints where the protection is
+correct, and both sides have to be checked: every one of the former has to be found, and
+not one of the latter reported.
 
-扫一个真实站点：
+Scan a real site:
 
 ```bash
 ./rscan https://target.example.com/ --html report.html --json report.json
 ```
 
-扫需要登录的系统：
+Scan a system that requires a login:
 
 ```bash
 ./rscan https://app.example.com/ --cookie "session=abc123" -H "X-Tenant-Id: 88"
@@ -382,366 +460,467 @@ go build -o rscan-testapp ./cmd/rscan-testapp && ./rscan-testapp -addr 127.0.0.1
 
 ---
 
-## Web 界面
+## Web UI
 
-命令行之外还有一个本地图形界面，适合盯着扫描跑，或者回头翻历史：
+Besides the command line there is a local graphical interface, good for watching a scan run
+or for going back through the history later:
 
-![rscan 的本地 Web 界面：实时统计、逐行进度、发现一条列一条](docs/ui.png)
+![rscan's local web UI: live counters, line-by-line progress, every finding listed as it arrives](docs/ui.png)
 
 ```bash
 ./rscan serve
 ```
 
-它会打印一个带凭据的地址，并自动用默认浏览器打开：
+It prints an address carrying a credential and opens it in the default browser
+automatically:
 
 ```
-rscan 界面已启动
+rscan UI started
 
   http://127.0.0.1:7317/?token=ccc48ecde71da9487dc4425f739894e1
 
-数据目录: /home/you/.config/rscan
-内存上限: 8 GiB (--mem-limit 可调)
-按 Ctrl+C 结束。
+data directory: /home/you/.config/rscan
+memory limit: 8 GiB (adjustable with --mem-limit)
+Press Ctrl+C to finish.
 ```
 
-三个页面：
+Three pages:
 
-| 页面 | 内容 |
+| Page | Contents |
 | --- | --- |
-| 新建扫描 | 目标、七个开关、高级参数；默认值与命令行是同一份 |
-| 进行中 | 实时统计、逐行进度、发现一条弹一条，可随时停止 |
-| 历史 | 全部扫描记录，存在本机，可展开看每条发现的完整证据 |
+| New scan | target, seven switches, advanced parameters; the defaults are the same ones as on the command line |
+| Running | live counters, line-by-line progress, a toast for every finding, can be stopped at any time |
+| History | every scan record, stored on this machine, expandable to see the full evidence for each finding |
 
-界面跟随系统深浅色，中英双语。扫描始终在这台机器上跑，请求从你自己的 IP 发出 ——
-赏金项目常要求登记扫描来源 IP，托管式扫描做不到这一点。
+The interface follows the system light/dark setting and is English-only. The scan always
+runs on this machine and the requests go out from your own IP -- bounty programmes often
+require the scan source IP to be registered, which a hosted scanner cannot do.
 
-**地址里那串 `token=` 必须带上。** 它不是授权码，是一道防跨站的本机凭据：
-服务只监听回环地址，但本机浏览器里任何一个页面都能往回环发请求 —— 没有这道凭据，
-你随手打开的某个网站就能在后台驱动这台扫描器去扫它指定的目标，用的还是你自己的 IP。
-手敲 `127.0.0.1:7317` 进去只会看到一个说明页，因为页面骨架是静态文件、不走凭据，
-而所有接口都要。凭据每次启动都会换新。
+**The `token=` string in the address has to be included.** It is not a licence, it is a
+local anti-CSRF credential: the service only listens on loopback, but any page in the
+browser on this machine can send requests to loopback -- without this credential, some
+website you happen to open could drive this scanner at targets of its choosing in the
+background, from your own IP. Typing `127.0.0.1:7317` by hand only shows an explanatory
+page, because the page skeleton is a static file and needs no credential, while every API
+does. The credential is new on every start.
 
-要在别的机器上用，自己套一层 SSH 隧道，不要把端口直接敞开：扫描器能对任意目标
-发请求，暴露出去等于开了个代理。
+To use it from another machine, wrap an SSH tunnel around it yourself; do not expose the
+port directly: the scanner can send requests at any target, so exposing it amounts to
+running an open proxy.
 
 ---
 
-## 扫描流程
+## How a scan runs
 
 ```
-robots/sitemap  ┐
-页面渲染         ├→  入口发现  →  无害探针  →  上下文与字符分析  →  报告
-运行期网络抓取    │                                    ↓
-脚本端点读取      │                          (--confirm) 载荷验证 + 浏览器确认
-表单与链接       ┘
+robots/sitemap           ┐
+page rendering           ├→  entry discovery  →  harmless probe  →  context and character analysis  →  report
+runtime network capture  │                                          ↓
+script endpoint reading  │                                          (--confirm) payload verification + browser confirmation
+forms and links          ┘
 ```
 
-过程中终端会逐条显示正在扫的 URL 和参数：
+While it runs, the terminal shows the URL and the parameter being scanned, one line at a
+time:
 
 ```
-  [  17/  70] GET  target.example.com/in/imageReader.xhtml   id          无回显
-  [  18/  70] GET  target.example.com/in/imageReader.xhtml   ark         可注入 (回显 3 处)
-  [  19/  70] GET  target.example.com/in/imageReader.xhtml   highlight   可注入 (回显 1 处)
+  [  17/  70] GET  target.example.com/in/imageReader.xhtml   id          no reflection
+  [  18/  70] GET  target.example.com/in/imageReader.xhtml   ark         injectable (reflected at 3 sites)
+  [  19/  70] GET  target.example.com/in/imageReader.xhtml   highlight   injectable (reflected at 1 sites)
 ```
 
-报告里每条结果长这样：
+Each result in the report looks like this:
 
 ```
-参数: ark (query)   上下文: 脚本字符串   置信度: 可注入 (未打载荷)
-存活字符: <>"'`/(){};=:-+&$* ,
-被过滤:   \ -> (删除)
-建议手工验证 (扫描器并未发送):
+parameter: ark (query)   context: JS string   confidence: injectable (no payload sent)
+chars kept: <>"'`/(){};=:-+&$* ,
+filtered:   \ -> (deleted)
+verify by hand (the scanner did not send these):
   </script><svg onload=alert(1)>
   ";alert(1);//
   "-alert(1)-"
   "-import('data:application/javascript;base64,YWxlcnQoMSk=')-"
-探针地址: https://target.example.com/in/imageReader.xhtml?ark=gu3s6la%3C...
+probe URL: https://target.example.com/in/imageReader.xhtml?ark=gu3s6la%3C...
 ```
 
 ---
 
-## 即时报告与落档
+## Instant reporting and live-write
 
-发现一个注入点就立刻报出来并写进文件，不等扫完。终端上是这样：
+An injection point is reported and written into a file the moment it is found, without
+waiting for the scan to end. In the terminal it looks like this:
 
 ```
-  >>> 发现 #1  [高危 / 反射型]
+  >>> finding #1  [High / Reflected]
       GET https://target.com/search?q=hello
-      参数 q   上下文 脚本字符串
-      存活字符 <>"'`/(){};=:-+&$* ,
-      建议 ";alert(1);//
+      parameter q   context JS string
+      chars kept <>"'`/(){};=:-+&$* ,
+      suggestion ";alert(1);//
 ```
 
-扫描过程中每个参数都会刷一行进度，发现结果的那一刻必须能从这些行里跳出来，
-所以用的是独立的多行块而不是又一行进度。
+Every parameter refreshes a line of progress during the scan, and the moment a result is
+found it has to stand out from those lines, so an independent multi-line block is used
+rather than one more progress line.
 
-同时落两份文件，默认放在当前目录，按目标和时间命名：
+Two files are written at the same time, in the current directory by default, named after
+the target and the time:
 
-- `rscan-<目标>-<时间>.jsonl` 给程序读，一行一条
-- `rscan-<目标>-<时间>.txt` 给人读，每条都带复现地址、存活字符、建议载荷和 curl 命令
+- `rscan-<target>-<time>.jsonl` for programs to read, one record per line
+- `rscan-<target>-<time>.txt` for humans to read, each entry carrying the reproduction URL, the chars kept, the suggested payload and a curl command
 
-**为什么是 JSONL 而不是 JSON 数组。** 一次完整扫描动辄几十分钟，
-中途被 Ctrl+C、被目标封禁或者机器出问题，已经查到的东西不该跟着没了。
-JSONL 每写一条就是一条完整可解析的记录；JSON 数组要等到结尾的方括号才算合法，
-中断一次整份文件就废了。每条写完还会立刻 fsync，文件里有的就一定还在。
+**Why JSONL and not a JSON array.** A full scan easily takes tens of minutes, and if it is
+Ctrl+C'd part way, banned by the target, or the machine has a problem, what has already
+been found should not disappear with it. With JSONL every line written is one complete,
+parseable record; a JSON array is only valid once the closing bracket arrives, and a single
+interruption ruins the whole file. Each record is also fsynced the moment it is written, so
+whatever is in the file is certainly still there.
 
-**不影响扫描速度。** 实测同一个目标，开关落档都是 13.7 秒 ——
-磁盘写入相比网络请求和页面渲染可以忽略。回调在扫描器的锁之外执行，
-不会让并发的检测协程排队等磁盘。
+**It does not affect scan speed.** Measured on the same target, 13.7 seconds with
+live-write on and off alike -- disk writes are negligible next to network requests and page
+rendering. The callback runs outside the scanner's lock, so concurrent detection goroutines
+never queue up waiting for the disk.
 
-人也可以边扫边验：前面发现的注入点直接拿去手工调，不必干等扫完。
-用 `--out-dir` 改输出位置，`--no-live` 关掉。
-
----
-
-## 安全控制
-
-**作用域限制。** 只有目标主机及其子域在允许范围内，这个判断在爬虫、注入点生成、
-HTTP 传输三处各做一次。重定向目标也要过同样的检查，防止被一个 302 带出授权范围。
-
-**破坏性链接过滤。** 包含 logout、delete、reset-password 这类关键字的链接不会被访问。
-扫描器把自己登出、或触发一次真实删除，在生产环境就是事故。
-
-**请求头伪装。** 默认 User-Agent 是真实 Chrome，并补齐 `Sec-Fetch-*`、`Sec-Ch-Ua-*` 整套头。
-只改 UA 不够：实测同一个目标只换 UA 仍然 403，补齐这套头才放行，
-CDN 校验的是整套请求头的自洽性。无头浏览器也要改，它默认自报 `HeadlessChrome`。
-
-**污点流进地址的查询值里就不算注入点。** 第三方分析像素会把页面地址、标题和
-referrer 塞进统计请求的查询串，于是任何进了地址栏的东西都"流入 innerHTML"。
-这个位置的内容一定会被百分号编码 —— 不编码地址本身就散了 —— 所以尖括号出不来。
-实测某保险站送 `<` 进去出来是 `%253C`，双重编码。命中这条判据时要求
-实际确认执行才报，真能打通的仍然会报成"已确认"。
-
-**上限截断了也必须说出来。** 页数、深度、请求预算三道上限里任何一道真的卡住了抓取，
-结尾就会明说截断了多少、该调哪个参数。不说的话，"未发现漏洞"会被理解成"站点是干净的"，
-实际只看了一部分 —— 和被拦却不吭声是同一类问题。
-
-顺带一提：因上限没去抓的地址，它们 URL 上的参数**依然登记为注入点并会被检测**，
-只是页面本身没抓、不再从它继续往下找链接。所以上限卡的是发现面，不是检测面。
-
-**「探针没回全」不等于「防护有效」。** 全量探针有两百多个字符，真实站点上参数
-常有长度限制或格式校验，探针回不全是常态。把这种情况判成「防护有效」会静默丢掉
-一大批本该报的注入点 —— 实测五个赏金目标 684 处回显被 100% 归进这一类，产出 0 条。
-
-正确做法有三层：截断点之前的字符结论本来就可信，不该整个丢；回不全时用分组短探针
-补问（第一组只测四个最关键的字符、三十多个字符长，截断再狠也大概率整支回来）；
-判词拆成「可注入 / 已正确转义 / 探针未完整回显」三档，后两者分开计数并在结尾分别交代。
-
-**持续被拦要止损。** 按主机记连续被拦次数，到阈值就放弃该主机并在报告里点名。
-用连续次数而不是总数：防护设备一旦认定来源可疑是整体拦截，正常返回一次即清零，
-这样能区分「被盯上了」和「个别请求撞上规则」。不止损的代价实测过 ——
-一次扫描被拦六千七百多次，全程对着防火墙空转，最后还给出「未发现漏洞」。
-
-**被拦时必须说出来。** 被拦之后什么都发现不了，此时输出"未发现漏洞"等于给出虚假的安全结论，
-比直接报错危险得多。扫描器会统计被拦次数，在结果不可信时拒绝说那句话。
-
-**路径段和参数一样是输入。** 面包屑、404 页、canonical 链接、og:url 都会把路径原样印回页面，
-而只盯着参数的扫描器完全看不到这一类。每条路径会测已有的各段加末尾追加一段，
-后者专门覆盖 PATH_INFO 式路由和"把未知路径印出来"的 404 页 ——
-一个查询参数都没有的站点照样可能存在反射型 XSS。默认开启，`--no-path` 关闭。
-
-探针里的 `/` `\` `?` `#` `%` 和空格必须百分号编码，它们在路径里有结构含义；
-其余特殊字符要原样送达，否则测不出它们在路径上下文里到底活不活。
-生成注入点和拼请求 URL 必须共用同一个切分函数，否则"第 N 段"指的不是同一截路径。
-
-**有一类 XSS 必须两个参数一起才打得通。** 参数 a 只剩左尖括号、参数 b 只剩右尖括号，
-逐个测的话两个都会被判成"防护有效"，但只要两处回显挨在一起，
-载荷就能劈成两半分别送入、在页面上拼合。同一段模板把几个参数印在相邻位置很常见，
-按参数逐个测的扫描器一个都发现不了。报告会直接给出拆法：
-`a=<` 且 `b=svg onload=alert(1)>`。默认开启，`--no-combo` 关闭。
-
-这一轮只判断"两处回显是否相邻"，上下文和字符存活一律复用逐参数侦察的结论。
-原因是多个字符探针同时发的时候，前一个探针里的左尖括号会把 HTML 词法状态带歪，
-后一个参数会被误判成落在标签里 —— 所以这里的探针是纯字母数字的。
-
-**路径注入点要按"形状"折叠，不能按路径。** `/blog/文章A` 和 `/blog/文章B` 背后是
-同一个处理器，逐篇测一遍是在重复做同一件事。归一化规则认得出数字 ID、UUID 和哈希，
-但认不出 `recession-proof-retirement-tips` 这种 slug —— 实测一个五百多篇文章的博客
-会撑出一千七百多个路径注入点，全部指向同一段代码，还要和真正值得测的查询参数端点
-抢同一份请求预算。
-
-判据是"同一个父路径的同一个位置上见过几种不同取值"，超过四种就认定为路由占位段，
-之后该位置一律折叠。位置 0 不折叠：顶层段区分的是彼此独立的应用（`/blog`、`/admin`、
-`/api`），混在一起会让整站只剩一个路径注入点，而它的取值本来就有限，不会爆炸。
-
-**抓取和侦察并行，注入点一发现就开测。** 抓一个大站点要几分钟到几十分钟
-（实测 dbs.com 一轮 1441 个页面）。等全部抓完再开测，这段时间里什么结果都看不到，
-中途按停更是什么都没留下。现在注入点一被发现就推给侦察协程，两件事同时跑。
-
-**并行不会加重目标的负担。** 速率、请求预算和同时在途的连接数都由同一个 HTTP
-客户端统一管着：限速是全局令牌桶，在途并发有一道全局闸门。并行只改变了配额在
-两个阶段之间的分配，不改变总量 —— 否则用户设的 `--concurrency` 会被悄悄翻倍，
-那是典型的负优化。守门测试是 `TestClientCapsInFlightRequests`。
-
-代价要说清楚：请求预算是共享的，侦察会和抓取抢配额，所以超大站点最终爬到的页面
-可能比串行时少一些。这个取舍是划算的 —— 与其把预算全花在抓取上、最后一个参数都没测，
-不如早点开始出结果。要回到旧行为用 `--sequential`。`--confirm` 模式不走并行：
-那个模式会真的发攻击载荷，和抓取交织在一起出了问题难以归因。
-
-**打包产物要挖三层，不能只挖首页加载的那一个。** 单页应用的入口页往往只有一个
-`<div id=app>` 和一个脚本，链接一条都没有，光爬 a 标签什么都拿不到。三层分别是：
-
-1. **前端路由表** —— `path: "/user/:id"` 这类配置明写在产物里。React / Vue / Angular
-   三家的写法都收敛到 `path:` 上，一条规则通吃，JSX 的 `<Route path=>` 另算一条。
-   占位段填成具体值才能请求，填 `1` 而不是随机串：数字 ID 真实存在的概率更高，
-   拿到的才是真实页面而不是错误页。
-2. **惰性分包** —— 首页只加载入口那一个分包，其余路由和接口调用都在没被加载的分包里。
-   分包文件名就写在入口脚本中。相对路径要按**脚本自己所在的目录**解析，
-   按页面地址解析会算到站点根下，全部取不到。
-3. **source map 还原** —— `sourcesContent` 装的是打包压缩前的原文，参数名、路由定义、
-   接口常量全以人写的形式摆在那里。压缩产物里变量名全被改成单字母，
-   参数名挖掘的门槛（"这段脚本确实在读 URL"）根本过不去；还原原文后就过得去了。
-
-三层合起来有全局请求预算（默认 30 次），分包之间会互相引用，不设边界会绕着圈
-把整个依赖图走完。
-
-**图形界面：`rscan serve`。** 单个二进制，启动后浏览器打开本地地址即可。
-扫描仍然在这台机器上跑、请求从你自己的 IP 发出 —— 赏金项目常要求登记扫描来源 IP，
-托管式扫描做不到这一点，也会让服务方为每一次扫描担责。
-
-服务只监听回环地址，并且要一次性凭据才放行。本机上任何网页都能访问回环，
-没有这道闸门的话，随便一个页面就能驱动扫描器对任意目标发请求 —— 那就是个开放代理。
-要在别的机器上用请自己套 SSH 隧道，不要把端口直接敞开。
-
-界面上**不提供** `--confirm`（发送真实攻击载荷）和存储型检测两个开关。
-前者会把扫描特征暴露给防护设备，值不值得冒这个险只有人能判断；后者会往目标系统写数据。
-两件事都该在命令行上显式要求，不该是界面上一个容易误点的勾。
-
-命令行和界面跑的是同一套 `internal/engine`。两边各自实现一遍一定会漂移 ——
-命令行上修好的误报，界面上还在。
-
-**侦察只走四条路：爬虫、脚本挖掘、历史归档、技术指纹。** 不做路径和目录爆破。
-代价是明确的：根目录不返回内容、又没有任何外链的纯接口主机，我们发现不了它的入口 ——
-这类主机在归档里同样没有足迹，因为归档是按真实访问量沉淀的。
-遇到这种目标，扫描器会直接说清楚是哪一类情况，而不是建议你加大深度（加大也是零），
-正确做法是用 `--url-file` 把已知接口地址喂进来，它可以不带扫描目标单独使用。
-
-**查历史归档的范围必须贴着作用域。** 归档接口都是排序后截断返回的，
-拿注册域去查一个子域目标，配额会被访问量最大的兄弟子域吃光，
-拿回来的又全部会被作用域挡掉。实测扫 `dg.example.net` 时按 `example.net` 查，
-60000 条返回里属于目标主机的是 0 条。所以地址源按作用域查，子域源才按注册域查。
-
-**默认只打反射型和 DOM 型。** 这两类是实战里的主力，而且全程只读：不往目标写任何数据。
-存储型要往目标库里塞内容，还要额外一轮种子投放和全站重爬，代价和风险都不对等，
-因此改成按需开启（`--stored`）。开启时会在扫描前明确打印告知，写入内容一律带
-`rscan` 前缀便于清理。盲打型同理，只在给了 `--blind-url` 时才发。
-
-**中断保护。** 收到 Ctrl+C 后停止新任务，把已发现的结果写成报告再结束。
+You can also verify while it scans: take an injection point found earlier straight to
+manual work, instead of waiting idly for the scan to end. `--out-dir` changes where the
+output goes, `--no-live` turns it off.
 
 ---
 
-## 命令行参数
+## Safety controls
 
-| 参数 | 默认值 | 说明 |
+**Scope restriction.** Only the target host and its subdomains are inside the permitted
+range, and that judgement is made once each in the crawler, in injection point generation
+and in the HTTP transport. A redirect target has to pass the same check, so that a 302
+cannot carry the scan outside the authorised range.
+
+**Destructive link filtering.** Links containing keywords such as logout, delete or
+reset-password are never visited. A scanner logging itself out, or triggering a real
+deletion, is an incident in production.
+
+**Request header disguise.** The default User-Agent is a real Chrome one, and the full set
+of `Sec-Fetch-*` and `Sec-Ch-Ua-*` headers is filled in. Changing the UA alone is not
+enough: measured on the same target, changing only the UA still gave 403, and only the
+complete set of headers got through, because what the CDN checks is the self-consistency of
+the whole header set. The headless browser has to be changed too; by default it announces
+itself as `HeadlessChrome`.
+
+**A taint flowing into a query value of a URL does not count as an injection point.**
+Third-party analytics pixels stuff the page URL, the title and the referrer into the query
+string of their statistics request, so anything that reached the address bar "flows into
+innerHTML". Content in that position is certain to be percent-encoded -- without encoding,
+the address itself would fall apart -- so angle brackets never come out. Measured on one
+insurance site, sending `<` in came back as `%253C`, doubly encoded. When this criterion
+matches, execution has to be actually confirmed before anything is reported; one that
+really does go through is still reported as "confirmed".
+
+**Truncation by a cap must be said out loud too.** If any one of the three caps -- pages,
+depth, request budget -- really did hold the crawl back, the ending states plainly how much
+was truncated and which parameter to adjust. Without that, "no vulnerabilities found" is
+read as "the site is clean" when in fact only a part was looked at -- the same class of
+problem as being blocked and keeping quiet about it.
+
+Worth mentioning in passing: for URLs that were not fetched because of a cap, the
+parameters on those URLs **are still registered as injection points and are still
+tested**; only the page itself was not fetched, so no further links are followed from it.
+So what a cap limits is the discovery surface, not the detection surface.
+
+**"the probe did not come back in full" is not the same as "protection holds".** The full
+probe is more than two hundred characters, and on real sites parameters often have a length
+limit or format validation, so a probe that does not come back in full is the normal case.
+Judging that situation as "protection holds" silently discards a large batch of injection
+points that should have been reported -- measured across five bounty targets, 684
+reflections were 100% put into this class, yielding 0 findings.
+
+The correct approach has three layers: the conclusions about the characters before the
+truncation point are trustworthy in themselves and should not be thrown away wholesale;
+when it does not come back in full, follow up with short grouped probes (the first group
+tests only the four most critical characters and is just over thirty characters long, so
+even harsh truncation very likely lets the whole thing come back); and the verdict is split
+into three bands -- "injectable / encoded / probe not fully reflected" -- with the latter
+two counted separately and accounted for separately at the end.
+
+**Continuous blocking has to be cut short.** The number of consecutive blocks is counted
+per host, and at the threshold that host is given up on and named in the report.
+Consecutive counts are used rather than totals: once a WAF decides a source is suspicious
+it blocks everything, and one normal response resets the count to zero, which distinguishes
+"we have been singled out" from "an individual request hit a rule". The cost of not cutting
+it short was measured -- one scan was blocked more than six thousand seven hundred times,
+spinning against the firewall the whole way, and still gave "no vulnerabilities found" at
+the end.
+
+**Being blocked must be said out loud.** Nothing can be found once you are blocked, and
+printing "no vulnerabilities found" at that point amounts to a false conclusion of safety,
+far more dangerous than simply reporting an error. The scanner counts the blocks and
+refuses to say that sentence when the result is not trustworthy.
+
+**A path segment is an input just like a parameter.** Breadcrumbs, 404 pages, canonical
+links and og:url all print the path back into the page verbatim, and a scanner that watches
+only parameters sees none of this class. Every path is tested at each of its existing
+segments plus a segment appended at the end, the latter specifically covering PATH_INFO
+style routing and the kind of 404 page that "prints the unknown path out" -- a site without
+a single query parameter may still carry a Reflected XSS. On by default, `--no-path` turns
+it off.
+
+The `/`, `\`, `?`, `#`, `%` and space in the probe have to be percent-encoded, because they
+carry structural meaning inside a path; the remaining special characters must arrive
+verbatim, otherwise there is no telling whether they survive in a path context. Injection
+point generation and request URL assembly have to share one and the same splitting
+function, otherwise "segment N" does not refer to the same stretch of path.
+
+**There is a class of XSS that only goes through with two parameters together.** Parameter a
+keeps only the left angle bracket and parameter b only the right one, and tested one at a
+time both would be judged "protection holds", but as long as the two reflections are
+adjacent the payload can be split in two, sent separately and joined on the page. One
+stretch of template printing several parameters in adjacent positions is very common, and a
+scanner that tests parameter by parameter finds none of them. The report gives the split
+directly: `a=<` and `b=svg onload=alert(1)>`. On by default, `--no-combo` turns it off.
+
+This round only judges "whether the two reflections are adjacent"; the context and the
+character survival are reused wholesale from the per-parameter reconnaissance. The reason is
+that when several character probes are sent at once, the left angle bracket in the earlier
+probe throws the HTML lexer state off and the later parameter is misjudged as landing inside
+a tag -- so the probes here are purely alphanumeric.
+
+**Path injection points have to be folded by "shape", not by path.** `/blog/articleA` and
+`/blog/articleB` have the same handler behind them, and testing article by article is doing
+the same thing over and over. The normalisation rules recognise numeric IDs, UUIDs and
+hashes, but they do not recognise a slug like `recession-proof-retirement-tips` -- measured
+on a blog with more than five hundred articles, it blew up to more than seventeen hundred
+path injection points, all of them pointing at the same stretch of code, and competing for
+the same request budget as the query parameter endpoints that are actually worth testing.
+
+The criterion is "how many distinct values have been seen at the same position under the
+same parent path", and more than four marks it a routing placeholder segment, after which
+that position is always folded. Position 0 is not folded: the top-level segment
+distinguishes applications that are independent of each other (`/blog`, `/admin`, `/api`),
+and mixing them would leave the whole site with a single path injection point, while its set
+of values is limited in the first place and will not explode.
+
+**Crawling and reconnaissance run in parallel, and an injection point is tested the moment
+it is found.** Crawling a large site takes from a few minutes to tens of minutes (measured:
+one round of dbs.com, 1441 pages). Waiting for the crawl to finish before testing shows no
+result at all during that time, and pressing stop part way leaves nothing behind at all. Now
+an injection point is handed to a reconnaissance goroutine as soon as it is found, and the
+two things run at the same time.
+
+**Parallelism does not add to the target's load.** The rate, the request budget and the
+number of connections in flight are all managed by one and the same HTTP client: the rate
+limit is a global token bucket, and in-flight concurrency has a global gate. Parallelism
+only changes how the quota is distributed between the two stages, not the total -- otherwise
+the `--concurrency` the user set would be quietly doubled, which is a textbook negative
+optimisation. The gatekeeping test is `TestClientCapsInFlightRequests`.
+
+The cost has to be stated clearly: the request budget is shared, and reconnaissance competes
+with the crawl for the quota, so an extremely large site may end up crawling somewhat fewer
+pages than it would in sequential mode. That trade-off is worth it -- better to start
+producing results early than to spend the whole budget on crawling and test not one
+parameter in the end. Use `--sequential` to go back to the old behaviour. `--confirm` mode
+does not run in parallel: that mode really does send attack payloads, and interleaving it
+with the crawl makes problems hard to attribute.
+
+**A bundle has to be mined at three levels, not just the one the home page loads.** The
+entry page of a single-page application often holds nothing but one `<div id=app>` and one
+script, with not a single link, and crawling `a` tags alone gets nothing. The three levels
+are:
+
+1. **The front-end route table** -- configuration like `path: "/user/:id"` is written
+   plainly in the bundle. React / Vue / Angular all converge on `path:`, so one rule covers
+   all three, with JSX's `<Route path=>` counted as a second. A placeholder segment has to
+   be filled with a concrete value before it can be requested, and `1` is used rather than a
+   random string: a numeric ID is more likely to really exist, so what comes back is a real
+   page rather than an error page.
+2. **Lazy chunks** -- the home page loads only the entry chunk, and the remaining routes and
+   API calls live in chunks that were never loaded. The chunk file names are written in the
+   entry script. A relative path has to be resolved against **the directory the script itself
+   sits in**; resolving it against the page URL lands it under the site root and nothing can
+   be fetched at all.
+3. **source map restoration** -- `sourcesContent` holds the original text from before
+   bundling and minification, with parameter names, route definitions and API constants all
+   laid out in the form a human wrote them. In a minified bundle every variable name has been
+   reduced to a single letter and the bar for parameter name mining ("this script really does
+   read the URL") cannot be cleared at all; once the original text is restored, it can be.
+
+The three levels together have a global request budget (30 by default), because chunks
+reference one another and without a boundary it would go round in circles until the whole
+dependency graph had been walked.
+
+**The graphical interface: `rscan serve`.** A single binary; once started, just open the
+local address in the browser. The scan still runs on this machine and the requests still go
+out from your own IP -- bounty programmes often require the scan source IP to be registered,
+which a hosted scanner cannot do, and which would also make the service provider answerable
+for every single scan.
+
+The service only listens on loopback and only lets a one-time credential through. Any web
+page on this machine can reach loopback, and without that gate any page at all could drive
+the scanner into sending requests at any target -- that would be an open proxy. To use it
+from another machine, wrap an SSH tunnel around it yourself; do not expose the port directly.
+
+The interface offers **no** switch for `--confirm` (sending real attack payloads) or for
+Stored detection. The first exposes the scan's signature to the WAF, and only a human can
+judge whether that risk is worth taking; the second writes data into the target system. Both
+should be asked for explicitly on the command line, not be a checkbox in the interface that
+is easy to tick by mistake.
+
+The command line and the interface run the same `internal/engine`. Implementing each side
+separately would certainly drift -- a false positive fixed on the command line would still
+be there in the interface.
+
+**Reconnaissance takes only four routes: the crawler, script mining, web archives and
+technology fingerprints.** It does not brute-force paths or directories. The cost is
+explicit: for an API-only host whose root returns no content and which has no inbound links
+either, we cannot discover its entry points -- hosts of this kind leave no footprint in the
+archives either, because archives accumulate by real traffic. Faced with such a target, the
+scanner states plainly which class of situation it is, rather than suggesting you raise the
+depth (raising it also gives zero); the correct approach is to feed in the known interface
+URLs with `--url-file`, which can be used on its own without a scan target.
+
+**The range an archive query covers must hug the scope.** Archive APIs all sort and then
+truncate what they return, so querying for a subdomain target by its registered domain lets
+the busiest sibling subdomain eat the quota, and everything that does come back is then
+blocked by the scope. Measured while scanning `dg.example.net`, querying by `example.net`
+returned 60000 entries of which 0 belonged to the target host. So URL sources are queried by
+scope, and only subdomain sources are queried by registered domain.
+
+**Only Reflected and DOM are run by default.** These two are the mainstay in practice and
+are read-only throughout: no data is written to the target. Stored has to push content into
+the target's database and needs an extra round of seed planting plus a full re-crawl of the
+site, so its cost and its risk are out of proportion, and it was changed to opt-in
+(`--stored`). When it is on, a clear notice is printed before the scan, and everything
+written carries an `rscan` prefix so it can be cleaned up. Blind is the same: it is only
+sent when `--blind-url` is given.
+
+**Interrupt protection.** After a Ctrl+C, no new task is started; the results already found
+are written into a report before it finishes.
+
+---
+
+## Command-line flags
+
+| Flag | Default | Description |
 | --- | --- | --- |
-| `--confirm` | 关 | 侦察之外继续发送攻击载荷并用浏览器验证。会暴露扫描特征 |
-| `--param-fuzz` | 关 | 对已知端点批量试探候选参数名。请求多且容易触发防护 |
-| `--no-fingerprint` | 关 | 关闭技术识别与已知入口探测 |
-| `--no-render` | 关 | 抓取时不渲染页面，快约三倍但前端渲染站点会大幅漏发现 |
-| `--no-passive` | 关 | 关闭历史归档查询 |
-| `--passive-endpoints` | 800 | 从归档里最多采纳多少个端点，带参数的优先 |
-| `--passive-subdomains` | 关 | 额外从证书透明度与被动 DNS 收集子域 |
-| `--max-hosts` | 40 | 通配符扫描最多扫几个主机 |
-| `--pages-per-host` | 40 | 通配符扫描时单个主机最多抓几页，0 表示不限 |
-| `--allow-private` | 关 | 允许扫描解析到内网地址的主机 |
-| `--blind-url` | 无 | 盲打回调地址，投放带唯一 ID 的载荷并输出对照表 |
-| `--scope, -s` | 无 | 额外允许触达的主机，支持 `*.example.com`，可重复 |
-| `--exclude` | 无 | 命中该正则的 URL 跳过，可重复 |
-| `--include` | 无 | 只扫描命中该正则的 URL，可重复 |
-| `--url-file` | 无 | 从文件读入已知 URL 列表，每行一个；可单独使用，目标和作用域从清单自己推出来 |
-| `--depth, -d` | 3 | 爬取深度 |
-| `--max-pages` | 5000 | 最多抓取的页面数。多数站点会先撞上 `--max-requests` |
-| `--max-requests` | 60000 | 全局请求预算。覆盖面的总闸, 归档端点与脚本配额都按它推算 |
-| `--concurrency, -c` | 10 | 并发请求数 |
-| `--rate` | 20 | 每秒请求上限，0 表示不限速 |
-| `--timeout` | 15s | 单请求超时 |
-| `--header, -H` | 无 | 附加请求头，可重复 |
-| `--cookie` | 无 | Cookie 请求头，同时同步给无头浏览器 |
-| `--no-browser` | 关 | 完全不启动浏览器，同时禁用 DOM 检测与页面渲染 |
-| `--browser-path` | 自动 | 指定 Chrome 或 Edge 路径 |
-| `--browser-tabs` | 4 | 无头浏览器并发标签页数 |
-| `--stored` | 关 | 额外开启存储型检测（该检测会向目标写入数据） |
-| `--no-path` | 关 | 不把 URL 路径段当作注入点 |
-| `--no-combo` | 关 | 不做多参数组合注入检测 |
-| `--sequential` | 关 | 抓取全部结束后再开始检测，不并行 |
-| `--no-dom` | 关 | 关闭 DOM 型检测 |
-| `--out-dir` | `.` | 即时落档文件的输出目录 |
-| `--no-live` | 关 | 关闭即时落档 |
-| `--json` / `--html` | 无 | 扫描结束后的完整报告输出路径 |
-| `--fail-on` | 无 | 发现该级别漏洞时以退出码 1 结束 |
-| `--verbose, -v` / `--quiet, -q` | 关 | 详细过程 / 不打印过程 |
+| `--confirm` | off | go on past reconnaissance to send attack payloads and verify them in a browser. exposes the scan's signature |
+| `--param-fuzz` | off | try candidate parameter names in bulk against known endpoints. request-heavy and trips protection easily |
+| `--no-fingerprint` | off | turn off technology identification and known entry point probing |
+| `--no-render` | off | do not render pages while crawling, about three times faster but misses a great many findings on front-end-rendered sites |
+| `--no-passive` | off | turn off web archive queries |
+| `--passive-endpoints` | 800 | how many endpoints to adopt from the archives at most, those with parameters first |
+| `--passive-subdomains` | off | additionally collect subdomains from certificate transparency and passive DNS |
+| `--max-hosts` | 40 | how many hosts a wildcard scan scans at most |
+| `--pages-per-host` | 40 | how many pages to crawl per host at most in a wildcard scan, 0 means unlimited |
+| `--allow-private` | off | allow scanning hosts that resolve to an internal address |
+| `--blind-url` | none | blind callback URL, plants payloads carrying a unique ID and prints the lookup table |
+| `--scope, -s` | none | extra hosts the scan may reach, supports `*.example.com`, repeatable |
+| `--exclude` | none | skip URLs matching this regex, repeatable |
+| `--include` | none | only scan URLs matching this regex, repeatable |
+| `--url-file` | none | read a list of known URLs from a file, one per line; usable on its own, with the target and the scope derived from the list itself |
+| `--depth, -d` | 3 | crawl depth |
+| `--max-pages` | 5000 | max pages to crawl. most sites hit `--max-requests` first |
+| `--max-requests` | 60000 | global request budget. the master gate on coverage; the archive endpoint and script quotas are both derived from it |
+| `--concurrency, -c` | 10 | number of concurrent requests |
+| `--rate` | 20 | max requests per second, 0 means no rate limit |
+| `--timeout` | 15s | per-request timeout |
+| `--header, -H` | none | extra request header, repeatable |
+| `--cookie` | none | Cookie request header, also synced to the headless browser |
+| `--no-browser` | off | do not start a browser at all, which also disables DOM detection and page rendering |
+| `--browser-path` | auto | path to Chrome or Edge |
+| `--browser-tabs` | 4 | number of concurrent headless browser tabs |
+| `--stored` | off | additionally turn on Stored detection (that detection writes data to the target) |
+| `--no-path` | off | do not treat URL path segments as injection points |
+| `--no-combo` | off | do not run multi-parameter combination injection detection |
+| `--sequential` | off | start detection only after the crawl has fully finished, not in parallel |
+| `--no-dom` | off | turn off DOM detection |
+| `--out-dir` | `.` | output directory for the live-write files |
+| `--no-live` | off | turn off instant live-write |
+| `--json` / `--html` | none | output path for the full report after the scan ends |
+| `--fail-on` | none | exit with code 1 when a vulnerability of this severity is found |
+| `--verbose, -v` / `--quiet, -q` | off | verbose progress / do not print progress |
 
-退出码：`0` 正常，`1` 命中 `--fail-on` 门禁，`2` 运行出错。
+Exit codes: `0` normal, `1` matched the `--fail-on` gate, `2` a runtime error.
 
 ---
 
-## 参数怎么配
+## How to set the parameters
 
-覆盖面由 `--max-requests` 和 `--max-pages` 两道闸门共同决定，
-**绝大多数站点是前者先卡住**，`--depth` 通常不是瓶颈。
+Coverage is decided jointly by the two gates `--max-requests` and `--max-pages`, and **on
+the vast majority of sites the former binds first**; `--depth` is usually not the
+bottleneck.
 
-实测某科研站（深度 3）：抓 89 个页面用掉 5491 个请求，约合每页 62 个 ——
-请求绝大多数花在注入点侦察上，不是花在取页面本身。`--max-pages` 默认给到 5000，
-是为了让请求预算在所有现实情形下都是唯一的调节阀；它本身只负责挡住
-日历翻页那种无底洞式的抓取。
+Measured on a research site (depth 3): crawling 89 pages used 5491 requests, about 62 per
+page -- the vast majority of the requests go on injection point reconnaissance, not on
+fetching the pages themselves. `--max-pages` defaults to 5000 so that the request budget is
+the only adjustment knob in every realistic situation; its own job is only to block
+bottomless crawls like paging through a calendar.
 
-预算默认六万，是按实测最大的一次扫描定的。一次大型门户的通配符扫描抓到
-1502 个页面、4355 个端点、20584 个注入点，之后还要对 8522 个页面做 DOM 检测；
-原来两万的预算在逐参数侦察跑完就见底，**DOM 型那一整轮一个请求都没发出去** ——
-那次报告里的 DOM 结论是空的，而不是"没问题"。
+The budget defaults to sixty thousand, set from the largest scan measured. One wildcard scan
+of a large portal crawled 1502 pages, 4355 endpoints and 20584 injection points, with DOM
+detection still to run on 8522 pages; the old budget of twenty thousand ran dry as soon as
+the per-parameter reconnaissance had finished, and **the whole DOM round never sent a single
+request** -- the DOM conclusion in that report was empty, not "no problem".
 
-预算同时决定另外两道闸门：归档端点配额（预算 × 64% ÷ 4）和站内脚本配额
-（预算的 3‰）。六万对应 9600 个归档端点、1800 个脚本。
+The budget also decides two further gates: the archive endpoint quota (budget × 64% ÷ 4) and
+the in-site script quota (3‰ of the budget). Sixty thousand corresponds to 9600 archive
+endpoints and 1800 scripts.
 
-**所以想扫更全，调 `--max-requests`。** 预算用尽时扫描会在半途停下，
-报告里会明确写出来——看到那句话就说明这次的结论只覆盖了一部分。
+**So if you want to scan more fully, adjust `--max-requests`.** When the budget is exhausted
+the scan stops part way, and the report says so plainly -- when you see that sentence, the
+conclusion this time covers only a part.
 
-代价是时间：默认限速每秒 20 个请求，六万个请求光发请求就要五十分钟，
-加上渲染和浏览器验证，大目标一次扫描可能要两三个小时。
-小目标不受影响——预算是上限不是配额，扫完就结束。
+The cost is time: the default rate limit is 20 requests per second, so sixty thousand
+requests take fifty minutes just to send, and with rendering and browser verification on
+top, one scan of a large target may take two or three hours. Small targets are unaffected --
+the budget is a cap, not a quota, and it ends when the scan is done.
 
-下面是页数上限确实先卡住时的实测（同一个前端渲染型站点，开渲染）：
+Below is a measurement from a case where the page cap really did bind first (the same
+front-end-rendered site, rendering on):
 
-| depth | max-pages | 抓取页数 | 端点 | 注入点 | 耗时 |
+| depth | max-pages | pages crawled | endpoints | injection points | time taken |
 | --- | --- | --- | --- | --- | --- |
 | 2 | 10 | 10 | 34 | 59 | 34s |
 | 2 | 30 | 31 | 43 | 79 | 54s |
 | 3 | 60 | 61 | 65 | 147 | 2m11s |
 
-depth 设 2 和设 3 抓到的页数一样多，因为两次都是先撞上页数上限。
-`--depth 5 --max-pages 25` 这种配法里，深度形同虚设 ——
-页数预算在第一二层就花完了，第三层之后根本走不到。
+Setting depth to 2 and setting it to 3 crawled the same number of pages, because both runs
+hit the page cap first. In a configuration like `--depth 5 --max-pages 25` the depth is a
+mere formality -- the page budget is spent on the first and second levels, and the third
+level onwards is never reached at all.
 
-**页数上限砍掉的不是参数，是发现链路。** 超出上限的链接仍然会登记成注入点，
-归档地址产出的注入点更是全部保留。真正丢掉的是那些页面上的渲染、
-脚本挖掘、运行期网络抓取和技术识别 —— 而这几条恰恰是发现新端点的来源。
-所以页数少不等于漏参数，等于漏端点。
+**What the page cap cuts away is not parameters, it is the discovery chain.** Links beyond
+the cap are still registered as injection points, and the injection points produced from
+archive URLs are kept in their entirety. What is really lost is the rendering, the script
+mining, the runtime network capture and the technology identification on those pages -- and
+those are exactly the sources of new endpoints. So fewer pages does not mean missed
+parameters, it means missed endpoints.
 
-**渲染值不值得。** 同样 depth 2 / 30 页：
+**Is rendering worth it.** Same depth 2 / 30 pages:
 
-| | 端点 | 注入点 | 耗时 |
+| | endpoints | injection points | time taken |
 | --- | --- | --- | --- |
 | `--no-render` | 29 | 47 | 19s |
-| 默认（渲染） | 43 | 79 | 59s |
+| default (rendering) | 43 | 79 | 59s |
 
-三倍时间换 68% 的注入点。前端渲染的站点必须开，传统服务端渲染的站点可以关掉提速。
+Three times the time for 68% more injection points. It has to be on for front-end-rendered
+sites; for traditional server-rendered sites it can be turned off for speed.
 
-**开渲染时，`--concurrency` 才是吞吐开关**，不是 `--browser-tabs`。
-渲染发生在抓取协程里，所以同时能渲染几个页面由并发数决定：
+**With rendering on, `--concurrency` is the throughput knob**, not `--browser-tabs`.
+Rendering happens inside the crawl goroutines, so how many pages can be rendered at once is
+decided by the concurrency:
 
-| 并发 | 标签页 | 耗时 |
+| concurrency | tabs | time taken |
 | --- | --- | --- |
 | 3 | 8 | 1m2s |
 | 8 | 8 | 41s |
 | 8 | 4 | 49s |
 
-标签页数要 **不低于** 并发数，否则它会变成第二个瓶颈。
+The number of tabs must be **no lower than** the concurrency, otherwise it becomes a second
+bottleneck.
 
-**`--rate` 管的是侦察阶段，不是抓取阶段。** 抓取时大部分时间花在等页面渲染上，
-请求速率远达不到上限。但侦察阶段是每个注入点一个请求，几千个注入点时
-`--rate` 直接决定总时长：4076 个注入点在 `--rate 4` 下要 17 分钟，`--rate 20` 下 3 分钟。
+**`--rate` governs the reconnaissance stage, not the crawl stage.** During the crawl most of
+the time goes on waiting for pages to render, and the request rate stays far below the cap.
+But the reconnaissance stage is one request per injection point, and with thousands of
+injection points `--rate` decides the total time directly: 4076 injection points take 17
+minutes at `--rate 4` and 3 minutes at `--rate 20`.
 
-几套可以直接用的配置：
+A few configurations you can use as they are:
 
 ```bash
 ./rscan https://target.com/ --depth 3 --max-pages 200 -c 10 --browser-tabs 10
@@ -755,51 +934,58 @@ depth 设 2 和设 3 抓到的页数一样多，因为两次都是先撞上页�
 ./rscan https://target.com/ --no-render --depth 4 --max-pages 400 -c 15 --rate 25
 ```
 
-第一条是默认场景，覆盖和速度平衡。第二条压低了节奏，适合有防护或不希望惊动对方的目标。
-第三条关掉渲染换速度，适合传统服务端渲染的站点。
+The first is the default scenario, balancing coverage and speed. The second lowers the pace,
+suited to a target with protection or one you would rather not disturb. The third trades
+rendering away for speed, suited to traditional server-rendered sites.
 
 ---
 
-## 代码结构
+## Code layout
 
 ```
-cmd/rscan/            命令行入口
-cmd/rscan-testapp/    内置靶场服务
+cmd/rscan/            command-line entry point
+cmd/rscan-testapp/    bundled practice-target server
 internal/
-  config/    扫描配置、作用域闸门、浏览器请求头指纹
-  model/     各层之间流转的公共数据结构
-  block/     识别 WAF 与 CDN 的拦截页
-  httpx/     受限速、受预算约束的 HTTP 客户端
-  crawler/   抓取、表单解析、脚本挖掘、robots 与 sitemap、技术指纹接入
-  fingerprint/ 从响应特征识别产品, 给出该产品已知暴露的入口
-  passive/   历史归档与被动情报源: Wayback、Common Crawl、OTX、URLScan、证书透明度
-  hosts/     通配符扫描的主机发现: 存活探测、内网过滤、按内容归并
-  detect/    反射定位、上下文识别状态机、字符存活探针
-  payload/   按上下文和字符存活情况挑选或建议载荷
-  verify/    无头浏览器: 渲染取链、运行期网络抓取、执行确认、DOM 污点追踪
-  scanner/   侦察与验证两种模式的编排
-  report/    JSON / HTML / 终端报告
-  web/       本地 Web 界面 (rscan serve) 的服务端与前端
-  testapp/   内置靶场，含已知漏洞与防护正确的端点
+  config/    scan configuration, the scope gate, the browser request header fingerprint
+  model/     the common data structures that move between the layers
+  block/     recognising WAF and CDN block pages
+  httpx/     HTTP client bound by the rate limit and by the budget
+  crawler/   crawling, form parsing, script mining, robots and sitemap, technology fingerprint hook-up
+  fingerprint/ identify the product from response features, give the entry points that product is known to expose
+  passive/   web archives and passive intelligence sources: Wayback, Common Crawl, OTX, URLScan, certificate transparency
+  hosts/     host discovery for wildcard scans: liveness probe, internal-address filter, merge by content
+  detect/    reflection location, the context recognition state machine, character survival probes
+  payload/   select or suggest payloads by context and by character survival
+  verify/    headless browser: render and harvest links, runtime network capture, execution confirmation, DOM taint tracking
+  scanner/   orchestration of the two modes, reconnaissance and verify
+  report/    JSON / HTML / terminal report
+  web/       server and front end of the local web UI (rscan serve)
+  testapp/   bundled practice target, with known vulnerabilities and endpoints where the protection is correct
 ```
 
-### 上下文识别
+### Context recognition
 
-`internal/detect/context.go` 是一个 HTML 词法状态机，一次遍历给出每个反射落点的语法位置。
-覆盖 15 种上下文，其中几处容易写错但直接决定成败：
+`internal/detect/context.go` is an HTML lexical state machine that gives the syntactic
+position of every reflection site in a single pass. It covers 15 contexts, several of which
+are easy to get wrong and decide success or failure outright:
 
-- `</script>` 即使出现在 JS 字符串内部也会终结脚本块。只做引号转义、
-  不过滤脚本闭合标签的后端会在这里被打穿。
-- 闭合标签不能重新进入原文区，否则 `</script>` 之后的内容会被一直当成脚本。
-- `<!-- -->` 和 `<!DOCTYPE>` 的结束条件不同，混用会让后面整页的判断全错。
-- 单引号串、双引号串、模板串要分开记，逃逸时用错引号就不成立。
+- `</script>` terminates the script block even when it appears inside a JS string. A back
+  end that only escapes quotes and does not filter the script closing tag gets broken
+  through right here.
+- A closing tag must not re-enter RCDATA, otherwise everything after `</script>` keeps being
+  treated as script.
+- `<!-- -->` and `<!DOCTYPE>` have different end conditions, and mixing them up makes the
+  verdict wrong for the whole rest of the page.
+- Single-quoted strings, double-quoted strings and template literals have to be tracked
+  separately; using the wrong quote when escaping does not work.
 
-同一个参数落在多处时，报告挑最容易利用的那个：裸 JS 和事件处理器本身就是代码，
-脚本字符串只差一个闭合引号，URL 属性则受协议校验和用户点击两道限制。
+When the same parameter lands in several places, the report picks the one easiest to exploit:
+bare JS and an event handler are code already, a JS string is only one closing quote away,
+while a URL attribute is limited both by protocol validation and by a user click.
 
-### 添加新的 payload 模板
+### Adding a new payload template
 
-在 `internal/payload/payload.go` 的 `templates` 里加一条：
+Add an entry to `templates` in `internal/payload/payload.go`:
 
 ```go
 {
@@ -808,92 +994,102 @@ internal/
     Requires: []byte{chLT, chGT, chEq, chLP, chRP, chSp},
     Body:     "<marquee onstart=alert(" + phToken + ")>",
     Auto:     true,
-    Note:     "svg 和 img 都被拦时的替代标签",
+    Note:     "an alternative tag for when both svg and img are blocked",
 },
 ```
 
-`Requires` 列出必须原样存活的字符，探针据此判断这条是否可用。
-列表顺序就是优先级。占位符：`{{T}}` 令牌，`{{Q}}` 当前属性的引号，
-`{{TAG}}` 原文区标签名，`{{IMP}}` 动态 import 一段 base64 载荷。
+`Requires` lists the characters that must survive verbatim, and the probe uses it to judge
+whether this entry is usable. The order of the list is the priority. Placeholders: `{{T}}`
+the token, `{{Q}}` the quote of the current attribute, `{{TAG}}` the RCDATA tag name,
+`{{IMP}}` a dynamic import of a base64 payload.
 
-模板分两层。`TierDirect` 是直白写法，短且可读；`TierEvasive` 把代码整段 base64 掉，
-请求里看不到关键字，用来对付按特征拦截的 WAF。侦察模式下两层都会出现在建议里，
-`--confirm` 模式下先试直白写法，被拦了才升级。
-
----
-
-## 局限
-
-- **WAF 绕过仍然需要人。** 绕过层只有一种编码变形。遇到更严格的规则，
-  大小写混写、分段注入、协议层技巧这些还得手工来 —— 这也是默认不打载荷的原因之一。
-- **盲打无法自证。** 回调到达的是你自己的服务器，扫描器只负责把投放位置记清楚，
-  收到回调后按 ID 反查。
-- **CSP 未做分析。** 目标有严格 CSP 时很多载荷执行不了，目前没有单独解析和报告策略强度。
-- **前端路由点击未覆盖。** 渲染后的链接和运行期请求都能抓，但需要点击按钮才触发的
-  异步调用还抓不到。要彻底解决得模拟交互。
-- **JSON 接口无法用浏览器验证。** JSON 请求体没法用表单重放，`--confirm` 模式下
-  这类结果会诚实地停在 probable 而不是假装确认。
+Templates come in two tiers. `TierDirect` is the plain form, short and readable;
+`TierEvasive` base64s the whole code so no keyword is visible in the request, for dealing
+with a WAF that blocks by signature. In reconnaissance mode both tiers appear among the
+suggestions; in `--confirm` mode the plain form is tried first and it only escalates once
+blocked.
 
 ---
 
-## 开发
+## Limitations
+
+- **WAF bypass still needs a human.** The evasion tier has only one encoding transformation.
+  Faced with stricter rules, mixed case, split injection and protocol-level tricks still
+  have to be done by hand -- which is one of the reasons no payload is sent by default.
+- **Blind cannot prove itself.** The callback arrives at your own server; the scanner's only
+  job is to record the planting position clearly, and once a callback arrives you look it up
+  by ID.
+- **CSP is not analysed.** When the target has a strict CSP many payloads will not execute,
+  and there is currently no separate parsing and reporting of policy strength.
+- **Front-end route clicking is not covered.** Rendered links and runtime requests are both
+  captured, but asynchronous calls that only fire when a button is clicked are not yet.
+  Solving it properly would mean simulating interaction.
+- **A JSON API cannot be verified in a browser.** A JSON request body cannot be replayed
+  with a form, so in `--confirm` mode results of this kind honestly stop at probable rather
+  than pretending to be confirmed.
+
+---
+
+## Development
 
 ```bash
 go test ./... -timeout 40m
 ```
 
-`-timeout` 不能省。`internal/scanner` 那个包要跑二十分钟左右（实测 1175 秒，
-里面有大量真开 Chrome 的端到端用例），而 `go test` 的默认超时是 10 分钟，
-直接写 `go test ./...` 会在中途被掐断，吐一大堆 goroutine 栈然后报 FAIL——
-看起来像是测试挂了，其实只是时间不够。
+`-timeout` cannot be left out. The `internal/scanner` package takes about twenty minutes
+(measured at 1175 seconds; it holds a great many end-to-end cases that really start Chrome),
+while `go test`'s default timeout is 10 minutes, so plain `go test ./...` gets cut off part
+way, spews a pile of goroutine stacks and then reports FAIL -- it looks as if the tests are
+broken when in fact there just was not enough time.
 
-赶时间就用短模式：
+Use short mode when you are in a hurry:
 
 ```bash
 go test ./... -short
 ```
 
-短模式跳过需要启动 Chrome 的用例，几十秒就能跑完。
+Short mode skips the cases that need Chrome started and finishes in tens of seconds.
 
-另有几个默认跳过、需要显式打开的用例：
+A few more cases are skipped by default and have to be turned on explicitly:
 
-- `RSCAN_LIVE=1` —— 真连归档服务验证 Wayback 这条路通不通（约两分半，依赖外网）
-- `RSCAN_REAL_JS=<路径>` —— 拿真实脚本验 message 处理器挖掘
+- `RSCAN_LIVE=1` -- really connects to the archive services to check whether the Wayback route works (about two and a half minutes, depends on the public internet)
+- `RSCAN_REAL_JS=<path>` -- uses a real script to check message handler mining
 
-几条关键的测试：
+A few of the key tests:
 
-- `TestReconSendsNoAttackPayload` —— 侦察模式下一个带攻击特征的请求都不发
-- `TestScannerNeverTouchesDangerousEndpoints` —— 全程不碰登出和删除接口
-- `TestNoFalsePositivesOnSafePages` —— 防护正确的页面一条都不报
-- `TestMineEndpointsAssociatesParams` —— 从真实的 URL 拼接代码里读出端点与参数
-- `TestDetectsWSO2FromFaultJSON` —— 从 JSON 错误响应识别产品并定位到漏洞端点
-- `TestNoFalsePositiveOnPlainPage` —— 普通页面不会被硬套上某个产品
-- `TestIsPublicDomainProtectsInternalAssets` —— 内网目标不会被送去查第三方归档
-- `TestAbsorbPassivePrefersParameterized` —— 归档超出预算时优先保住带参数的端点
-- `TestSameSiteRejectsLookalikes` —— 归档结果里的仿冒域名会被拒绝
-- `TestLiveWriterEachLineStandsAlone` —— 每写一条落档文件就是完整可解析的
-- `TestOnFindingCalledOutsideLock` —— 落档回调不持锁, 不会拖慢扫描
-- `TestURLAttrRequiresValueStart` —— javascript: 伪协议只在反射值处于 URL 开头时才算数
-- `TestDedupeByContentMergesIdenticalHosts` —— 内容一致的子域只扫一个
-- `TestPerHostPageCap` —— 大站点吃不光预算，其他主机仍有机会
-- `TestDOMCoverage` —— 靶场 17 条 DOM 用例必须全部检出
-- `TestTaintSuffixNoPrefixCollision` —— 污点后缀定长，槽位超过 26 个也不串号
-- `TestTemplateInjection` —— 客户端模板注入能被识别
-- `TestURLSinkRequiresTaintAtStart` —— 污点落在 URL 中间不算注入点
-- `TestDOMPatternCapping` —— 同一种数据流不会在报告里刷屏
-- `TestBlockedScanNeverClaimsSafe` —— 被拦时绝不说"未发现漏洞"
-- `TestLargePageNeverBlocked` —— 正文里提到 cloudflare 的正常页面不会被误判
-- `TestEveryRequiredCharIsProbed` —— 模板要求的字符探针必须都探测过
-- `TestHTMLReportEscapesPayloads` —— 报告自己不会被 payload 打穿
+- `TestReconSendsNoAttackPayload` -- not a single request carrying an attack signature is sent in reconnaissance mode
+- `TestScannerNeverTouchesDangerousEndpoints` -- never touches a logout or delete interface at any point
+- `TestNoFalsePositivesOnSafePages` -- not one item is reported on pages where the protection is correct
+- `TestMineEndpointsAssociatesParams` -- reads endpoints and parameters out of real URL concatenation code
+- `TestDetectsWSO2FromFaultJSON` -- identifies the product from a JSON error response and locates the vulnerable endpoint
+- `TestNoFalsePositiveOnPlainPage` -- an ordinary page is not forced onto some product
+- `TestIsPublicDomainProtectsInternalAssets` -- an internal target is never sent off to query third-party archives
+- `TestAbsorbPassivePrefersParameterized` -- when the archives exceed the budget, the endpoints with parameters are kept first
+- `TestSameSiteRejectsLookalikes` -- look-alike domains in the archive results are rejected
+- `TestLiveWriterEachLineStandsAlone` -- every record written to the live-write file is complete and parseable
+- `TestOnFindingCalledOutsideLock` -- the live-write callback holds no lock, so it does not slow the scan down
+- `TestURLAttrRequiresValueStart` -- the javascript: pseudo-protocol only counts when the reflected value is at the start of the URL
+- `TestDedupeByContentMergesIdenticalHosts` -- only one of the subdomains with identical content is scanned
+- `TestPerHostPageCap` -- a large site cannot eat the whole budget, so the other hosts still get a chance
+- `TestDOMCoverage` -- all 17 DOM cases in the practice target must be detected
+- `TestTaintSuffixNoPrefixCollision` -- the taint suffix is fixed-length, so numbers do not cross over even past 26 slots
+- `TestTemplateInjection` -- client-side template injection is recognised
+- `TestURLSinkRequiresTaintAtStart` -- a taint landing in the middle of a URL does not count as an injection point
+- `TestDOMPatternCapping` -- one and the same data flow does not flood the report
+- `TestBlockedScanNeverClaimsSafe` -- never says "no vulnerabilities found" when blocked
+- `TestLargePageNeverBlocked` -- a normal page that mentions cloudflare in its body is not misjudged
+- `TestEveryRequiredCharIsProbed` -- every character a template requires must have been probed
+- `TestHTMLReportEscapesPayloads` -- the report itself cannot be broken through by a payload
 
-需要 Go 1.26 以上，以及本机安装的 Chrome 或 Edge。
+Go 1.26 or later is required, plus Chrome or Edge installed on the machine.
 
 ---
 
-## 许可
+## Licence
 
-[AGPL-3.0](LICENSE)。
+[AGPL-3.0](LICENSE).
 
-可以自由使用、修改、分发。一处要留意：如果你改了代码，并把改过的版本
-作为网络服务提供给别人使用，AGPL 要求你把修改后的完整源码一并公开。
-自己本机用、内部用，不触发这条。
+Free to use, modify and distribute. One thing to watch: if you change the code and offer the
+changed version to others as a network service, the AGPL requires you to publish the full
+modified source along with it. Using it on your own machine, or internally, does not trigger
+that clause.

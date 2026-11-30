@@ -1,13 +1,18 @@
 package fingerprint
 
-// knownEntries 是各产品已知会暴露、且通常接受用户参数的入口。
+// knownEntries holds the entries each product is known to expose and that usually accept user
+// parameters.
 //
-// 收录标准有三条: 路径写在产品文档或公开资料里、无需认证即可访问、
-// 参数取值会进入页面。不满足的不收 —— 这个表的价值在于准, 不在于多。
-// 每个产品十来条, 和动辄几万条的目录字典是完全不同的东西。
+// There are three criteria for inclusion: the path is written down in the product's
+// documentation or in public material, it can be reached without authentication, and the
+// parameter value ends up in the page. Whatever does not meet them is left out -- the value of
+// this table is in being accurate, not in being large.
+// A dozen or so entries per product, which is a completely different thing from a directory
+// wordlist that readily runs to tens of thousands of entries.
 var knownEntries = map[string][]Entry{
-	// WSO2 Identity Server 的认证端点。
-	// 这几个页面把 statusMsg 直接渲染进 HTML, 是这个产品的常见问题点。
+	// The authentication endpoints of WSO2 Identity Server.
+	// These few pages render statusMsg straight into the HTML, which is the common problem spot
+	// of this product.
 	"WSO2": {
 		{Path: "/authenticationendpoint/error.do", Params: []string{"status", "statusMsg"}},
 		{Path: "/authenticationendpoint/retry.do", Params: []string{"status", "statusMsg"}},
@@ -87,12 +92,13 @@ var knownEntries = map[string][]Entry{
 	},
 }
 
-// EntriesFor 返回某个技术已知的入口。
+// EntriesFor returns the known entries of a technology.
 func EntriesFor(tech string) []Entry {
 	return knownEntries[tech]
 }
 
-// KnownTechs 返回收录了入口的技术名, 便于自检与文档。
+// KnownTechs returns the names of the technologies that have entries on record, which is handy
+// for self-checks and for documentation.
 func KnownTechs() []string {
 	out := make([]string, 0, len(knownEntries))
 	for k := range knownEntries {
@@ -101,7 +107,7 @@ func KnownTechs() []string {
 	return out
 }
 
-// TotalEntries 返回入口总条数。
+// TotalEntries returns the total number of entries.
 func TotalEntries() int {
 	n := 0
 	for _, v := range knownEntries {

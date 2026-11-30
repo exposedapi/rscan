@@ -16,22 +16,36 @@ import (
 	"github.com/chromedp/chromedp"
 )
 
-// 后台上下文的 cookie 同步 (并行 DOM)。
+// Cookie synchronisation for the background context (parallel DOM).
 //
-// 后台访问开在独立的浏览器上下文里 (bgcontext.go), 默认流程里 DOM 检测发生在抓取之后、
-// 和抓取渲染共用一个配置目录, 页面脚本读到的是抓取过程中积攒的 cookie (同意横幅、会话号……)。
-// 独立上下文一开始是空的: 依赖这些 cookie 的页面会"冷着"被测, 得出和默认流程不同的结论。
-// 所以每次后台访问前把默认上下文的 cookie 单向增量复制进来:
-//   - 只复制变化量 (第一次全量, 之后只有新增 / 值变了的); 后台上下文自己从服务端拿到的 cookie 不会被旧值覆盖;
-//   - 最多每 cookieSyncEvery 同步一次, 最多复制 cookieSyncMax 个, 都有界;
-//   - 复制失败 (整批失败后再逐个重试仍失败的只是个别 cookie) 不会让访问凭空成功:
-//     整次获取 / 写入出错就让这次访问失败, 调用方按"提前阶段失败"处理, 不记账;
-//   - 访问时再读一遍后台上下文里这个地址可见的 cookie 名, 通过 BGObserver 报给调用方 ——
-//     调用方据此在收尾阶段判断"当时的 cookie 状态和现在是否一致" (见 scanner/domincr.go)。
+// A background page load is opened in a separate browser context (bgcontext.go), whereas in the
+// default flow DOM detection happens after the crawl and shares one profile directory with crawl
+// rendering, so the page scripts read the cookies piled up during the crawl (consent banners,
+// session ids...).
+// The separate context starts out empty: a page that depends on these cookies is tested "cold" and
+// reaches a different conclusion from the default flow.
+// So before every background page load the default context's cookies are copied in, one way and
+// incrementally:
+//   - only the changes are copied (everything the first time, after that only the new ones / the
+//     ones whose value changed); cookies the background context obtained from the server itself
+//     are never overwritten with an old value;
+//   - a sync happens at most once every cookieSyncEvery and copies at most cookieSyncMax of them,
+//     both bounded;
+//   - a copy failure (after the whole batch fails, only individual cookies still fail on the
+//     one-by-one retry) must not let a page load succeed out of thin air:
+//     if the whole fetch / write errors out this page load fails, and the caller treats it as "the
+//     early stage failed" and records nothing in the ledger;
+//   - at page-load time the cookie names visible to this URL in the background context are read
+//     once more and reported to the caller through BGObserver --
+//     the caller uses that in the final stage to judge "whether the cookie state at the time is
+//     identical to the one now" (see scanner/domincr.go).
 //
-// 办不到的: localStorage / sessionStorage / IndexedDB 是按源存的, 没有廉价的跨上下文复制办法
-// (得为每个源开一个标签页), 所以不复制 —— 抓取渲染页面里脚本写进存储的状态在后台上下文里是看不到的。
-// 钩子往存储里种的污点本来就是要隔离的, 见 bgcontext.go。这是已知的覆盖差异来源之一。
+// What cannot be done: localStorage / sessionStorage / IndexedDB are stored per origin and there is
+// no cheap way to copy them across contexts (one tab per origin would be needed), so they are not
+// copied -- state that a script in a crawl-rendered page wrote into storage is invisible in the
+// background context.
+// The taints the hook seeds into storage are exactly what is meant to be isolated, see
+// bgcontext.go. This is one of the known sources of coverage difference.
 
 const (
 	cookieSyncEvery = 750 * time.Millisecond
@@ -40,17 +54,19 @@ const (
 	cookieCallTO    = 12 * time.Second
 )
 
-// BGObserver 记下一批后台访问里第一次访问时, 后台上下文里这个地址可见的 cookie 名。
+// BGObserver records the cookie names visible to this URL in the background context at the moment
+// of the first page load in a batch of background page loads.
 type BGObserver struct {
 	mu    sync.Mutex
 	names []string
 	ok    bool
 }
 
-// NewBGObserver 造一个观察者。
+// NewBGObserver builds an observer.
 func NewBGObserver() *BGObserver { return &BGObserver{} }
 
-// Note 记录一次 (只有第一次生效)。真实浏览器在后台访问里调用; 测试里的假浏览器也可以调用。
+// Note records once (only the first call takes effect). The real browser calls it inside a
+// background page load; the fake browser in the tests may call it too.
 func (o *BGObserver) Note(names []string) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -60,15 +76,18 @@ func (o *BGObserver) Note(names []string) {
 	o.names, o.ok = append([]string(nil), names...), true
 }
 
-// Cookies 返回记下的 cookie 名 (升序、去重)。ok 为假表示没有任何后台访问报告过 (不知道当时的状态)。
+// Cookies returns the recorded cookie names (ascending, deduplicated). ok false means no background
+// page load ever reported (the state at the time is unknown).
 func (o *BGObserver) Cookies() (names []string, ok bool) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	return o.names, o.ok
 }
 
-// NoteBGCookies 向 ctx 里的观察者报告一次后台访问手里的 cookie 名 (没有观察者时什么都不做)。
-// 真浏览器内部用它; 测试里的假浏览器也用它模拟独立上下文。
+// NoteBGCookies reports to the observer in ctx the cookie names a background page load holds (it
+// does nothing when there is no observer).
+// The real browser uses it internally; the fake browser in the tests also uses it to simulate the
+// separate context.
 func NoteBGCookies(ctx context.Context, names []string) {
 	if o := bgObserverOf(ctx); o != nil {
 		o.Note(names)
@@ -77,7 +96,8 @@ func NoteBGCookies(ctx context.Context, names []string) {
 
 type bgObsKey struct{}
 
-// WithBGObserver 返回带观察者的 context, 由它派生的后台访问会向观察者报告 cookie 名。
+// WithBGObserver returns a context carrying the observer; background page loads derived from it
+// report their cookie names to the observer.
 func WithBGObserver(ctx context.Context, o *BGObserver) context.Context {
 	return context.WithValue(ctx, bgObsKey{}, o)
 }
@@ -87,10 +107,10 @@ func bgObserverOf(ctx context.Context) *BGObserver {
 	return o
 }
 
-// cookieSync 是一代浏览器的同步状态 (由 gen.ckMu 保护)。
+// cookieSync is one browser generation's synchronisation state (protected by gen.ckMu).
 type cookieSync struct {
 	last time.Time
-	sent map[string]uint64 // key -> 已经复制过的那一版的摘要
+	sent map[string]uint64 // key -> the digest of the version already copied
 }
 
 func cookieKey(c *network.Cookie) string { return c.Domain + "\x00" + c.Path + "\x00" + c.Name }
@@ -101,8 +121,9 @@ func cookieDigest(c *network.Cookie) uint64 {
 	return h.Sum64()
 }
 
-// cookieParamFrom 把读到的 cookie 转成可写入的参数。host-only 的 cookie (Domain 不以点开头)
-// 必须用 URL 写入才不会变成域 cookie。
+// cookieParamFrom turns a cookie that was read into a writable parameter. A host-only cookie
+// (Domain does not start with a dot) must be written with a URL so that it does not turn into a
+// domain cookie.
 func cookieParamFrom(c *network.Cookie) *network.CookieParam {
 	p := &network.CookieParam{
 		Name: c.Name, Value: c.Value, Path: c.Path,
@@ -132,7 +153,8 @@ func cookieParamFrom(c *network.Cookie) *network.CookieParam {
 	return p
 }
 
-// cookieApplies 判断一个 cookie 会不会随这个页面地址发送 / 对它的脚本可见 (不考虑 SameSite)。
+// cookieApplies decides whether a cookie will be sent with this page URL / be visible to its
+// scripts (SameSite is not considered).
 func cookieApplies(c *network.Cookie, u *url.URL) bool {
 	host := strings.ToLower(u.Hostname())
 	d := strings.ToLower(c.Domain)
@@ -163,7 +185,8 @@ func cookieApplies(c *network.Cookie, u *url.URL) bool {
 	return strings.HasSuffix(p, "/") || rp[len(p)] == '/'
 }
 
-// cookieNamesFor 返回对这个页面地址有效的 cookie 名 (升序、去重、有上限)。
+// cookieNamesFor returns the cookie names valid for this page URL (ascending, deduplicated,
+// capped).
 func cookieNamesFor(cookies []*network.Cookie, pageURL string) []string {
 	u, err := url.Parse(pageURL)
 	if err != nil || u.Hostname() == "" {
@@ -189,14 +212,15 @@ func cookieNamesFor(cookies []*network.Cookie, pageURL string) []string {
 func (g *gen) browserExec(ctx context.Context) (context.Context, context.CancelFunc, error) {
 	c := chromedp.FromContext(g.baseCtx)
 	if c == nil || c.Browser == nil {
-		return nil, nil, fmt.Errorf("浏览器未就绪")
+		return nil, nil, fmt.Errorf("browser not ready")
 	}
 	cctx, cancel := context.WithTimeout(ctx, cookieCallTO)
 	return cdp.WithExecutor(cctx, c.Browser), cancel, nil
 }
 
-// syncCookiesToBackground 把默认上下文里新增 / 变化的 cookie 复制进后台上下文 (节流), 返回
-// 后台上下文里这个页面地址当前可见的 cookie 名。任何一步的 CDP 调用出错都返回错误。
+// syncCookiesToBackground copies the cookies that are new / have changed in the default context
+// into the background context (throttled), and returns the cookie names currently visible to this
+// page URL in the background context. An error in the CDP call of any step is returned as an error.
 func (g *gen) syncCookiesToBackground(ctx context.Context, bg cdp.BrowserContextID, pageURL string) ([]string, error) {
 	g.ckMu.Lock()
 	defer g.ckMu.Unlock()
@@ -209,7 +233,7 @@ func (g *gen) syncCookiesToBackground(ctx context.Context, bg cdp.BrowserContext
 	if g.ck.sent == nil || time.Since(g.ck.last) >= cookieSyncEvery {
 		def, err := storage.GetCookies().Do(exec)
 		if err != nil {
-			return nil, fmt.Errorf("读取默认上下文 cookie 失败: %w", err)
+			return nil, fmt.Errorf("reading the default context cookies failed: %w", err)
 		}
 		if len(def) > cookieSyncMax {
 			def = def[:cookieSyncMax]
@@ -226,8 +250,10 @@ func (g *gen) syncCookiesToBackground(ctx context.Context, bg cdp.BrowserContext
 		}
 		if len(delta) > 0 {
 			if err := storage.SetCookies(delta).WithBrowserContextID(bg).Do(exec); err != nil {
-				// 整批失败: 逐个重试。个别 cookie 写不进 (格式不被接受) 不让整次同步失败,
-				// 它们不会出现在下面读回的后台 cookie 名里, 调用方因此知道当时缺了它们。
+				// The whole batch failed: retry one by one. An individual cookie that will not go in
+				// (its format is not accepted) must not make the whole sync fail; it will not appear
+				// among the background cookie names read back below, so the caller knows it was
+				// missing at the time.
 				for _, p := range delta {
 					if err1 := storage.SetCookies([]*network.CookieParam{p}).WithBrowserContextID(bg).Do(exec); err1 != nil && ctx.Err() != nil {
 						return nil, ctx.Err()
@@ -240,13 +266,15 @@ func (g *gen) syncCookiesToBackground(ctx context.Context, bg cdp.BrowserContext
 	}
 	cur, err := storage.GetCookies().WithBrowserContextID(bg).Do(exec)
 	if err != nil {
-		return nil, fmt.Errorf("读取后台上下文 cookie 失败: %w", err)
+		return nil, fmt.Errorf("reading the background context cookies failed: %w", err)
 	}
 	return cookieNamesFor(cur, pageURL), nil
 }
 
-// DefaultCookieNames 返回默认上下文 (抓取渲染所在的那个) 里对这个页面地址有效的 cookie 名。
-// 并行 DOM 收尾阶段用它判断"提前检测时后台上下文拿到的 cookie 是否已经过时"。
+// DefaultCookieNames returns the cookie names valid for this page URL in the default context (the
+// one crawl rendering lives in).
+// Parallel DOM's final stage uses it to judge "whether the cookies the background context got
+// during early detection have gone stale".
 func (b *Browser) DefaultCookieNames(ctx context.Context, pageURL string) ([]string, error) {
 	g, release, err := b.pool.acquire()
 	if err != nil {
@@ -263,7 +291,7 @@ func (b *Browser) DefaultCookieNames(ctx context.Context, pageURL string) ([]str
 		defer cancel()
 		def, err := storage.GetCookies().Do(exec)
 		if err != nil {
-			return nil, fmt.Errorf("读取默认上下文 cookie 失败: %w", err)
+			return nil, fmt.Errorf("reading the default context cookies failed: %w", err)
 		}
 		if len(def) > cookieSyncMax {
 			def = def[:cookieSyncMax]

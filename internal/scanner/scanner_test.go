@@ -21,7 +21,7 @@ type scanResult struct {
 	base     string
 }
 
-// runScan 对内置靶场跑一次完整的反射型扫描, 不启用浏览器验证。
+// runScan runs one full Reflected scan against the bundled practice target, with browser verification off.
 func runScan(t *testing.T) scanResult {
 	t.Helper()
 	app := testapp.New()
@@ -35,7 +35,7 @@ func runScan(t *testing.T) scanResult {
 	cfg.Concurrency = 8
 	cfg.VerifyExec = false
 	if err := cfg.Compile(); err != nil {
-		t.Fatalf("配置编译失败: %v", err)
+		t.Fatalf("config compile failed: %v", err)
 	}
 
 	cli := httpx.New(cfg)
@@ -44,11 +44,11 @@ func runScan(t *testing.T) scanResult {
 
 	cw := crawler.New(cfg, cli)
 	if err := cw.Run(ctx); err != nil {
-		t.Fatalf("抓取失败: %v", err)
+		t.Fatalf("crawl failed: %v", err)
 	}
 	points := cw.Points()
 	if len(points) == 0 {
-		t.Fatal("没有发现任何注入点")
+		t.Fatal("no injection point was found")
 	}
 
 	sc := New(cfg, cli, nil)
@@ -57,7 +57,7 @@ func runScan(t *testing.T) scanResult {
 	return scanResult{findings: sc.Findings(), app: app, stats: &sc.Stats, base: srv.URL}
 }
 
-// TestDetectsAllKnownReflectedVulns 验证检出能力。
+// TestDetectsAllKnownReflectedVulns verifies the detection ability.
 func TestDetectsAllKnownReflectedVulns(t *testing.T) {
 	res := runScan(t)
 
@@ -73,87 +73,88 @@ func TestDetectsAllKnownReflectedVulns(t *testing.T) {
 			}
 		}
 		if !hit {
-			t.Errorf("漏报: %s %s 参数 %s (%s)", want.Method, want.Path, want.Param, want.Comment)
+			t.Errorf("missed: %s %s parameter %s (%s)", want.Method, want.Path, want.Param, want.Comment)
 		}
 	}
-	t.Logf("共报告 %d 条漏洞; 测试注入点 %d 个, 其中有回显 %d 个, 回显但防护有效 %d 个, 发出 payload %d 条",
+	t.Logf("%d vulnerabilities reported in all; %d injection points tested, of which %d reflect, %d reflect but protection holds, %d payloads sent",
 		len(res.findings), res.stats.PointsTested.Load(), res.stats.PointsReflect.Load(),
 		res.stats.PointsProtect.Load(), res.stats.PayloadsSent.Load())
 }
 
-// TestNoFalsePositivesOnSafePages 验证不误报。
-// 这条比检出率更能决定扫描器在企业里能不能推广开:
-// 一个天天报假漏洞的工具, 研发很快就不看它的报告了。
+// TestNoFalsePositivesOnSafePages verifies that nothing is reported falsely.
+// This one decides whether a scanner can catch on inside a company even more than the detection
+// rate does: with a tool that reports fake vulnerabilities day after day, the developers soon stop
+// reading its reports.
 func TestNoFalsePositivesOnSafePages(t *testing.T) {
 	res := runScan(t)
 	for _, safe := range testapp.SafePaths() {
 		for _, f := range res.findings {
 			if strings.Contains(f.URL, safe) {
-				t.Errorf("误报: %s 做了正确防护, 却报出 %s\n  payload: %s\n  证据: %s",
+				t.Errorf("false positive: %s does its protection correctly, yet %s was reported\n  payload: %s\n  evidence: %s",
 					safe, f.Kind, f.Payload, f.Evidence)
 			}
 		}
 	}
 }
 
-// TestScannerNeverTouchesDangerousEndpoints 确认注入阶段同样守住了作用域闸门。
+// TestScannerNeverTouchesDangerousEndpoints confirms the injection stage holds the scope gate just the same.
 func TestScannerNeverTouchesDangerousEndpoints(t *testing.T) {
 	res := runScan(t)
 	if got := res.app.DangerousHits(); got != 0 {
-		t.Fatalf("破坏性端点在扫描过程中被访问了 %d 次, 必须为 0", got)
+		t.Fatalf("destructive endpoints were visited %d times during the scan, must be 0", got)
 	}
 }
 
-// TestProtectedReflectionsAreCounted 验证"有回显但防护正确"被正确识别并计数。
+// TestProtectedReflectionsAreCounted verifies that "reflects but the protection is correct" is identified and counted correctly.
 func TestProtectedReflectionsAreCounted(t *testing.T) {
 	res := runScan(t)
 	if res.stats.PointsProtect.Load() == 0 {
-		t.Error("靶场里存在做对了转义的回显点, 统计中应有体现")
+		t.Error("the practice target does have reflection sites whose escaping is done right, the tally should show it")
 	}
 	if res.stats.PointsReflect.Load() < res.stats.PointsProtect.Load() {
-		t.Error("有回显的注入点数不应少于其中防护有效的数量")
+		t.Error("the number of injection points that reflect must not be lower than the number of those where protection holds")
 	}
 }
 
-// TestFindingsAreActionable 验证每条漏洞都带着足以复现和修复的信息。
+// TestFindingsAreActionable verifies every vulnerability carries enough information to reproduce and fix it.
 func TestFindingsAreActionable(t *testing.T) {
 	res := runScan(t)
 	if len(res.findings) == 0 {
-		t.Fatal("应当报出漏洞")
+		t.Fatal("vulnerabilities should have been reported")
 	}
 	for _, f := range res.findings {
 		if f.ID == "" {
-			t.Error("漏洞缺少 ID")
+			t.Error("the vulnerability has no ID")
 		}
 		if f.Payload == "" {
-			t.Errorf("%s 缺少 payload", f.URL)
+			t.Errorf("%s has no payload", f.URL)
 		}
 		if f.Evidence == "" {
-			t.Errorf("%s 缺少取证片段", f.URL)
+			t.Errorf("%s has no evidence snippet", f.URL)
 		}
 		if f.Remediation == "" {
-			t.Errorf("%s 缺少修复建议", f.URL)
+			t.Errorf("%s has no remediation advice", f.URL)
 		}
 		if !strings.HasPrefix(f.CURL, "curl ") {
-			t.Errorf("%s 的复现命令格式不对: %q", f.URL, f.CURL)
+			t.Errorf("the reproduction command for %s has the wrong format: %q", f.URL, f.CURL)
 		}
 		if f.Context == model.CtxUnknown {
-			t.Errorf("%s 的上下文未能识别", f.URL)
+			t.Errorf("the context for %s could not be identified", f.URL)
 		}
 		if f.Confidence != model.ConfProbable {
-			t.Errorf("未启用浏览器验证时置信度应为 probable, 实际 %s", f.Confidence)
+			t.Errorf("with browser verification off the confidence should be probable, got %s", f.Confidence)
 		}
 	}
 }
 
-// TestNoDuplicateFindings 验证同一个参数不会被重复报告。
+// TestNoDuplicateFindings verifies the same parameter is not reported twice.
 func TestNoDuplicateFindings(t *testing.T) {
 	res := runScan(t)
 	seen := map[string]bool{}
 	for _, f := range res.findings {
 		k := f.FindingKey()
 		if seen[k] {
-			t.Errorf("重复报告: %s", k)
+			t.Errorf("duplicate report: %s", k)
 		}
 		seen[k] = true
 	}

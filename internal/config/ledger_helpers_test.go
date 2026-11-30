@@ -2,8 +2,9 @@ package config
 
 import "testing"
 
-// DangerousKeyword 只给账目用来说明"为什么跳过": 它必须和 IsDangerous 永远同进退 ——
-// 任何一条地址, IsDangerous 为真当且仅当 DangerousKeyword 非空。放行与否仍只看 IsDangerous。
+// DangerousKeyword is only there for the ledger to explain "why this link was skipped": it must always move in step with
+// IsDangerous -- for any URL, IsDangerous is true if and only if DangerousKeyword is non-empty. Whether a URL is let
+// through still depends on IsDangerous alone.
 func TestDangerousKeywordAgreesWithIsDangerous(t *testing.T) {
 	cfg := Default()
 	var urls []string
@@ -14,14 +15,14 @@ func TestDangerousKeywordAgreesWithIsDangerous(t *testing.T) {
 			"http://t.example/x?do="+kw,
 			"http://t.example/x?next=/"+kw+"#f",
 			"http://t.example/X/"+kw+"Z",
-			"http://"+kw+".t.example/", // 主机名里的关键字不算 (见 IsDangerous)
+			"http://"+kw+".t.example/", // a keyword in the hostname does not count (see IsDangerous)
 			"http://t.example:8080/"+kw,
 		)
 	}
 	urls = append(urls, "http://t.example/", "http://t.example/a/b?c=d", "javascript:void(0)", "/relative/logout", "/relative/ok", "")
 	for _, u := range urls {
 		if got, want := cfg.DangerousKeyword(u) != "", cfg.IsDangerous(u); got != want {
-			t.Errorf("%q: DangerousKeyword 非空 = %v, IsDangerous = %v", u, got, want)
+			t.Errorf("%q: DangerousKeyword non-empty = %v, IsDangerous = %v", u, got, want)
 		}
 	}
 	for u, want := range map[string]string{
@@ -32,12 +33,12 @@ func TestDangerousKeywordAgreesWithIsDangerous(t *testing.T) {
 		"http://exit.example.org/safe": "",
 	} {
 		if got := cfg.DangerousKeyword(u); got != want {
-			t.Errorf("DangerousKeyword(%q) = %q, 期望 %q", u, got, want)
+			t.Errorf("DangerousKeyword(%q) = %q, want %q", u, got, want)
 		}
 	}
 }
 
-// HostInScope 只看主机: 与 InScope 的关系是 InScope = HostInScope && 没被排除规则挡下 (且是 http/https)。
+// HostInScope looks only at the host: its relation to InScope is InScope = HostInScope && not turned away by an exclude rule (and http/https).
 func TestHostInScopeMatchesInScopeWithoutRegexes(t *testing.T) {
 	cfg := Default()
 	cfg.Targets = []string{"https://www.example.com/"}
@@ -51,10 +52,10 @@ func TestHostInScopeMatchesInScopeWithoutRegexes(t *testing.T) {
 	} {
 		in := cfg.InScope("https://" + host + "/p")
 		if got := cfg.HostInScope(host); got != in {
-			t.Errorf("%s: HostInScope = %v, InScope = %v (没有排除规则时应当一致)", host, got, in)
+			t.Errorf("%s: HostInScope = %v, InScope = %v (should be identical when there is no exclude rule)", host, got, in)
 		}
 	}
-	// 排除规则挡下的链接: 主机在范围内、InScope 为假 —— 账目靠这个分清"站外"和"被排除"。
+	// a link turned away by an exclude rule: the host is in scope and InScope is false -- this is how the ledger tells "off-site" apart from "excluded".
 	cfg2 := Default()
 	cfg2.Targets = []string{"https://www.example.com/"}
 	cfg2.ExcludeRe = []string{`/private`}
@@ -62,6 +63,6 @@ func TestHostInScopeMatchesInScopeWithoutRegexes(t *testing.T) {
 		t.Fatal(err)
 	}
 	if cfg2.InScope("https://www.example.com/private/x") || !cfg2.HostInScope("www.example.com") {
-		t.Error("被排除规则挡下的链接: InScope 应为假、HostInScope 应为真")
+		t.Error("a link turned away by an exclude rule: InScope should be false, HostInScope should be true")
 	}
 }

@@ -6,8 +6,9 @@ import (
 	"testing"
 )
 
-// c2OldNormalizePassiveScheme 是 normalizePassive 在只改端口/协议这一处之前的原样拷贝
-// (省略会话令牌那一步, 语料里没有令牌), 用来逐条对表。
+// c2OldNormalizePassiveScheme is a verbatim copy of normalizePassive from before
+// the single change to the port/scheme handling (the session token step is left
+// out, the corpus has no tokens); it is used to compare entry by entry.
 func c2OldNormalizePassive(raw string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -39,23 +40,24 @@ func c2OldNormalizePassive(raw string) string {
 	return u.String()
 }
 
-// 非默认端口的 http 地址不能被改成 https: 那是对着明文端口说 TLS, 必然握手失败。
+// An http URL on a non-default port must not be rewritten to https: that is
+// speaking TLS at a cleartext port, so the handshake is bound to fail.
 func TestNormalizePassiveKeepsHTTPOnNonDefaultPort(t *testing.T) {
 	for in, want := range map[string]string{
-		// 改动点: 非默认端口保持 http
+		// the change: a non-default port stays http
 		"http://a.com:8080/x?y=1":      "http://a.com:8080/x?y=1",
 		"http://a.com:8000/":           "http://a.com:8000/",
 		"http://a.com:8080":            "http://a.com:8080/",
 		"http://[::1]:8000/p":          "http://[::1]:8000/p",
 		"http://127.0.0.1:3000/a#frag": "http://127.0.0.1:3000/a",
-		// 原有行为不变: 默认端口 (或没写端口) 的 http 照旧统一成 https
+		// existing behaviour unchanged: http on the default port (or with no port written) is still unified to https
 		"http://a.com:80/x":  "https://a.com/x",
 		"http://a.com/x":     "https://a.com/x",
 		"http://a.com":       "https://a.com/",
 		"http://a.com:443/x": "https://a.com/x",
 		"//a.com/x":          "https://a.com/x",
-		"//a.com:8080/x":     "https://a.com:8080/x", // 协议相对写法本来就补的是 https
-		// https 不受影响: 非默认端口保留, 默认端口去掉
+		"//a.com:8080/x":     "https://a.com:8080/x", // the protocol-relative form fills in https anyway
+		// https is unaffected: a non-default port is kept, the default port is stripped
 		"https://a.com:8443/x":     "https://a.com:8443/x",
 		"https://a.com:443/x":      "https://a.com/x",
 		"https://a.com:80/x":       "https://a.com/x",
@@ -63,13 +65,15 @@ func TestNormalizePassiveKeepsHTTPOnNonDefaultPort(t *testing.T) {
 		"https://a.com:8080/x?q=1": "https://a.com:8080/x?q=1",
 	} {
 		if got := normalizePassive(in); got != want {
-			t.Errorf("normalizePassive(%q) = %q, 期望 %q", in, got, want)
+			t.Errorf("normalizePassive(%q) = %q, want %q", in, got, want)
 		}
 	}
 }
 
-// 对表: 新旧实现在大批 协议 x 主机 x 端口 x 路径 的组合上只有一种差异 ——
-// "http 且端口既不是空也不是 80/443", 而且差异恰好是 scheme 保持 http。
+// Comparison: across a large batch of scheme x host x port x path combinations
+// the old and the new implementation differ in exactly one way --
+// "http, and a port that is neither empty nor 80/443" -- and the difference is
+// precisely that the scheme stays http.
 func TestNormalizePassiveOnlyDiffersOnNonDefaultHTTPPort(t *testing.T) {
 	schemes := []string{"http://", "https://", "//"}
 	hosts := []string{"a.com", "www.a.com", "127.0.0.1", "[::1]", "a-b.c_d.com"}
@@ -89,23 +93,24 @@ func TestNormalizePassiveOnlyDiffersOnNonDefaultHTTPPort(t *testing.T) {
 					diffs++
 					nonDefault := s == "http://" && p != "" && p != ":80" && p != ":443"
 					if !nonDefault {
-						t.Errorf("normalizePassive(%q) = %q, 改动前 %q: 只有\"http + 非默认端口\"才允许不同", in, got, old)
+						t.Errorf("normalizePassive(%q) = %q, before the change %q: only \"http + non-default port\" is allowed to differ", in, got, old)
 						continue
 					}
 					if !strings.HasPrefix(old, "https://") || got != "http://"+strings.TrimPrefix(old, "https://") {
-						t.Errorf("normalizePassive(%q) = %q, 应当恰好是改动前 %q 的 http 版本", in, got, old)
+						t.Errorf("normalizePassive(%q) = %q, should be exactly the http version of %q from before the change", in, got, old)
 					}
 				}
 			}
 		}
 	}
 	if diffs == 0 {
-		t.Fatal("没有任何差异: 对表语料没有覆盖到非默认端口的 http 地址")
+		t.Fatal("no difference at all: the comparison corpus does not cover http URLs on a non-default port")
 	}
-	t.Logf("对表: 共 %d 条新旧不同, 全部是 http + 非默认端口", diffs)
+	t.Logf("comparison: %d entries differ between old and new, all of them http + non-default port", diffs)
 }
 
-// 归档吸收: 非默认端口的 http 地址作为种子和注入点基准地址时保持 http。
+// Archive absorption: an http URL on a non-default port stays http both as a
+// seed and as an injection point's base URL.
 func TestAbsorbPassiveKeepsPlainHTTPPortSeeds(t *testing.T) {
 	c := c2NewCrawler(t, "https://example.com/")
 	seeds, _ := c.AbsorbPassive([]string{
@@ -114,23 +119,25 @@ func TestAbsorbPassiveKeepsPlainHTTPPortSeeds(t *testing.T) {
 	})
 	got := strings.Join(seeds, "\n")
 	if !strings.Contains(got, "http://example.com:8080/app/search?q=1") {
-		t.Errorf("8080 端口的种子应当保持 http, 实际:\n%s", got)
+		t.Errorf("the seed on port 8080 should stay http, got:\n%s", got)
 	}
 	if strings.Contains(got, "https://example.com:8080") {
-		t.Errorf("不该出现 https://example.com:8080:\n%s", got)
+		t.Errorf("https://example.com:8080 should not appear:\n%s", got)
 	}
 	if !strings.Contains(got, "https://example.com/home?x=1") {
-		t.Errorf("默认端口的 http 种子照旧改成 https:\n%s", got)
+		t.Errorf("an http seed on the default port is still changed to https:\n%s", got)
 	}
 	for _, p := range c.Points() {
 		if strings.Contains(p.Base.URL, ":8080") && !strings.HasPrefix(p.Base.URL, "http://example.com:8080/") {
-			t.Errorf("注入点的基准地址协议不对: %s", p.Base.URL)
+			t.Errorf("the injection point base URL has the wrong scheme: %s", p.Base.URL)
 		}
 	}
 }
 
-// 真实归档上: 新旧 normalizePassive 的差异全是"http + 非默认端口", 并统计有多少条。
-// 语料不随仓库分发, 见 c2EachRealArchive。
+// On real archives: every difference between the old and the new
+// normalizePassive is "http + non-default port", and how many there are is
+// counted. The corpus is not distributed with the repository, see
+// c2EachRealArchive.
 func TestNormalizePassivePortOnRealArchives(t *testing.T) {
 	total, diffs := 0, 0
 	c2EachRealArchive(t, func(name string, urls []string) {
@@ -144,10 +151,10 @@ func TestNormalizePassivePortOnRealArchives(t *testing.T) {
 			n++
 			diffs++
 			if !strings.HasPrefix(raw, "http://") || got != "http://"+strings.TrimPrefix(old, "https://") {
-				t.Errorf("%s: %q 新旧不同 (%q vs %q), 但不是 http + 非默认端口", name, raw, got, old)
+				t.Errorf("%s: %q differs between old and new (%q vs %q), but is not http + non-default port", name, raw, got, old)
 			}
 		}
-		t.Logf("%s: %d 条, 其中 %d 条因非默认端口保持 http", name, len(urls), n)
+		t.Logf("%s: %d entries, %d of them stay http because of a non-default port", name, len(urls), n)
 	})
-	t.Logf("合计 %d 条, %d 条变化", total, diffs)
+	t.Logf("%d entries in total, %d changed", total, diffs)
 }

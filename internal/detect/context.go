@@ -1,8 +1,10 @@
-// Package detect 负责反射定位与上下文识别。
+// Package detect is responsible for locating reflections and identifying contexts.
 //
-// 设计要点: 判断一个反射点能否被利用, 关键不是"响应里有没有出现我的字符串",
-// 而是"这个字符串落在了 HTML 的哪个语法位置, 以及哪些特殊字符原样活了下来"。
-// 这两件事决定了需要什么逃逸序列, 也决定了这条记录是真漏洞还是噪声。
+// Design points: deciding whether a reflection point can be exploited hinges not on "does my
+// string appear in the response", but on "which syntactic position of the HTML did that string
+// land in, and which special characters survived verbatim".
+// Those two things determine what escape sequence is needed, and also determine whether this
+// record is a real vulnerability or noise.
 package detect
 
 import (
@@ -11,7 +13,7 @@ import (
 	"github.com/r1s1226/rscan/internal/model"
 )
 
-// htmlState 是 HTML 词法扫描的主状态。
+// htmlState is the main state of the HTML lexical scan.
 type htmlState int
 
 const (
@@ -27,10 +29,10 @@ const (
 	stAttrSingle
 	stAttrUnquoted
 	stComment
-	stRawText // script / style / textarea / title 的内容区
+	stRawText // the content area of script / style / textarea / title
 )
 
-// jsState 是 <script> 内部的子状态。
+// jsState is the sub-state inside <script>.
 type jsState int
 
 const (
@@ -40,19 +42,23 @@ const (
 	jsTemplate
 	jsLineComment
 	jsBlockComment
-	// jsRegex 是正则字面量, jsRegexClass 是它内部的 [...] 字符组。
+	// jsRegex is a regex literal, jsRegexClass is the [...] character class inside it.
 	//
-	// 必须单独认出来: 正则里的引号和斜杠是普通字符, 当成字符串定界符或注释起头
-	// 会让之后整段脚本的状态全错。字符组要再分一层, 因为 [/] 里的斜杠不结束正则。
+	// They must be recognised separately: quotes and slashes inside a regex are ordinary
+	// characters, and taking them for string delimiters or the start of a comment makes the
+	// state of the whole rest of the script wrong. The character class needs one more layer,
+	// because the slash inside [/] does not end the regex.
 	jsRegex
 	jsRegexClass
 )
 
-// regexPrevOK 判断在这个字符之后出现的 / 是正则的开头而不是除号。
+// regexPrevOK decides whether a / appearing after this character starts a regex rather than
+// being a division sign.
 //
-// JS 在这一点上是出了名的不好切分: 同一个斜杠既可能是除法也可能开启正则,
-// 只能看前一个有意义的 token 来定。这些字符后面不可能跟着除法 ——
-// 除号左边总得有个值, 而它们都不是值的结尾。
+// JS is notoriously hard to tokenise on this point: the same slash can be either division or
+// the start of a regex, and it can only be told from the previous meaningful token. Division
+// cannot possibly follow these characters -- the left-hand side of a division always has to be
+// a value, and none of them ends a value.
 var regexPrevOK = [256]bool{
 	'(': true, ',': true, '=': true, ':': true, '[': true, '!': true,
 	'&': true, '|': true, '?': true, '{': true, '}': true, ';': true,
@@ -60,23 +66,24 @@ var regexPrevOK = [256]bool{
 	'>': true, '*': true,
 }
 
-// regexPrevWords 是同样能让 / 成为正则开头的关键字。
-// 漏了它们的话 return /re/ 这种写法会被当成除法。
+// regexPrevWords are the keywords that likewise let a / start a regex.
+// Miss them and a form like return /re/ is taken for division.
 var regexPrevWords = map[string]bool{
 	"return": true, "typeof": true, "instanceof": true, "in": true,
 	"of": true, "new": true, "delete": true, "void": true, "do": true,
 	"else": true, "case": true, "yield": true, "await": true,
 }
 
-// isIdentChar 判断是不是标识符里能出现的字符。
+// isIdentChar decides whether this is a character that can occur in an identifier.
 func isIdentChar(c byte) bool {
 	return isAlpha(c) || (c >= '0' && c <= '9') || c == '_' || c == '$'
 }
 
-// regexAllowed 判断当前位置的 / 是否该按正则字面量处理。
+// regexAllowed decides whether the / at the current position should be handled as a regex
+// literal.
 func (s *scanner) regexAllowed() bool {
 	if s.jsLast == 0 {
-		return true // 脚本开头
+		return true // the start of the script
 	}
 	if regexPrevOK[s.jsLast] {
 		return true
@@ -87,8 +94,9 @@ func (s *scanner) regexAllowed() bool {
 	return false
 }
 
-// rawTextTags 是内容不按普通 HTML 解析的标签。
-// 落在这些标签里的反射, 必须先闭合标签才谈得上执行。
+// rawTextTags are the tags whose content is not parsed as ordinary HTML.
+// A reflection landing inside these tags has to close the tag first before execution is even
+// on the table.
 var rawTextTags = map[string]bool{
 	"script":    true,
 	"style":     true,
@@ -100,28 +108,34 @@ var rawTextTags = map[string]bool{
 	"plaintext": true,
 }
 
-// urlAttrExec 是"往里塞 javascript: 真的会执行"的 元素+属性 组合。
+// urlAttrExec are the element+attribute combinations where "stuffing javascript: in really does
+// execute".
 //
-// 光看属性名是不够的 —— 这一条是拿一次误报换来的。
+// Looking at the attribute name alone is not enough -- this entry was bought with a false
+// positive.
 //
-// 原来的判断只问"这个属性名是不是装 URL 的", 于是 img[src] 也被算进来,
-// 报出一条"可用 javascript: 伪协议"的高危。实测 api-se2.editor.example.com
-// 上的 thumb 参数正是落在 <img src="..."> 里, javascript: 在那儿
-// 任何现代浏览器都不执行。同一个端点上的 url 参数落在 <a href> 里,
-// 那条才是真的 —— 两者属性名不同、元素不同, 只看属性名就分不开。
+// The original test only asked "is this attribute name one that holds a URL", so img[src] got
+// counted in too, and a High finding of "the javascript: pseudo-protocol can be used" was
+// reported. In practice the thumb parameter on api-se2.editor.example.com lands exactly inside
+// <img src="...">, where javascript: does not execute in any modern browser. The url parameter
+// on the same endpoint lands inside <a href>, and that one is real -- the two have different
+// attribute names and different elements, and looking at the attribute name alone cannot tell
+// them apart.
 //
-// 名单是实测出来的 (拿 http 服务下的真实页面测, 不是 srcdoc):
+// The list was established by testing (with real pages served over http, not srcdoc):
 //
-//	执行:   a[href] 点击、form[action] 提交、iframe[src] 载入
-//	不执行: img[src]、object[data]、embed[src]、input[type=image][src]、
-//	        video[poster]、link[href]、script[src]、body[background]、a[ping]
+//	executes:        a[href] on click, form[action] on submit, iframe[src] on load
+//	does not execute: img[src], object[data], embed[src], input[type=image][src],
+//	                 video[poster], link[href], script[src], body[background], a[ping]
 //
-// area[href] 跟 a[href] 同源, button/input 的 formaction 跟 form[action] 同源,
-// 按同类推入。srcdoc 不在名单里: 它装的是 HTML 不是 URL,
-// 那是另一条 (同样真实的) 注入路径, 不该混进伪协议这一类。
+// area[href] is of a piece with a[href], and the formaction of button/input is of a piece with
+// form[action], so they are pushed in by the same kind. srcdoc is not on the list: what it
+// holds is HTML, not a URL, which is a different (and equally real) injection path and should
+// not be mixed into the pseudo-protocol category.
 //
-// 不在名单里的一律降级成普通属性上下文 —— 那里唯一的出路是引号逃逸,
-// 而引号在这个端点上是被实体编码的, 所以降级之后不会再报。
+// Anything not on the list is demoted to an ordinary attribute context -- the only way out
+// there is escaping the quote, and the quote is entity-encoded on this endpoint, so after the
+// demotion nothing is reported again.
 var urlAttrExec = map[string]bool{
 	"a|href":            true,
 	"area|href":         true,
@@ -129,14 +143,14 @@ var urlAttrExec = map[string]bool{
 	"button|formaction": true,
 	"input|formaction":  true,
 	"iframe|src":        true,
-	"a|xlink:href":      true, // SVG 里的 <a xlink:href>
+	"a|xlink:href":      true, // <a xlink:href> inside SVG
 	"svg:a|xlink:href":  true,
 }
 
-// urlAttrs 是取值会被当作 URL 的属性。
+// urlAttrs are the attributes whose value is treated as a URL.
 //
-// 它只回答"这个值是不是被当地址用", 不回答"伪协议能不能执行" ——
-// 后者要看元素, 见 urlAttrExec。
+// It only answers "is this value used as a URL", not "can a pseudo-protocol execute" --
+// the latter depends on the element, see urlAttrExec.
 var urlAttrs = map[string]bool{
 	"href":       true,
 	"src":        true,
@@ -150,10 +164,11 @@ var urlAttrs = map[string]bool{
 	"ping":       true,
 }
 
-// jsScriptTypes 是浏览器会当作脚本执行的 type 取值。
+// jsScriptTypes are the type values the browser will execute as script.
 //
-// 取自 HTML 标准的 JavaScript MIME type 清单。空值等同于 text/javascript,
-// module 是模块脚本, 两者都执行; 清单之外的一律是数据块, 不执行。
+// Taken from the HTML standard's list of JavaScript MIME types. An empty value is equivalent to
+// text/javascript, module is a module script, and both execute; anything outside the list is a
+// data block and does not execute.
 var jsScriptTypes = map[string]bool{
 	"":                         true,
 	"module":                   true,
@@ -175,58 +190,68 @@ var jsScriptTypes = map[string]bool{
 	"text/x-javascript":        true,
 }
 
-// isJSScriptType 判断 script 标签的 type 取值是否会被当作脚本执行。
+// isJSScriptType decides whether the type value of a script tag will be executed as script.
 func isJSScriptType(t string) bool {
-	// 只比对 MIME 的主体部分: text/javascript; charset=utf-8 照样是脚本。
+	// Only the main part of the MIME is compared: text/javascript; charset=utf-8 is script all
+	// the same.
 	if k := strings.IndexByte(t, ';'); k >= 0 {
 		t = t[:k]
 	}
 	return jsScriptTypes[strings.TrimSpace(t)]
 }
 
-// scanner 保存逐字符扫描过程中的完整上下文。
+// scanner holds the complete context of the character-by-character scan.
 type scanner struct {
 	state    htmlState
 	js       jsState
-	tagName  string // 当前正在解析的标签名
-	attrName string // 当前正在解析的属性名
-	rawTag   string // 当前所处 raw text 标签名
-	// scriptType 是正在解析的 <script> 标签上 type 属性的取值, 已转小写。
-	// scriptTypeSet 记录这个标签上是否已经出现过 type —— 空串本身也是合法取值, 区分不开。
+	tagName  string // the tag name currently being parsed
+	attrName string // the attribute name currently being parsed
+	rawTag   string // the name of the raw text tag we are currently inside
+	// scriptType is the value of the type attribute on the <script> tag being parsed, already
+	// lowercased.
+	// scriptTypeSet records whether type has already appeared on this tag -- the empty string
+	// is itself a legal value, and the two cannot be told apart.
 	scriptType    string
 	scriptTypeSet bool
-	// scriptData 为真时, 当前脚本块装的不是 JavaScript, 浏览器不会执行它。
-	// 这时 JS 子状态机整个停掉 —— 拿 JS 的规则去读 JSON 只会读出假的注释和假的字符串。
+	// When scriptData is true, what the current script block holds is not JavaScript and the
+	// browser will not execute it.
+	// The JS sub-state machine is then shut down entirely -- reading JSON by the rules of JS
+	// only yields fake comments and fake strings.
 	scriptData bool
-	// isEndTag 标记当前解析的是闭合标签。没有它, </script> 会被误判成再次进入脚本区。
+	// isEndTag marks that what is being parsed is a closing tag. Without it, </script> would be
+	// mistaken for entering the script area again.
 	isEndTag bool
-	// inRealComment 区分 <!-- --> 与 <!DOCTYPE>, 两者的结束条件不同。
+	// inRealComment tells <!-- --> apart from <!DOCTYPE>, whose end conditions differ.
 	inRealComment bool
-	// 暂存用的构造缓冲
+	// construction buffers for temporary storage
 	tagBuf  strings.Builder
 	attrBuf strings.Builder
-	// 属性值起始偏移, 用于判断反射是否从值的开头开始
+	// the start offset of the attribute value, used to decide whether the reflection starts at
+	// the beginning of the value
 	attrValStart int
 
-	// jsLast 是脚本里最近一个非空白字符, jsWord 是最近那个标识符的末尾。
-	// 两者合起来用于判断斜杠是除号还是正则开头。
+	// jsLast is the most recent non-whitespace character in the script, jsWord is the tail of
+	// the most recent identifier.
+	// Together they are used to decide whether a slash is a division sign or the start of a
+	// regex.
 	jsLast  byte
 	jsWord  [12]byte
 	jsWordN int
 }
 
-// jsWordTail 返回最近记下的标识符尾巴。
+// jsWordTail returns the tail of the most recently recorded identifier.
 //
-// 只留末尾十二个字符: 需要认出来的关键字最长是 instanceof, 十个字符,
-// 而压缩脚本里的标识符可以任意长, 全存下来没有意义。
+// Only the last twelve characters are kept: the longest keyword that needs to be recognised is
+// instanceof, ten characters, while identifiers in a minified script can be arbitrarily long
+// and storing them all would be pointless.
 func (s *scanner) jsWordTail() string {
 	return string(s.jsWord[:s.jsWordN])
 }
 
-// noteJSChar 记下这个字符, 供后面判断斜杠用。
+// noteJSChar records this character, for the later decision about a slash.
 func (s *scanner) noteJSChar(c byte) {
 	if isSpace(c) {
-		return // 空白不改变"前一个 token 是什么"
+		return // whitespace does not change "what the previous token was"
 	}
 	s.jsLast = c
 	if !isIdentChar(c) {
@@ -241,12 +266,14 @@ func (s *scanner) noteJSChar(c byte) {
 	s.jsWordN++
 }
 
-// contextAt 返回扫描器当前所处的上下文类型。
-// contextAt 返回扫描器当前所处的上下文类型。
+// contextAt returns the context type the scanner is currently in.
+// contextAt returns the context type the scanner is currently in.
 //
-// offset 是落点在响应体中的偏移, 用来判断它是否正好处在属性值的开头。
-// 这一点对 URL 属性是决定性的: javascript: 伪协议必须占据整个 URL 才生效,
-// 落在路径中间就只是一段普通文本。
+// offset is the offset of the reflection site in the response body, used to decide whether it
+// sits exactly at the beginning of an attribute value.
+// That point is decisive for URL attributes: the javascript: pseudo-protocol only takes effect
+// when it occupies the whole URL, and landing in the middle of a path is just a piece of
+// ordinary text.
 func (s *scanner) contextAt(offset int) model.Context {
 	switch s.state {
 	case stComment:
@@ -276,35 +303,43 @@ func (s *scanner) contextAt(offset int) model.Context {
 			return model.CtxRCDATA
 		}
 	case stTagName, stEndTagName, stTagOpen:
-		// 刚消费掉 < 或 </, 紧随其后的内容就是标签名
+		// < or </ has just been consumed, so what follows immediately is the tag name
 		return model.CtxTagName
 	case stAttrName, stAfterAttrName, stBeforeAttrName:
 		return model.CtxAttrName
 	case stAttrDouble, stAttrSingle, stAttrUnquoted, stBeforeAttrValue:
-		// stBeforeAttrValue 表示刚消费掉 =, 紧随其后若无引号则值从这里开始
+		// stBeforeAttrValue means = has just been consumed, and if no quote follows immediately
+		// the value starts here
 		low := strings.ToLower(s.attrName)
 		if strings.HasPrefix(low, "on") && len(low) > 2 {
-			// onclick / onerror 等, 属性值本身就是 JS 代码, 无需逃逸即可执行
+			// onclick / onerror and the like: the attribute value is itself JS code, and
+			// executes without any escaping
 			return model.CtxEventHandler
 		}
-		// stBeforeAttrValue 表示刚消费掉等号, 值就从当前位置开始 ——
-		// 无引号属性走的是这条路, 此时 attrValStart 还没来得及更新。
+		// stBeforeAttrValue means the equals sign has just been consumed and the value starts
+		// at the current position -- an unquoted attribute takes this path, and attrValStart
+		// has not been updated yet at that moment.
 		atValueStart := offset == s.attrValStart || s.state == stBeforeAttrValue
 		if urlAttrs[low] && atValueStart && urlAttrExec[strings.ToLower(s.tagName)+"|"+low] {
-			// 两个条件缺一不可。
+			// Neither of the two conditions can be missing.
 			//
-			// 一是反射值要从属性值的第一个字符开始, 才谈得上用 javascript: 伪协议。
+			// First, the reflected value has to start at the first character of the attribute
+			// value before the javascript: pseudo-protocol is even on the table.
 			//
-			// 真实案例: href="/assets/doc/merkblatt_<反射点>.pdf"。
-			// 这里同样是 href 属性, 但注入 javascript:alert(1) 只会得到
-			// "/assets/doc/merkblatt_javascript:alert(1).pdf" —— 一个坏掉的相对路径,
-			// 不会执行任何东西。不做这个判断就会报出一片打不通的 URL 属性漏洞。
+			// A real case: href="/assets/doc/merkblatt_<reflection point>.pdf".
+			// This is the href attribute just the same, but injecting javascript:alert(1) only
+			// yields "/assets/doc/merkblatt_javascript:alert(1).pdf" -- a broken relative path
+			// that will not execute anything. Without this test a whole crop of URL-attribute
+			// vulnerabilities that do not go through would be reported.
 			//
-			// 落在值中间时按普通属性处理: 唯一的出路是用引号逃逸出去。
+			// When it lands in the middle of the value it is handled as an ordinary attribute:
+			// the only way out is escaping out through the quote.
 			//
-			// 二是 元素+属性 要真的能执行伪协议。实测 <img src="javascript:...">
-			// 在任何现代浏览器里都不执行, 而 <a href="javascript:..."> 点一下就执行。
-			// 只看属性名会把前者也报成高危 —— 详见 urlAttrExec。
+			// Second, the element+attribute has to really be able to execute a pseudo-protocol.
+			// In practice <img src="javascript:..."> does not execute in any modern browser,
+			// while <a href="javascript:..."> executes on a single click.
+			// Looking at the attribute name alone would report the former as High too -- see
+			// urlAttrExec for the details.
 			return model.CtxURLAttr
 		}
 		switch s.state {
@@ -336,7 +371,7 @@ func lower(c byte) byte {
 	return c
 }
 
-// hasFoldPrefix 做不区分大小写的前缀匹配, 避免为此分配新字符串。
+// hasFoldPrefix does a case-insensitive prefix match, avoiding allocating a new string for it.
 func hasFoldPrefix(s string, i int, prefix string) bool {
 	if i+len(prefix) > len(s) {
 		return false
@@ -349,17 +384,21 @@ func hasFoldPrefix(s string, i int, prefix string) bool {
 	return true
 }
 
-// noteAttrValue 在一个属性值结束时记下 <script type=...> 的取值。
+// noteAttrValue records the value of <script type=...> when an attribute value ends.
 //
-// 属性值平时不留存 —— 状态机只关心落点在哪, 不关心值是什么。script 的 type 是例外:
-// 它决定块里的内容到底按 JavaScript 读还是按数据读, 必须在进入内容区之前就拿到。
+// Attribute values are not normally retained -- the state machine only cares where the
+// reflection site is, not what the value is. The type of script is the exception:
+// it decides whether the content in the block is read as JavaScript or as data, and it has to
+// be in hand before the content area is entered.
 func (s *scanner) noteAttrValue(body string, end int) {
 	if s.isEndTag || s.tagName != "script" || s.attrName != "type" {
 		return
 	}
-	// 重复的属性以第一个为准, 和浏览器一致 (HTML 的词法分析会把后面那个直接丢掉)。
-	// 取最后一个的话, <script type="application/json" type="text/javascript">
-	// 会被判成可执行脚本, 又绕回这次要修的那类误报。
+	// For a duplicated attribute the first one wins, consistent with the browser (HTML's
+	// lexical analysis simply throws the later one away).
+	// Take the last one and <script type="application/json" type="text/javascript">
+	// would be judged an executable script, which loops right back to the class of false
+	// positive being fixed this time.
 	if s.scriptTypeSet {
 		return
 	}
@@ -370,7 +409,8 @@ func (s *scanner) noteAttrValue(body string, end int) {
 	s.scriptTypeSet = true
 }
 
-// step 推进一个字节的词法状态, 返回本次消耗的字节数(通常为 1)。
+// step advances the lexical state by one byte and returns the number of bytes consumed this
+// time (usually 1).
 func (s *scanner) step(body string, i int) int {
 	c := body[i]
 
@@ -396,12 +436,13 @@ func (s *scanner) step(body string, i int) int {
 			s.isEndTag = false
 			s.tagBuf.Reset()
 			s.tagBuf.WriteByte(lower(c))
-			// 新标签开始, 上一个 script 的 type 不能带过来:
-			// 不清掉的话 <script type=application/json>...</script><script>
-			// 里的第二个块会被当成数据块, 真正的裸 JS 反射就漏掉了。
+			// A new tag starts, so the type of the previous script must not be carried over:
+			// without clearing it, the second block in
+			// <script type=application/json>...</script><script>
+			// would be taken for a data block, and the real bare-JS reflection would be missed.
 			s.scriptType, s.scriptTypeSet = "", false
 		case c == '!':
-			// <!DOCTYPE 之类, 消费到 > 为止
+			// <!DOCTYPE and the like, consume up to >
 			s.state = stComment
 			s.inRealComment = false
 		default:
@@ -426,7 +467,7 @@ func (s *scanner) step(body string, i int) int {
 	case stBeforeAttrName:
 		switch {
 		case isSpace(c) || c == '/':
-			// 停留
+			// stay put
 		case c == '>':
 			s.closeTag()
 		default:
@@ -453,7 +494,7 @@ func (s *scanner) step(body string, i int) int {
 	case stAfterAttrName:
 		switch {
 		case isSpace(c):
-			// 停留
+			// stay put
 		case c == '=':
 			s.state = stBeforeAttrValue
 		case c == '>':
@@ -467,7 +508,7 @@ func (s *scanner) step(body string, i int) int {
 	case stBeforeAttrValue:
 		switch {
 		case isSpace(c):
-			// 停留
+			// stay put
 		case c == '"':
 			s.state = stAttrDouble
 			s.attrValStart = i + 1
@@ -505,14 +546,14 @@ func (s *scanner) step(body string, i int) int {
 
 	case stComment:
 		if s.inRealComment {
-			// 真注释只能被 --> 关闭
+			// a real comment can only be closed by -->
 			if c == '-' && hasFoldPrefix(body, i, "-->") {
 				s.state = stText
 				s.inRealComment = false
 				return 3
 			}
 		} else if c == '>' {
-			// <!DOCTYPE ...> 这类以单个 > 结束
+			// <!DOCTYPE ...> and that class end on a single >
 			s.state = stText
 		}
 
@@ -522,7 +563,8 @@ func (s *scanner) step(body string, i int) int {
 	return 1
 }
 
-// closeTag 处理 > 之后的状态迁移: 普通标签回到文本, raw text 标签进入内容区。
+// closeTag handles the state transition after >: an ordinary tag goes back to text, a raw text
+// tag enters the content area.
 func (s *scanner) closeTag() {
 	s.attrName = ""
 	defer func() { s.isEndTag = false }()
@@ -536,13 +578,14 @@ func (s *scanner) closeTag() {
 	}
 }
 
-// stepRawText 处理 script/style/textarea 等原文内容区。
+// stepRawText handles the raw content area of script/style/textarea and the like.
 func (s *scanner) stepRawText(body string, i int) int {
 	c := body[i]
 
-	// 闭合标签的优先级最高: 即使身处 JS 字符串内部, </script> 依然会结束脚本块。
-	// 这正是 var a = "</script><img src=x onerror=alert(1)>" 能打成功的原因,
-	// 只做 JS 字符串转义而不过滤 </script 的后端会在这里翻车。
+	// The closing tag has the highest priority: even in the middle of a JS string, </script>
+	// still ends the script block.
+	// That is exactly why var a = "</script><img src=x onerror=alert(1)>" goes through, and a
+	// backend that only does JS string escaping without filtering </script comes to grief here.
 	if c == '<' && i+1 < len(body) && body[i+1] == '/' && hasFoldPrefix(body, i+2, s.rawTag) {
 		n := i + 2 + len(s.rawTag)
 		if n >= len(body) || isSpace(body[n]) || body[n] == '>' || body[n] == '/' {
@@ -557,8 +600,9 @@ func (s *scanner) stepRawText(body string, i int) int {
 		}
 	}
 
-	// 数据块里的内容不是 JavaScript, JS 状态机一步都不能走:
-	// JSON 里的 // 不是注释, 引号的奇偶性也说明不了任何事。
+	// The content in a data block is not JavaScript, and the JS state machine must not take a
+	// single step:
+	// // in JSON is not a comment, and the parity of the quotes proves nothing either.
 	if s.rawTag != "script" || s.scriptData {
 		return 1
 	}
@@ -573,11 +617,13 @@ func (s *scanner) stepRawText(body string, i int) int {
 			s.js = jsBlockComment
 			return 2
 		case c == '/' && s.regexAllowed():
-			// 正则字面量。不认它的代价很实在: 实测 open.weixin.example.com 的压缩脚本里
-			// 有 /['"<>`]|script:/gi 这样一条正则, 里面三种引号齐全 ——
-			// 把它们当成字符串定界符之后, 整段脚本的引号奇偶性就反了,
-			// 后面 "https://..." 里的 // 又被当成行注释, 于是落在 JS 字符串里的
-			// 反射被判成 script_comment, 报出一条打不通的高危。
+			// A regex literal. The cost of not recognising it is very concrete: in practice the
+			// minified script on open.weixin.example.com contains a regex like
+			// /['"<>`]|script:/gi, with all three kinds of quote in it --
+			// take them for string delimiters and the quote parity of the whole script is
+			// inverted, after which the // inside "https://..." is taken for a line comment, so
+			// a reflection landing inside a JS string is judged script_comment and a High that
+			// does not go through is reported.
 			s.js = jsRegex
 			s.noteJSChar(c)
 			return 1
@@ -591,16 +637,16 @@ func (s *scanner) stepRawText(body string, i int) int {
 		s.noteJSChar(c)
 	case jsSingleStr:
 		switch c {
-		case 0x5c: // 反斜杠, 转义下一个字符
-			return 2 // 跳过被转义的下一个字符
+		case 0x5c: // backslash, escapes the next character
+			return 2 // skip the escaped next character
 		case '\'':
 			s.js = jsNormal
 		case '\n':
-			s.js = jsNormal // 未闭合字符串遇到换行, 按解析恢复处理
+			s.js = jsNormal // an unclosed string meeting a newline, handled as parser recovery
 		}
 	case jsDoubleStr:
 		switch c {
-		case 0x5c: // 反斜杠, 转义下一个字符
+		case 0x5c: // backslash, escapes the next character
 			return 2
 		case '"':
 			s.js = jsNormal
@@ -609,25 +655,26 @@ func (s *scanner) stepRawText(body string, i int) int {
 		}
 	case jsTemplate:
 		switch c {
-		case 0x5c: // 反斜杠, 转义下一个字符
+		case 0x5c: // backslash, escapes the next character
 			return 2
 		case '`':
 			s.js = jsNormal
 		}
 	case jsRegex:
 		switch c {
-		case 0x5c: // 反斜杠转义下一个字符, /\//g 里的斜杠不结束正则
+		case 0x5c: // a backslash escapes the next character, the slash in /\//g does not end the regex
 			return 2
 		case '[':
 			s.js = jsRegexClass
 		case '/':
 			s.js = jsNormal
-			// 正则结束后紧跟的是 g/i/m 这类标志, 它们是值的一部分,
-			// 所以后面的斜杠应当按除号处理。
+			// What follows immediately after the regex ends are flags like g/i/m, which are part
+			// of the value, so a later slash should be handled as a division sign.
 			s.jsLast = 'x'
 			s.jsWordN = 0
 		case '\n':
-			// 正则不能跨行。走到这里说明前面判错了, 就地恢复, 别把错误拖下去。
+			// A regex cannot span lines. Getting here means the earlier judgement was wrong, so
+			// recover on the spot and do not drag the mistake along.
 			s.js = jsNormal
 		}
 	case jsRegexClass:
@@ -652,7 +699,7 @@ func (s *scanner) stepRawText(body string, i int) int {
 	return 1
 }
 
-// ctxSnap 是状态机在某一字节位置的轻量快照。
+// ctxSnap is a lightweight snapshot of the state machine at one byte position.
 type ctxSnap struct {
 	state        htmlState
 	js           jsState
@@ -663,11 +710,13 @@ type ctxSnap struct {
 	scriptData   bool
 }
 
-// quote 返回当前属性值的引号类型。CtxURLAttr 和 CtxEventHandler 会丢失引号信息,
-// 而逃逸序列必须知道该用哪种引号闭合, 所以单独保留这一项。
+// quote returns the quote type of the current attribute value. CtxURLAttr and CtxEventHandler
+// lose the quote information, and an escape sequence has to know which quote to close with, so
+// this item is kept separately.
 func (c ctxSnap) quote() byte {
-	// script 内部的字符串同样需要知道用哪种引号闭合。
-	// 上下文类型把单引号串和双引号串都归为 CtxScriptString, 引号信息只能由这里补上。
+	// A string inside script likewise needs to know which quote to close with.
+	// The context type groups single-quoted and double-quoted strings alike as CtxScriptString,
+	// so the quote information can only be filled in from here.
 	if c.state == stRawText && c.rawTag == "script" && !c.scriptData {
 		switch c.js {
 		case jsSingleStr:
@@ -680,9 +729,9 @@ func (c ctxSnap) quote() byte {
 	}
 	switch c.state {
 	case stAttrDouble:
-		return 0x22 // 双引号
+		return 0x22 // double quote
 	case stAttrSingle:
-		return 0x27 // 单引号
+		return 0x27 // single quote
 	}
 	return 0
 }
@@ -704,7 +753,8 @@ func (c ctxSnap) kind(offset int) model.Context {
 	return s.contextAt(offset)
 }
 
-// atValueStart 判断给定偏移是否正好是属性值的第一个字符。
+// atValueStart decides whether the given offset is exactly the first character of the attribute
+// value.
 func (c ctxSnap) atValueStart(offset int) bool {
 	switch c.state {
 	case stAttrDouble, stAttrSingle, stAttrUnquoted, stBeforeAttrValue:
@@ -715,7 +765,7 @@ func (c ctxSnap) atValueStart(offset int) bool {
 
 const snippetRadius = 70
 
-// snippet 截取落点周围的原文, 用于报告取证。
+// snippet cuts out the original text around the reflection site, for evidence in the report.
 func snippet(body string, off int) string {
 	lo := off - snippetRadius
 	if lo < 0 {
@@ -732,8 +782,8 @@ func snippet(body string, off int) string {
 	return strings.TrimSpace(s)
 }
 
-// Analyze 一次遍历响应体, 给出每个指定偏移处的语法上下文。
-// offsets 无需预先排序。
+// Analyze walks the response body once and gives the syntactic context at each specified offset.
+// offsets need not be sorted beforehand.
 func Analyze(body string, offsets []int) []model.Reflection {
 	if len(offsets) == 0 {
 		return nil
@@ -777,7 +827,7 @@ func sortInts(a []int) {
 	}
 }
 
-// FindAll 返回 needle 在 body 中所有出现位置的字节偏移。
+// FindAll returns the byte offsets of every occurrence of needle in body.
 func FindAll(body, needle string) []int {
 	if needle == "" {
 		return nil

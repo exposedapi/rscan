@@ -17,13 +17,14 @@ import (
 	"github.com/r1s1226/rscan/internal/report"
 )
 
-// 这组测试钉住复审对账目 (ledger.go) 证明的问题:
-//   - 内存: 站外主机名、入口跳转主机等"出自目标"的字符串没有长度上限 (500 条 50 KB 主机名的链接让账目多占 27 MB,
-//     单次扫描的 Diagnostics JSON 到 600 KB, 还要原样存进网页版历史);
-//   - 入口地址超过 120 字节就查不到自己的抓取结果;
-//   - 若干分支没有测试 (渲染失败 / 超时的接线、后到种子的账、各层边界上的中断、入口表满 16 项、榜单裁成 10 项)。
+// This group of tests pins down the problems the review proved about the ledger (ledger.go):
+//   - memory: the strings that "come from the target", such as off-site host names and the entry's redirect host, had no length cap (500 links
+//     with a 50 KB host name made the ledger take 27 MB more, the Diagnostics JSON of a single scan reached 600 KB, and it still has to be
+//     stored verbatim in the web UI history);
+//   - an entry URL longer than 120 bytes could no longer find its own crawl result;
+//   - several branches had no test (the wiring for a render failure / timeout, the ledger for late seeds, interruptions on each layer's boundary, the entry table filling up at 16, the ranking being trimmed to 10).
 
-// ledgerStringBytes 统计账目里存着的、出自目标的字符串总字节数 (不含映射本身的开销)。
+// ledgerStringBytes counts the total bytes of the strings the ledger holds that come from the target (not counting the maps' own overhead).
 func ledgerStringBytes(l *Ledger) int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -49,7 +50,7 @@ func ledgerStringBytes(l *Ledger) int {
 	return n
 }
 
-// ledgerByteBound 是上面那个统计量按各常量算出的理论上界 (再给每类的小开销留点余量)。
+// ledgerByteBound is the theoretical upper bound for the count above, worked out from the constants (with a little slack left for each category's small overhead).
 func ledgerByteBound() int {
 	return maxEntryOutcomes*(3*maxLedgerURLLen+maxHostNameLen+maxErrExampleLen+32) +
 		16*(maxErrExampleLen+16) +
@@ -69,17 +70,17 @@ func ldTarget(t *testing.T) *config.Config {
 	return cfg
 }
 
-// 超过 253 字节的"主机名"不是主机: 不进主机表, 当作无法解析的链接计数。
-// 正好 253 字节的合法主机照常登记 (对照), 边界上不能多杀。
+// A "host name" longer than 253 bytes is not a host: it does not enter the host table and is counted as an unresolvable link.
+// A legal host of exactly 253 bytes is still registered (control), the boundary must not kill one too many.
 func TestLedgerRejectsOversizedHostNames(t *testing.T) {
 	cfg := ldTarget(t)
 	var l Ledger
 	label := strings.Repeat("a", 60)
-	// 253 字节: 四个 60 字节的标签加三个点 = 243, 再补一个 10 字节的标签 = 254? 先拼再校准长度。
+	// 253 bytes: four 60-byte labels plus three dots = 243, then topping up with a 10-byte label = 254? Build it first, then calibrate the length.
 	host253 := strings.Join([]string{label, label, label, label[:57]}, ".") // 60*3+57+3 = 240
 	host253 += "." + strings.Repeat("b", maxHostNameLen-len(host253)-1)
 	if len(host253) != maxHostNameLen {
-		t.Fatalf("构造的主机名长 %d, 期望 %d", len(host253), maxHostNameLen)
+		t.Fatalf("the constructed host name is %d long, want %d", len(host253), maxHostNameLen)
 	}
 	host254 := host253 + "c"
 
@@ -95,32 +96,32 @@ func TestLedgerRejectsOversizedHostNames(t *testing.T) {
 	_, has253 := l.hosts[host253]
 	l.mu.Unlock()
 	if !has253 || hosts != 1 {
-		t.Errorf("只有 253 字节的合法主机该进表: 表里 %d 项, 含 253 字节主机=%v", hosts, has253)
+		t.Errorf("only the legal 253-byte host should enter the table: %d entries in the table, holds the 253-byte host=%v", hosts, has253)
 	}
 	if nonHTTP != 501 || oos != 1 {
-		t.Errorf("501 个超长主机名应当按无法解析计数: nonHTTP=%d outOfScope=%d", nonHTTP, oos)
+		t.Errorf("the 501 over-long host names should be counted as unresolvable: nonHTTP=%d outOfScope=%d", nonHTTP, oos)
 	}
 	if n := ledgerStringBytes(&l); n > maxHostNameLen+16 {
-		t.Errorf("账目里存着 %d 字节的字符串, 超长主机名不该留下任何东西", n)
+		t.Errorf("the ledger holds %d bytes of strings, an over-long host name should leave nothing behind", n)
 	}
-	// 非法 UTF-8 字节的主机名: 小写化时字节被换成 U+FFFD, 存进表里的一定是合法 UTF-8。
+	// a host name with invalid UTF-8 bytes: lowercasing replaces those bytes with U+FFFD, so what goes into the table is always valid UTF-8.
 	l.noteRejected(cfg, "http://bad%ff%fe.example.org/")
 	l.mu.Lock()
 	for h := range l.hosts {
 		if !utf8.ValidString(h) {
-			t.Errorf("主机表里有非法 UTF-8: %q", h)
+			t.Errorf("the host table holds invalid UTF-8: %q", h)
 		}
 	}
 	l.mu.Unlock()
 }
 
-// 恶意输入把每一类出自目标的字符串都喂到极限: 账目总字节数不超过常量算出的上界,
-// 快照序列化成 JSON 后也有明确的字节上界 (网页版把它整个存进历史记录)。
+// Hostile input feeds every category of target-sourced string to its limit: the ledger's total byte count stays under the bound worked out
+// from the constants, and the snapshot has a definite byte bound once serialised to JSON as well (the web UI stores the whole of it in its history).
 func TestLedgerHostileInputStaysWithinByteBudget(t *testing.T) {
 	cfg := ldTarget(t)
 	var l Ledger
 	huge := strings.Repeat("x", 60000)
-	// 入口: 比上限多的地址, 带超长地址 / 最终地址 / 错误文本 / 跳转主机。
+	// entries: more URLs than the cap allows, with an over-long URL / final URL / error text / redirect host.
 	for i := 0; i < maxEntryOutcomes+8; i++ {
 		u := fmt.Sprintf("http://t.example/%d/%s", i, huge)
 		l.markEntry(u)
@@ -130,7 +131,7 @@ func TestLedgerHostileInputStaysWithinByteBudget(t *testing.T) {
 			l.noteFetchErr(u, report.ErrClassOther, errors.New(huge))
 		}
 	}
-	// 抓取错误例子、折叠形状 (比表容量多)、站外主机 (比表容量多、每个都拉满 253 字节)、危险样本、运行期线索。
+	// crawl error examples, fold shapes (more than the table holds), off-site hosts (more than the table holds, each padded out to the full 253 bytes), danger samples, runtime leads.
 	for i := 0; i < 8; i++ {
 		l.noteFetchErr("http://t.example/", fmt.Sprintf("class%d", i), errors.New(huge))
 	}
@@ -149,50 +150,50 @@ func TestLedgerHostileInputStaysWithinByteBudget(t *testing.T) {
 	}
 
 	if got, bound := ledgerStringBytes(&l), ledgerByteBound(); got > bound {
-		t.Errorf("账目里的字符串共 %d 字节, 超过按常量算出的上界 %d", got, bound)
+		t.Errorf("the strings in the ledger total %d bytes, over the bound %d worked out from the constants", got, bound)
 	}
-	// 上界本身也要卡紧, 否则上面那条断言什么都挡不住: 字符串部分的理论上界不得超过 2 MB
-	// (设计时给整个账目估的总预算; 加上映射的开销和去重集合, 实测堆占用最坏约 2.4 MB, 典型约 1.9 MB)。
-	// 把形状表调回 2 万项 (5.6 MB) 或主机表调到 4096 项都会在这里失败。
+	// the bound itself has to be held tight too, otherwise the assertion above stops nothing: the theoretical bound for the string part must not exceed 2 MB
+	// (the total budget estimated for the whole ledger at design time; with the maps' overhead and the dedup set added, the measured heap use is about 2.4 MB at worst, about 1.9 MB typically).
+	// Putting the shape table back to 20,000 entries (5.6 MB), or the host table up to 4096 entries, both fail here.
 	if ledgerByteBound() > 2<<20 {
-		t.Errorf("理论上界 %d 字节超过 2 MB 预算", ledgerByteBound())
+		t.Errorf("the theoretical bound of %d bytes exceeds the 2 MB budget", ledgerByteBound())
 	}
 
 	d := l.snapshot(report.CrawlLedger{}, func(string) bool { return true })
 	if d == nil || d.Crawl == nil {
-		t.Fatalf("没有快照: %+v", d)
+		t.Fatalf("no snapshot: %+v", d)
 	}
 	js, err := json.Marshal(d)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 快照里的名单都是前 10 项 / 前 16 项, 每个字符串至多 253 / 160 / 120 字节: 上界约 20 KB。
+	// the lists in the snapshot are all top 10 / top 16, and each string is at most 253 / 160 / 120 bytes: a bound of about 20 KB.
 	const jsonBound = 40 << 10
 	if len(js) > jsonBound {
-		t.Errorf("Diagnostics JSON %d 字节, 超过 %d (复审实测过 600 KB)", len(js), jsonBound)
+		t.Errorf("Diagnostics JSON %d bytes, over %d (the review measured 600 KB)", len(js), jsonBound)
 	}
 	for _, e := range d.Entry {
 		if len(e.URL) > maxLedgerURLLen || len(e.FinalURL) > maxLedgerURLLen || len(e.Redirect) > maxHostNameLen || len(e.Error) > maxErrExampleLen {
-			t.Errorf("入口落点里有字符串超过上限: url=%d final=%d redirect=%d error=%d", len(e.URL), len(e.FinalURL), len(e.Redirect), len(e.Error))
+			t.Errorf("a string in the entry landing is over the cap: url=%d final=%d redirect=%d error=%d", len(e.URL), len(e.FinalURL), len(e.Redirect), len(e.Error))
 		}
 	}
 	for _, h := range append(append([]report.HostCount(nil), d.Crawl.TopHosts...), d.Crawl.SiblingHosts...) {
 		if len(h.Host) > maxHostNameLen {
-			t.Errorf("榜单里的主机名 %d 字节, 超过 %d", len(h.Host), maxHostNameLen)
+			t.Errorf("a host name in the ranking is %d bytes, over %d", len(h.Host), maxHostNameLen)
 		}
 	}
-	// 表容量: 超出的只计总数。
+	// table capacity: anything beyond it is only counted in the total.
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if len(l.hosts) > maxLedgerHosts || len(l.folds) > maxLedgerSigs || len(l.leadNames) > maxRuntimeLeadNames {
-		t.Errorf("表超过容量: hosts=%d folds=%d leads=%d", len(l.hosts), len(l.folds), len(l.leadNames))
+		t.Errorf("a table is over capacity: hosts=%d folds=%d leads=%d", len(l.hosts), len(l.folds), len(l.leadNames))
 	}
 	if l.hostsOverflow == 0 || l.foldOverflow == 0 {
-		t.Errorf("超出容量的部分应当计入溢出: hostsOverflow=%d foldOverflow=%d", l.hostsOverflow, l.foldOverflow)
+		t.Errorf("the part beyond capacity should be counted as overflow: hostsOverflow=%d foldOverflow=%d", l.hostsOverflow, l.foldOverflow)
 	}
 }
 
-// 真实抓取: 一个页面带一批 50 KB 主机名的链接, 账目 JSON 必须很小, 主机表必须是空的。
+// A real crawl: one page carries a batch of links with 50 KB host names, the ledger JSON must stay very small and the host table must be empty.
 func TestLedgerHostileHostsEndToEnd(t *testing.T) {
 	pad := strings.Repeat("a", 50000)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -209,21 +210,21 @@ func TestLedgerHostileHostsEndToEnd(t *testing.T) {
 	c := ldRun(t, srv.URL+"/", nil)
 	d := c.Diagnostics(nil)
 	if d == nil || d.Crawl == nil {
-		t.Fatalf("没有账目: %+v", d)
+		t.Fatalf("no ledger: %+v", d)
 	}
 	js, _ := json.Marshal(d)
 	if len(js) > 8<<10 {
-		t.Errorf("Diagnostics JSON %d 字节, 一个正常大小的账目不该超过 8 KB", len(js))
+		t.Errorf("Diagnostics JSON %d bytes, a ledger of normal size should not exceed 8 KB", len(js))
 	}
 	if len(d.Crawl.TopHosts) != 1 || d.Crawl.TopHosts[0].Host != "127.0.0.2" {
-		t.Errorf("只有正常的站外主机该上榜: %+v", d.Crawl.TopHosts)
+		t.Errorf("only the normal off-site host should make the ranking: %+v", d.Crawl.TopHosts)
 	}
 	if d.Crawl.NonHTTP != 40 || d.Crawl.OutOfScope != 1 {
-		t.Errorf("40 个超长主机名按无法解析计数, 1 个正常站外主机: nonHTTP=%d outOfScope=%d", d.Crawl.NonHTTP, d.Crawl.OutOfScope)
+		t.Errorf("the 40 over-long host names count as unresolvable, 1 normal off-site host: nonHTTP=%d outOfScope=%d", d.Crawl.NonHTTP, d.Crawl.OutOfScope)
 	}
 }
 
-// 入口 302 到一个超长主机名: Redirect 被截短 (展示用), 而且仍然记作站外跳转。
+// The entry 302s to an over-long host name: Redirect is truncated (for display), and it is still recorded as an off-site redirect.
 func TestLedgerEntryRedirectHostIsClipped(t *testing.T) {
 	longHost := strings.Repeat("a", 5000) + ".example"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -234,23 +235,23 @@ func TestLedgerEntryRedirectHostIsClipped(t *testing.T) {
 	c := ldRun(t, srv.URL+"/", nil)
 	d := c.Diagnostics(nil)
 	if d == nil || len(d.Entry) != 1 {
-		t.Fatalf("入口落点 = %+v", d)
+		t.Fatalf("entry landing = %+v", d)
 	}
 	e := d.Entry[0]
 	if e.Status != 302 || e.Redirect == "" || len(e.Redirect) > maxHostNameLen {
-		t.Errorf("跳转主机应当被截到 %d 字节以内且不为空: status=%d len=%d", maxHostNameLen, e.Status, len(e.Redirect))
+		t.Errorf("the redirect host should be clipped to within %d bytes and not be empty: status=%d len=%d", maxHostNameLen, e.Status, len(e.Redirect))
 	}
 	got := map[string]int{}
 	for _, s := range d.Fetch.Status {
 		got[s.Bucket] = s.Count
 	}
 	if got[bucket3xxOut] != 1 {
-		t.Errorf("超长主机的跳转仍然是站外跳转: %v", got)
+		t.Errorf("a redirect to an over-long host is still an off-site redirect: %v", got)
 	}
 }
 
-// 来自目标的字符串里的控制字符 (终端转义序列) 和非法 UTF-8 不能原样进报告: 控制字符换成空格,
-// 非法字节换成 U+FFFD (否则 JSON 里每个字节膨胀成 6 字节, 终端里的 ESC 还会被当成转义序列执行)。
+// Control characters (terminal escape sequences) and invalid UTF-8 inside strings that come from the target must not reach the report as they are: a control character becomes a space,
+// an invalid byte becomes U+FFFD (otherwise every one of those bytes swells to 6 bytes in the JSON, and an ESC would still be executed as an escape sequence in a terminal).
 func TestLedgerStringsAreCleaned(t *testing.T) {
 	var l Ledger
 	evil := "http://t.example/a\x1b[31mred\x00\x07b\xff\xfec"
@@ -261,50 +262,50 @@ func TestLedgerStringsAreCleaned(t *testing.T) {
 	l.NoteRuntimeLead("\x1b[1mlead")
 	d := l.snapshot(report.CrawlLedger{}, nil)
 	if d == nil || len(d.Entry) != 1 || d.Crawl == nil || len(d.Crawl.DangerSamples) != 1 || len(d.Crawl.TopFolds) != 1 || d.Render == nil || len(d.Render.RuntimeLeadNames) != 1 {
-		t.Fatalf("前提不成立, 账目不完整: %+v", d)
+		t.Fatalf("precondition not met, the ledger is incomplete: %+v", d)
 	}
 	js, _ := json.Marshal(d)
-	// JSON 里控制字符会被转成 \u00XX; 只要这里没有 \u00 开头的转义 (和原始控制字节), 就说明清理过了。
+	// in JSON a control character is turned into \u00XX; as long as there is no escape beginning with \u00 here (and no raw control byte), the cleaning did happen.
 	if strings.Contains(string(js), `\u00`) || strings.ContainsAny(string(js), "\x1b\x00\x07") {
-		t.Errorf("控制字符漏进了账目: %s", js)
+		t.Errorf("a control character leaked into the ledger: %s", js)
 	}
 	for _, s := range []string{d.Entry[0].URL, d.Entry[0].Error, d.Crawl.DangerSamples[0].URL, d.Crawl.TopFolds[0].Shape, d.Crawl.TopFolds[0].Example, d.Render.RuntimeLeadNames[0].Name} {
 		if !utf8.ValidString(s) || strings.ContainsAny(s, "\x1b\x00\x07") {
-			t.Errorf("字符串没清干净: %q", s)
+			t.Errorf("the string was not cleaned properly: %q", s)
 		}
 	}
-	// 对照: 干净的字符串一个字节不变。
+	// control: a clean string does not change by a single byte.
 	if got := clipClone("http://t.example/path?q=检测", 120); got != "http://t.example/path?q=检测" {
-		t.Errorf("干净字符串被改动了: %q", got)
+		t.Errorf("a clean string was altered: %q", got)
 	}
-	// 截短不切断多字节字符。
+	// truncation does not split a multi-byte character.
 	if got := clipClone(strings.Repeat("检", 100), 10); got != "检检检" || !utf8.ValidString(got) {
-		t.Errorf("截短切断了多字节字符: %q", got)
+		t.Errorf("truncation split a multi-byte character: %q", got)
 	}
 }
 
-// 入口地址超过 120 字节: 抓取结果照样记到它名下 (以前用截短后的地址当键, 永远查不到)。
+// An entry URL longer than 120 bytes: the crawl result is still recorded under its name (the truncated URL used to be the key, so it could never be found).
 func TestLedgerEntryOutcomeSurvivesLongURL(t *testing.T) {
-	// 单元: 标记、记响应, 地址 300 字节。
+	// unit: mark it, note the response, with a 300-byte URL.
 	var l Ledger
 	long := "http://t.example/" + strings.Repeat("p", 283)
 	l.markEntry(long)
 	l.noteResponse(long, &httpx.Response{Status: 302, URL: long}, "idp.example.net")
 	d := l.snapshot(report.CrawlLedger{}, nil)
 	if d == nil || len(d.Entry) != 1 || d.Entry[0].Status != 302 || d.Entry[0].Redirect != "idp.example.net" {
-		t.Fatalf("长入口的结果丢了: %+v", d)
+		t.Fatalf("the result for the long entry was lost: %+v", d)
 	}
 	if len(d.Entry[0].URL) > maxLedgerURLLen {
-		t.Errorf("展示用的地址仍要截短: %d 字节", len(d.Entry[0].URL))
+		t.Errorf("the URL for display still has to be truncated: %d bytes", len(d.Entry[0].URL))
 	}
-	// 失败也一样。
+	// the same goes for a failure.
 	var l2 Ledger
 	l2.markEntry(long)
 	l2.noteFetchErr(long, report.ErrClassRefused, errors.New("connection refused"))
 	if d := l2.snapshot(report.CrawlLedger{}, nil); d == nil || len(d.Entry) != 1 || d.Entry[0].Class != report.ErrClassRefused {
-		t.Errorf("长入口的失败原因丢了: %+v", d)
+		t.Errorf("the failure reason for the long entry was lost: %+v", d)
 	}
-	// 两个只在 120 字节之后才不同的入口不能被并成一个。
+	// two entries that differ only after byte 120 must not be merged into one.
 	var l3 Ledger
 	a, b := "http://t.example/"+strings.Repeat("p", 200)+"A", "http://t.example/"+strings.Repeat("p", 200)+"B"
 	l3.markEntry(a)
@@ -312,10 +313,10 @@ func TestLedgerEntryOutcomeSurvivesLongURL(t *testing.T) {
 	l3.noteResponse(b, &httpx.Response{Status: 404, URL: b}, "")
 	d3 := l3.snapshot(report.CrawlLedger{}, nil)
 	if d3 == nil || len(d3.Entry) != 1 || d3.Entry[0].Status != 404 {
-		t.Errorf("前 120 字节相同的两个入口应当分开记: %+v", d3)
+		t.Errorf("two entries with the same first 120 bytes should be recorded separately: %+v", d3)
 	}
 
-	// 端到端: 113 字节的路径入口 302 到站外, 账目里要有它的跳转主机。
+	// end-to-end: an entry with a 113-byte path 302s off-site, and the ledger has to hold its redirect host.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Location", "http://127.0.0.2:9/sso")
 		w.WriteHeader(http.StatusFound)
@@ -324,11 +325,11 @@ func TestLedgerEntryOutcomeSurvivesLongURL(t *testing.T) {
 	c := ldRun(t, srv.URL+"/"+strings.Repeat("a", 150), nil)
 	de := c.Diagnostics(nil)
 	if de == nil || len(de.Entry) != 1 || de.Entry[0].Redirect != "127.0.0.2" || de.Entry[0].Status != 302 {
-		t.Errorf("超过 120 字节的入口地址应当照样记下跳转: %+v", de)
+		t.Errorf("an entry URL over 120 bytes should still have its redirect recorded: %+v", de)
 	}
 }
 
-// 入口表最多 16 项: 第 17 个起不再登记, 它们的结果也不会写到别人名下。
+// The entry table holds at most 16: from the 17th on nothing is registered, and their results are not written under someone else's name either.
 func TestLedgerEntriesCappedAtSixteen(t *testing.T) {
 	var l Ledger
 	for i := 0; i < maxEntryOutcomes+5; i++ {
@@ -338,70 +339,70 @@ func TestLedgerEntriesCappedAtSixteen(t *testing.T) {
 	}
 	d := l.snapshot(report.CrawlLedger{}, nil)
 	if len(d.Entry) != maxEntryOutcomes {
-		t.Fatalf("入口落点 %d 项, 期望封顶 %d", len(d.Entry), maxEntryOutcomes)
+		t.Fatalf("entry landing has %d entries, want a cap of %d", len(d.Entry), maxEntryOutcomes)
 	}
 	if last := d.Entry[len(d.Entry)-1]; last.URL != "http://t.example/e15" || last.Status != 215 {
-		t.Errorf("第 16 项不对: %+v", last)
+		t.Errorf("the 16th entry is wrong: %+v", last)
 	}
-	// 跳过的入口 (noteEntrySkipped) 也受同一个封顶约束。
+	// a skipped entry (noteEntrySkipped) is held to the same cap.
 	l.noteEntrySkipped("http://other.example/x", report.ErrClassSkippedScope)
 	if d := l.snapshot(report.CrawlLedger{}, nil); len(d.Entry) != maxEntryOutcomes {
-		t.Errorf("表满之后 noteEntrySkipped 不该再加: %d", len(d.Entry))
+		t.Errorf("once the table is full noteEntrySkipped should add nothing more: %d", len(d.Entry))
 	}
-	// 重复登记同一个入口不占新名额, 也不清掉已有的结果。
+	// registering the same entry again takes no new slot and does not clear the result already there.
 	var l2 Ledger
 	l2.markEntry("http://t.example/a")
 	l2.noteResponse("http://t.example/a", &httpx.Response{Status: 301, URL: "http://t.example/a"}, "")
 	l2.markEntry("http://t.example/a")
 	if d := l2.snapshot(report.CrawlLedger{}, nil); len(d.Entry) != 1 || d.Entry[0].Status != 301 {
-		t.Errorf("重复登记应当是空操作: %+v", d)
+		t.Errorf("registering again should be a no-op: %+v", d)
 	}
 }
 
-// 折叠榜单裁成前 10 类, 按次数降序; 类数 (SigFamilies) 仍是全部。
+// The fold ranking is trimmed to the top 10 shapes, in descending order of count; the shape count (SigFamilies) is still the full one.
 func TestLedgerTopFoldsTrimmedToTen(t *testing.T) {
 	var l Ledger
 	const families = 15
 	for f := 0; f < families; f++ {
-		for n := 0; n <= f; n++ { // 形状 f 被折叠 f+1 次
+		for n := 0; n <= f; n++ { // shape f is folded f+1 times
 			l.noteSigFold(fmt.Sprintf("GET t.example/f%02d [id]", f), fmt.Sprintf("http://t.example/f%02d?id=%d", f, n))
 		}
 	}
 	d := l.snapshot(report.CrawlLedger{}, nil)
 	if d == nil || d.Crawl == nil {
-		t.Fatal("没有地址账")
+		t.Fatal("no URL ledger")
 	}
 	c := d.Crawl
 	if c.SigFamilies != families || len(c.TopFolds) != ledgerTopK {
-		t.Fatalf("类数应当是全部 %d, 榜单裁成 %d: families=%d top=%d", families, ledgerTopK, c.SigFamilies, len(c.TopFolds))
+		t.Fatalf("the shape count should be the full %d and the ranking trimmed to %d: families=%d top=%d", families, ledgerTopK, c.SigFamilies, len(c.TopFolds))
 	}
 	if c.TopFolds[0].Shape != "GET t.example/f14 [id]" || c.TopFolds[0].Count != 15 {
-		t.Errorf("榜首应当是折叠最多的形状: %+v", c.TopFolds[0])
+		t.Errorf("the top of the ranking should be the most-folded shape: %+v", c.TopFolds[0])
 	}
 	if c.TopFolds[ledgerTopK-1].Count != 6 {
-		t.Errorf("第 10 名应当是折叠 6 次的形状 (f05): %+v", c.TopFolds[ledgerTopK-1])
+		t.Errorf("10th place should be the shape folded 6 times (f05): %+v", c.TopFolds[ledgerTopK-1])
 	}
 	for i := 1; i < len(c.TopFolds); i++ {
 		if c.TopFolds[i].Count > c.TopFolds[i-1].Count {
-			t.Errorf("榜单没有降序: %+v", c.TopFolds)
+			t.Errorf("the ranking is not in descending order: %+v", c.TopFolds)
 		}
 	}
-	// 并列时按形状名排, 结果确定。
+	// on a tie they are sorted by shape name, so the result is deterministic.
 	var l2 Ledger
 	for _, s := range []string{"b", "a", "c"} {
 		l2.noteSigFold("GET "+s, "http://t/"+s)
 	}
 	top := l2.snapshot(report.CrawlLedger{}, nil).Crawl.TopFolds
 	if top[0].Shape != "GET a" || top[2].Shape != "GET c" {
-		t.Errorf("并列时应当按形状名排序: %+v", top)
+		t.Errorf("on a tie it should be sorted by shape name: %+v", top)
 	}
 }
 
-// ---- 渲染失败 / 超时的接线 (Crawler 据渲染器返回的错误填渲染账) ----
+// ---- the wiring for a render failure / timeout (the Crawler fills the render ledger from the error the renderer returns) ----
 
 type ldErrRenderer struct {
 	err    error
-	cancel context.CancelFunc // 非空时, 返回错误前先取消扫描 (模拟用户中途停止)
+	cancel context.CancelFunc // when non-nil, the scan is cancelled before the error is returned (simulating the user stopping half way)
 }
 
 func (r *ldErrRenderer) Render(context.Context, string) (RenderResult, error) {
@@ -418,19 +419,19 @@ func TestLedgerRenderFailureWiring(t *testing.T) {
 		err                     error
 		wantFailed, wantTimeout int
 	}{
-		{"超时", context.DeadlineExceeded, 1, 1},
-		{"超时 (被包了一层)", fmt.Errorf("render: %w", context.DeadlineExceeded), 1, 1},
-		{"一般错误", errors.New("chrome crashed"), 1, 0},
-		{"成功", nil, 0, 0},
+		{"timeout", context.DeadlineExceeded, 1, 1},
+		{"timeout (wrapped once)", fmt.Errorf("render: %w", context.DeadlineExceeded), 1, 1},
+		{"ordinary error", errors.New("chrome crashed"), 1, 0},
+		{"success", nil, 0, 0},
 	}
 	for _, c := range cases {
 		cr := ldRun(t, srv.URL+"/", func(_ *config.Config, cw *Crawler) { cw.Renderer = &ldErrRenderer{err: c.err} })
 		r := cr.Diagnostics(nil).Render
 		if r == nil || r.Rendered != 1 || r.Failed != c.wantFailed || r.Timeouts != c.wantTimeout {
-			t.Errorf("%s: 渲染账 = %+v, 期望 渲染 1 / 失败 %d / 超时 %d", c.name, r, c.wantFailed, c.wantTimeout)
+			t.Errorf("%s: render ledger = %+v, want rendered 1 / failed %d / timeouts %d", c.name, r, c.wantFailed, c.wantTimeout)
 		}
 	}
-	// 扫描被用户中途停止时渲染器返回的错误不是目标的毛病: 不记失败 / 超时。
+	// an error the renderer returns because the user stopped the scan half way is no fault of the target: it is recorded as neither a failure nor a timeout.
 	cfg := config.Default()
 	cfg.Targets = []string{srv.URL + "/"}
 	cfg.MaxDepth = 1
@@ -446,13 +447,13 @@ func TestLedgerRenderFailureWiring(t *testing.T) {
 	cw.Renderer = &ldErrRenderer{err: context.DeadlineExceeded, cancel: cancel}
 	_ = cw.Run(ctx)
 	if r := cw.Diagnostics(nil).Render; r == nil || r.Rendered != 1 || r.Failed != 0 || r.Timeouts != 0 {
-		t.Errorf("被取消时的渲染错误不该算失败: %+v", r)
+		t.Errorf("a render error on cancellation should not count as a failure: %+v", r)
 	}
 }
 
-// ---- 后到种子的账 ----
+// ---- the ledger for late seeds ----
 
-// 起始之后才送进来的种子 (归档查询是并行跑的) 里的站外地址和危险地址, 与抓取中发现的一样记账。
+// Off-site URLs and destructive URLs inside seeds that are only sent in after the start (the archive queries run in parallel) go into the ledger just like the ones discovered during the crawl.
 func TestLedgerLateSeedsAreAccounted(t *testing.T) {
 	srv, _ := hitServer(t, func(p string) string {
 		if p == "/" {
@@ -472,7 +473,7 @@ func TestLedgerLateSeedsAreAccounted(t *testing.T) {
 	cw.cli = httpx.New(cfg)
 	gate := make(chan struct{})
 	cw.SetSeedGate(gate)
-	// 起始前送进来的一批, 和主循环结束之后才到的一批 (入口页没有链接, 主循环立刻结束, 进入等种子的状态)。
+	// one batch sent in before the start, and one that only arrives after the main loop ends (the entry page has no link, so the main loop ends at once and moves into waiting for seeds).
 	cw.AddSeeds([]string{"http://127.0.0.8:9/early-offsite", srv.URL + "/exit-poll"})
 	go func() {
 		time.Sleep(300 * time.Millisecond)
@@ -486,7 +487,7 @@ func TestLedgerLateSeedsAreAccounted(t *testing.T) {
 	}
 	d := cw.Diagnostics(nil)
 	if d == nil || d.Crawl == nil {
-		t.Fatalf("没有地址账: %+v", d)
+		t.Fatalf("no URL ledger: %+v", d)
 	}
 	c := d.Crawl
 	hosts := map[string]int{}
@@ -494,16 +495,16 @@ func TestLedgerLateSeedsAreAccounted(t *testing.T) {
 		hosts[h.Host] = h.Count
 	}
 	if c.OutOfScope != 2 || hosts["127.0.0.8"] != 1 || hosts["127.0.0.9"] != 1 {
-		t.Errorf("两批种子里的站外地址都该记账: outOfScope=%d hosts=%v", c.OutOfScope, hosts)
+		t.Errorf("the off-site URLs in both seed batches should go into the ledger: outOfScope=%d hosts=%v", c.OutOfScope, hosts)
 	}
 	samples := ""
 	for _, s := range c.DangerSamples {
 		samples += s.URL + " "
 	}
 	if c.Dangerous != 2 || !strings.Contains(samples, "/exit-poll") || !strings.Contains(samples, "/logout") {
-		t.Errorf("两批种子里的危险地址都该记账: dangerous=%d samples=%v", c.Dangerous, c.DangerSamples)
+		t.Errorf("the destructive URLs in both seed batches should go into the ledger: dangerous=%d samples=%v", c.Dangerous, c.DangerSamples)
 	}
-	// 对照: 正常的后到种子照常被抓 (账目不改变抓取结果)。
+	// control: a normal late seed is still fetched (the ledger does not change the crawl result).
 	found := false
 	for _, p := range cw.Pages() {
 		if strings.HasSuffix(p, "/late-ok") {
@@ -511,14 +512,14 @@ func TestLedgerLateSeedsAreAccounted(t *testing.T) {
 		}
 	}
 	if !found {
-		t.Errorf("后到的正常种子应当照样抓到: %v", cw.Pages())
+		t.Errorf("a normal late seed should still be fetched: %v", cw.Pages())
 	}
 }
 
-// ---- 各层边界上的中断 ----
+// ---- interruptions on each layer's boundary ----
 
-// ldCancelAtFirstPage 跑一次抓取, 在入口页抓完 (响应已读完、链接尚未入队) 的那一刻取消扫描。
-// 用 Progress 回调而不是服务端 handler 里取消: 回调发生在响应读完之后, 不会让这次抓取本身失败, 次序是确定的。
+// ldCancelAtFirstPage runs one crawl and cancels the scan at the very moment the entry page is finished (the response has been read, the links are not queued yet).
+// It cancels from the Progress callback rather than inside the server handler: the callback happens after the response has been read, so it does not make this fetch itself fail, and the order is deterministic.
 func ldCancelAtFirstPage(t *testing.T, maxDepth int, links int, setup func(*Crawler, context.CancelFunc)) (*Crawler, error) {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -534,7 +535,7 @@ func ldCancelAtFirstPage(t *testing.T, maxDepth int, links int, setup func(*Craw
 		var b strings.Builder
 		b.WriteString("<html><body>")
 		for i := 0; i < links; i++ {
-			// 三个字母的名字: 路径各不相同, 端点形状也各不相同, 不会被折叠
+			// three-letter names: every path is different and so is every endpoint shape, so nothing is folded
 			fmt.Fprintf(&b, `<a href="/q%c%c%c">p</a>`, 'a'+i/676, 'a'+i/26%26, 'a'+i%26)
 		}
 		b.WriteString("</body></html>")
@@ -556,7 +557,7 @@ func ldCancelAtFirstPage(t *testing.T, maxDepth int, links int, setup func(*Craw
 	defer cancel()
 	fired := false
 	c.Progress = func(done, queued int, target, note string) {
-		if !fired && strings.HasPrefix(note, "状态 ") {
+		if !fired && strings.HasPrefix(note, "status ") {
 			fired = true
 			cancel()
 		}
@@ -568,26 +569,26 @@ func ldCancelAtFirstPage(t *testing.T, maxDepth int, links int, setup func(*Craw
 	return c, err
 }
 
-// 循环顶部: 入口页抓完时被中断, 下一层已经排好的 20 个地址一个都没抓 —— 全记在"中断时排队"里。
+// The top of the loop: interrupted when the entry page is finished, and not one of the 20 URLs already queued for the next level was fetched -- they are all recorded under "queued when interrupted".
 func TestLedgerLeftoverAtLoopTopBoundary(t *testing.T) {
 	c, err := ldCancelAtFirstPage(t, 3, 20, nil)
 	if err == nil {
-		t.Fatal("上下文已取消, Run 应当返回错误")
+		t.Fatal("the context is already cancelled, Run should return an error")
 	}
 	d := c.Diagnostics(nil)
 	if d == nil || d.Crawl == nil || d.Crawl.LeftoverAtStop != 20 {
-		t.Fatalf("循环顶部被中断时, 排好的 20 个地址应当记入账目: %+v", d)
+		t.Fatalf("when interrupted at the top of the loop, the 20 queued URLs should go into the ledger: %+v", d)
 	}
 	if d.Fetch == nil || d.Fetch.Attempts != 1 {
-		t.Errorf("只抓了入口页: %+v", d.Fetch)
+		t.Errorf("only the entry page was fetched: %+v", d.Fetch)
 	}
-	// 对照: 同样的站点不被中断, 没有排队余量。
+	// control: the same site without an interruption has no queued leftover.
 	if d2 := ldRun(t, ldPlainSite(t, 20)+"/", nil).Diagnostics(nil); d2.Crawl != nil && d2.Crawl.LeftoverAtStop != 0 {
-		t.Errorf("没被中断却有排队余量: %+v", d2.Crawl)
+		t.Errorf("not interrupted, yet there is a queued leftover: %+v", d2.Crawl)
 	}
 }
 
-// ldPlainSite 起一个"首页 20 个互不相同的链接"的站点, 返回地址。
+// ldPlainSite starts a site whose "home page carries 20 links, all different from one another" and returns its URL.
 func ldPlainSite(t *testing.T, links int) string {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -608,36 +609,36 @@ func ldPlainSite(t *testing.T, links int) string {
 	return srv.URL
 }
 
-// 深度用完的那一层: MaxDepth=0 时入口页就是最后一层, 它引出的 20 个地址既是深度没展开的、
-// 也是中断时还排着队的 (两本账各记一次, 见 Run 里的注释)。
+// The level where the depth runs out: with MaxDepth=0 the entry page is the last level, and the 20 URLs it leads to are both the ones the
+// depth never expanded and the ones still queued when interrupted (each of the two ledgers records them once, see the comment in Run).
 func TestLedgerLeftoverAtDepthEndBoundary(t *testing.T) {
 	c, err := ldCancelAtFirstPage(t, 0, 20, nil)
 	if err == nil {
-		// 深度循环正常退出时 Run 返回 nil (后到种子那一段不返回错误), 这里不要求错误。
-		t.Log("Run 返回 nil (深度用完后正常结束)")
+		// when the depth loop exits normally Run returns nil (the late-seed stretch returns no error), so no error is required here.
+		t.Log("Run returned nil (a normal finish once the depth ran out)")
 	}
 	d := c.Diagnostics(nil)
 	if d == nil || d.Crawl == nil {
-		t.Fatalf("没有地址账: %+v", d)
+		t.Fatalf("no URL ledger: %+v", d)
 	}
 	if d.Crawl.DepthCapped != 20 {
-		t.Fatalf("前提: 深度上限应当截下 20 个地址, 实际 %d", d.Crawl.DepthCapped)
+		t.Fatalf("precondition: the depth cap should truncate 20 URLs, got %d", d.Crawl.DepthCapped)
 	}
 	if d.Crawl.LeftoverAtStop != 20 {
-		t.Errorf("恰好在最后一层被中断: 这 20 个地址也该记入\"中断时排队\", 实际 %d", d.Crawl.LeftoverAtStop)
+		t.Errorf("interrupted exactly on the last level: these 20 URLs should also go into \"queued when interrupted\", got %d", d.Crawl.LeftoverAtStop)
 	}
-	// 对照: 同样的深度截断但没有被中断, 只记深度账。
+	// control: the same depth truncation but without an interruption records only the depth ledger.
 	srv := ldPlainSite(t, 20)
 	c2 := ldRun(t, srv+"/", func(cfg *config.Config, _ *Crawler) { cfg.MaxDepth = 0 })
 	d2 := c2.Diagnostics(nil)
 	if d2.Crawl.DepthCapped != 20 || d2.Crawl.LeftoverAtStop != 0 {
-		t.Errorf("没被中断: depthCapped=%d leftover=%d, 期望 20 / 0", d2.Crawl.DepthCapped, d2.Crawl.LeftoverAtStop)
+		t.Errorf("not interrupted: depthCapped=%d leftover=%d, want 20 / 0", d2.Crawl.DepthCapped, d2.Crawl.LeftoverAtStop)
 	}
 }
 
-// 后到种子的波次里被中断: 刚排好、还没抓的下一层记入"中断时排队"。
+// Interrupted during the late-seed wave: the next level, only just queued and not yet fetched, goes into "queued when interrupted".
 func TestLedgerLeftoverAtLateSeedsBoundary(t *testing.T) {
-	// 入口页没有链接, 主循环立刻结束并等种子; 种子页 (/seed) 有 20 个链接, 抓完它就中断。
+	// the entry page has no link, so the main loop ends at once and waits for seeds; the seed page (/seed) has 20 links, and the scan is interrupted as soon as it has been fetched.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		if strings.HasPrefix(r.URL.Path, "/robots") || strings.Contains(r.URL.Path, "sitemap") {
@@ -673,18 +674,18 @@ func TestLedgerLeftoverAtLateSeedsBoundary(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	c.Progress = func(done, queued int, target, note string) {
-		if strings.Contains(target, "/seed") && strings.HasPrefix(note, "状态 ") {
+		if strings.Contains(target, "/seed") && strings.HasPrefix(note, "status ") {
 			cancel()
 		}
 	}
 	go func() {
-		time.Sleep(300 * time.Millisecond) // 主循环早已结束, 这批是真正的"后到种子"
+		time.Sleep(300 * time.Millisecond) // the main loop ended long ago, so this batch is a genuine "late seed" batch
 		c.AddSeeds([]string{srv.URL + "/seed"})
 		close(gate)
 	}()
 	_ = c.Run(ctx)
 	d := c.Diagnostics(nil)
 	if d == nil || d.Crawl == nil || d.Crawl.LeftoverAtStop != 20 {
-		t.Errorf("后到种子的波次被中断: 种子页引出的 20 个地址应当记入账目: %+v", d)
+		t.Errorf("the late-seed wave was interrupted: the 20 URLs the seed page leads to should go into the ledger: %+v", d)
 	}
 }

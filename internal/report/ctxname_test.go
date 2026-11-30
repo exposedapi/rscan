@@ -9,10 +9,11 @@ import (
 	"github.com/r1s1226/rscan/internal/model"
 )
 
-// allContexts 是 model 里定义的全部上下文。
+// allContexts is every context defined in model.
 //
-// 手写这份列表是故意的: 加了新上下文就得到这里来加一行, 而这一趟正好会撞上
-// 下面两条检查, 提醒你顺手把中文名和界面词条补齐。
+// Writing this list out by hand is deliberate: adding a new context means coming here to add a
+// line, and that trip is exactly what trips the two checks below, reminding you to fill in the
+// display name and the UI entry while you are at it.
 var allContexts = []model.Context{
 	model.CtxHTMLText, model.CtxHTMLComment,
 	model.CtxAttrDouble, model.CtxAttrSingle, model.CtxAttrUnquoted,
@@ -23,45 +24,45 @@ var allContexts = []model.Context{
 	model.CtxStyleBlock, model.CtxRCDATA,
 }
 
-// 每个上下文都要有中文名, 不能把原始枚举值漏给用户。
+// Every context has to have a display name; the raw enum value must not leak to the user.
 //
-// 漏了不会报错, 只会在报告里出现 script_regex 这种东西 ——
-// 对着赏金平台的评审念这个, 显得工具没做完。
-func TestEveryContextHasChineseName(t *testing.T) {
+// Leaving one out raises no error, it only makes something like script_regex show up in the report
+// -- and reading that out to a bounty platform's reviewer makes the tool look unfinished.
+func TestEveryContextHasADisplayName(t *testing.T) {
 	for _, c := range allContexts {
 		got := contextLabel(c)
 		if got == "" || got == string(c) {
-			t.Errorf("上下文 %s 没有中文名, 拿到 %q", c, got)
+			t.Errorf("context %s has no display name, got %q", c, got)
 		}
 	}
 }
 
-// 界面的中英文词条表也要跟上, 两边都要有。
+// The UI's dictionary table has to keep up as well.
 //
-// 这张表在 i18n.js 里, Go 的测试碰不到它, 所以这里直接读文件找字符串。
-// 做法笨但有效: 之前 tag_name、script_template、script_comment 三个词条
-// 就是这样悄悄漏了很久, 英文界面上直接显示原始枚举值。
+// That table lives in i18n.js, which Go's tests cannot reach, so this reads the file and looks for
+// the strings directly. A clumsy approach, but an effective one: tag_name, script_template and
+// script_comment are three entries that went missing this way for a long time, and the UI showed
+// the raw enum value instead.
 func TestUIHasLabelForEveryContext(t *testing.T) {
 	path := filepath.Join("..", "web", "ui", "i18n.js")
 	b, err := os.ReadFile(path)
 	if err != nil {
-		t.Skipf("读不到界面词条文件, 跳过: %v", err)
+		t.Skipf("the UI dictionary file could not be read, skipping: %v", err)
 	}
 	src := string(b)
 
-	// 先定位到 CTX_NAMES 这张表。文件里别处也有 zh:/en: 的语言表,
-	// 不先framing住就会切错区间, 测试跟着给出莫名其妙的结论。
+	// First locate the CTX_NAMES table. There are other en: tables elsewhere in the file, so
+	// without anchoring on CTX_NAMES first the slice would land in the wrong region and the test
+	// would hand out a baffling verdict.
 	tbl := strings.Index(src, "CTX_NAMES")
 	if tbl < 0 {
-		t.Fatal("i18n.js 里找不到 CTX_NAMES")
+		t.Fatal("cannot find CTX_NAMES in i18n.js")
 	}
 	rest := src[tbl:]
-	zhStart := strings.Index(rest, "zh: {")
 	enStart := strings.Index(rest, "en: {")
-	if zhStart < 0 || enStart < 0 || enStart < zhStart {
-		t.Fatal("CTX_NAMES 里找不到中英文两张表")
+	if enStart < 0 {
+		t.Fatal("cannot find the en table in CTX_NAMES")
 	}
-	zh := rest[zhStart:enStart]
 	en := rest[enStart:]
 	if end := strings.Index(en, "};"); end > 0 {
 		en = en[:end]
@@ -69,63 +70,59 @@ func TestUIHasLabelForEveryContext(t *testing.T) {
 
 	for _, c := range allContexts {
 		key := string(c) + ":"
-		if !strings.Contains(zh, key) {
-			t.Errorf("界面中文词条缺少 %s", c)
-		}
 		if !strings.Contains(en, key) {
-			t.Errorf("界面英文词条缺少 %s", c)
+			t.Errorf("the UI dictionary is missing %s", c)
 		}
 	}
 }
 
-// allLocations 是 model 里定义的全部参数位置。
+// allLocations is every parameter location defined in model.
 var allLocations = []model.ParamLocation{
 	model.LocQuery, model.LocForm, model.LocJSON, model.LocMulti,
 	model.LocHeader, model.LocCookie, model.LocPath, model.LocFragment,
 	model.LocBrowser,
 }
 
-// 每个位置都要有中文名。
+// Every location has to have a display name.
 //
-// 漏了会直接把枚举值打进报告。之前所有非 URL 的 DOM 源都被标成 fragment,
-// 报告里写着"参数 localStorage (fragment)" —— 位置本身就是错的,
-// 再加上没翻译, 一条发现里两处让人起疑。
-func TestEveryLocationHasChineseName(t *testing.T) {
+// Leaving one out puts the enum value straight into the report. Every non-URL DOM source used to
+// be labelled fragment, and the report read "parameter localStorage (fragment)" -- the location
+// itself was wrong, and with no translation on top of it, one finding carried two things to be
+// suspicious about.
+func TestEveryLocationHasADisplayName(t *testing.T) {
 	for _, l := range allLocations {
 		got := locationLabel(l)
 		if got == "" || got == string(l) {
-			t.Errorf("位置 %s 没有中文名, 拿到 %q", l, got)
+			t.Errorf("location %s has no display name, got %q", l, got)
 		}
 	}
 }
 
-// 非 URL 的浏览器端输入源不能再被标成 URL 片段。
+// A non-URL browser-side input source must no longer be labelled a URL fragment.
 func TestBrowserSourceIsNotLabelledAsFragment(t *testing.T) {
 	if locationLabel(model.LocBrowser) == locationLabel(model.LocFragment) {
-		t.Error("浏览器端输入源和 URL 片段必须是两个不同的说法")
+		t.Error("a browser-side input source and a URL fragment must be two different wordings")
 	}
 }
 
-// 界面的位置词条表也要两种语言都齐。
+// The UI's location dictionary table has to be complete as well.
 func TestUIHasLabelForEveryLocation(t *testing.T) {
 	path := filepath.Join("..", "web", "ui", "i18n.js")
 	b, err := os.ReadFile(path)
 	if err != nil {
-		t.Skipf("读不到界面词条文件, 跳过: %v", err)
+		t.Skipf("the UI dictionary file could not be read, skipping: %v", err)
 	}
 	src := string(b)
 
 	tbl := strings.Index(src, "LOC_NAMES")
 	if tbl < 0 {
-		t.Fatal("i18n.js 里找不到 LOC_NAMES")
+		t.Fatal("cannot find LOC_NAMES in i18n.js")
 	}
 	rest := src[tbl:]
-	zhStart := strings.Index(rest, "zh: {")
 	enStart := strings.Index(rest, "en: {")
-	if zhStart < 0 || enStart < 0 || enStart < zhStart {
-		t.Fatal("LOC_NAMES 里找不到中英文两张表")
+	if enStart < 0 {
+		t.Fatal("cannot find the en table in LOC_NAMES")
 	}
-	zh := rest[zhStart:enStart]
 	en := rest[enStart:]
 	if end := strings.Index(en, "};"); end > 0 {
 		en = en[:end]
@@ -133,11 +130,8 @@ func TestUIHasLabelForEveryLocation(t *testing.T) {
 
 	for _, l := range allLocations {
 		key := string(l) + ":"
-		if !strings.Contains(zh, key) {
-			t.Errorf("界面中文词条缺少位置 %s", l)
-		}
 		if !strings.Contains(en, key) {
-			t.Errorf("界面英文词条缺少位置 %s", l)
+			t.Errorf("the UI dictionary is missing the location %s", l)
 		}
 	}
 }

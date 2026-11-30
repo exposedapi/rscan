@@ -17,11 +17,15 @@ import (
 	"github.com/r1s1226/rscan/internal/testapp"
 )
 
-// 这组测试钉住复审对账目功能证明的缺口 (端到端):
-//   - 沉默的干净结论: 入口带查询串 302 到站外 (页面 1 / 端点 1)、一批页面全是跳去站外的存根 (页面 >= 2);
-//   - 说错原因: 入口地址超过 120 字节丢了落点, 被中断 / 预算截断的扫描被说成"纯接口主机",
-//     站外种子盖过真实的连接失败;
-//   - 兄弟主机提示不能把共享托管后缀 (github.io 一类) 下互不相干的租户当成兄弟。
+// This group of tests pins down the gaps the review found in how the ledger feature proves itself
+// (end-to-end):
+//   - the silent clean verdict: an entry with a query string that 302s off-site (1 page / 1
+//     endpoint), and a batch of pages that are all stubs redirecting off-site (pages >= 2);
+//   - the wrong reason being given: an entry URL over 120 bytes losing its landing, a scan cut off
+//     by an interrupt / by the budget being called an "API-only host", off-site seeds overshadowing
+//     a real connection failure;
+//   - the sibling-host hint must not take unrelated tenants under a shared hosting suffix (github.io
+//     and the like) for siblings.
 
 func lastLine(rep *report.Report) string {
 	var buf bytes.Buffer
@@ -33,38 +37,40 @@ func lastLine(rep *report.Report) string {
 	return s
 }
 
-// 形态 (a): 入口带查询串, 302 到站外。存根页登记了一个带参数的端点, 页面 1 / 端点 1。
+// Shape (a): an entry with a query string, 302 off-site. The stub page registered one endpoint with
+// a parameter, so 1 page / 1 endpoint.
 func TestEntryWithQueryRedirectingOffsiteIsNotACleanVerdict(t *testing.T) {
 	srv := ssoStub(t)
 	res, _ := diagRun(t, srv.URL+"/?lang=en", nil, Options{})
 	rep := res.Report
 	if rep.Summary.Pages != 1 || rep.Summary.Endpoints == 0 {
-		t.Fatalf("前提不成立: 应当是 1 个页面 + 至少 1 个端点, 实际页面 %d 端点 %d", rep.Summary.Pages, rep.Summary.Endpoints)
+		t.Fatalf("precondition not met: there should be 1 page + at least 1 endpoint, got %d pages and %d endpoints", rep.Summary.Pages, rep.Summary.Endpoints)
 	}
 	if rep.Trustworthy() {
-		t.Error("入口带查询串、302 到站外的扫描不能得到可信的干净结论")
+		t.Error("a scan whose entry carried a query string and 302'd off-site cannot get a trustworthy clean verdict")
 	}
 	w := rep.Warning()
-	for _, want := range []string{"127.0.0.2", "302", "超出作用域", "--scope", "没有真正进入站点"} {
+	for _, want := range []string{"127.0.0.2", "302", "out of scope", "--scope", "the scan never got inside"} {
 		if !strings.Contains(w, want) {
-			t.Errorf("警告里应当点名 %q:\n%s", want, w)
+			t.Errorf("the warning should name %q:\n%s", want, w)
 		}
 	}
-	if got := lastLine(rep); strings.Contains(got, "未发现") || !strings.Contains(got, "没有得到有效结果") {
-		t.Errorf("文本报告的最后一句不对: %q", got)
+	if got := lastLine(rep); strings.Contains(got, "vulnerabilities found") || !strings.Contains(got, "no usable result") {
+		t.Errorf("the last sentence of the text report is wrong: %q", got)
 	}
-	// 账目随报告附带 (退化的扫描), 入口落点在里面。
+	// The ledger comes with the report (a degenerate scan), with the entry landing in it.
 	d := rep.Summary.Diagnostics
 	if d == nil || len(d.Entry) != 1 || d.Entry[0].Redirect != "127.0.0.2" || !d.NoUsablePage() {
-		t.Fatalf("报告应当带账目且账目判为没有正常页面: %+v", d)
+		t.Fatalf("the report should carry the ledger and the ledger should judge there was no normal page: %+v", d)
 	}
 	var js bytes.Buffer
 	if err := json.NewEncoder(&js).Encode(rep); err != nil || !strings.Contains(js.String(), `"diagnostics"`) {
-		t.Errorf("命令行 JSON 在这类扫描里应当带 diagnostics: %v", err)
+		t.Errorf("the command line JSON should carry diagnostics for this kind of scan: %v", err)
 	}
 }
 
-// 形态 (b): 喂入的每个种子都 302 到同一个站外 (单点登录): 页面 >= 2, 全是存根。
+// Shape (b): every seed fed in 302s to the same off-site host (single sign-on), so pages >= 2 and
+// all of them are stubs.
 func TestManySeedsAllRedirectingOffsiteIsNotACleanVerdict(t *testing.T) {
 	srv := ssoStub(t)
 	res, _ := diagRun(t, srv.URL+"/", func(c *config.Config) {
@@ -74,47 +80,50 @@ func TestManySeedsAllRedirectingOffsiteIsNotACleanVerdict(t *testing.T) {
 	}, Options{})
 	rep := res.Report
 	if rep.Summary.Pages < 2 {
-		t.Fatalf("前提不成立: 应当抓到多个存根页, 实际 %d", rep.Summary.Pages)
+		t.Fatalf("precondition not met: several stub pages should have been fetched, got %d", rep.Summary.Pages)
 	}
 	if rep.Trustworthy() {
-		t.Error("每个页面都是站外存根的扫描不能得到可信的干净结论")
+		t.Error("a scan in which every page is an off-site stub cannot get a trustworthy clean verdict")
 	}
 	w := rep.Warning()
-	if !strings.Contains(w, "没有一个是站点的正常页面") || !strings.Contains(w, "127.0.0.2") || strings.Contains(w, "纯接口主机") {
-		t.Errorf("警告不对:\n%s", w)
+	if !strings.Contains(w, "not one was a normal page of the site") || !strings.Contains(w, "127.0.0.2") || strings.Contains(w, "API-only host") {
+		t.Errorf("the warning is wrong:\n%s", w)
 	}
-	if got := lastLine(rep); strings.Contains(got, "未发现") {
-		t.Errorf("文本报告不该写未发现: %q", got)
+	if got := lastLine(rep); strings.Contains(got, "vulnerabilities found") {
+		t.Errorf("the text report should not say vulnerabilities found: %q", got)
 	}
 	d := rep.Summary.Diagnostics
 	if d == nil || d.Fetch == nil || !d.NoUsablePage() {
-		t.Fatalf("报告应当带账目: %+v", d)
+		t.Fatalf("the report should carry the ledger: %+v", d)
 	}
-	// 说明行把状态分布交代出来 (以前这类扫描里账目既不附带也不打印)。
+	// The note lines account for the status distribution (this kind of scan used to neither carry
+	// nor print the ledger).
 	_, sink := diagRun(t, srv.URL+"/", func(c *config.Config) {
 		for i := 0; i < 5; i++ {
 			c.SeedURLs = append(c.SeedURLs, fmt.Sprintf("%s/app/p%d?x=1", srv.URL, i))
 		}
 	}, Options{})
 	if !strings.Contains(sink.joined(), "3xx_outscope") {
-		t.Errorf("日志应当交代响应的状态分布:\n%s", sink.joined())
+		t.Errorf("the log should account for the status distribution of the responses:\n%s", sink.joined())
 	}
 }
 
-// 对照: 正常的多页扫描 (靶场) 命令行 JSON 里仍然没有 diagnostics, 仍然可信 —— 新判据没有误伤。
-// 站点里混着几个站外存根也不误伤: 只要有一个正常页面, 就不是"没进站点"。
+// control: a normal multi-page scan (the practice target) still has no diagnostics in the command
+// line JSON and is still trustworthy -- the new criterion causes no collateral damage.
+// Nor does a site with a few off-site stubs mixed in: as long as there is one normal page, it is not
+// "never got inside".
 func TestNormalScanAndMixedStubsStayTrustworthy(t *testing.T) {
 	srv := httptest.NewServer(testapp.New())
 	t.Cleanup(srv.Close)
 	res, _ := diagRun(t, srv.URL+"/", func(c *config.Config) { c.MaxPages = 40 }, Options{})
 	if res.Report.Summary.Pages <= 1 || res.Report.Summary.Diagnostics != nil {
-		t.Fatalf("前提不成立: pages=%d diag=%v", res.Report.Summary.Pages, res.Report.Summary.Diagnostics != nil)
+		t.Fatalf("precondition not met: pages=%d diag=%v", res.Report.Summary.Pages, res.Report.Summary.Diagnostics != nil)
 	}
 	if res.Diagnostics.NoUsablePage() {
-		t.Error("靶场的扫描有大量 2xx 页面, 不能判成没有正常页面")
+		t.Error("the scan of the practice target has plenty of 2xx pages, it must not be judged as having no normal page")
 	}
 	if !res.Report.Trustworthy() && len(res.Report.Findings) == 0 {
-		t.Error("靶场扫描的可信判断不该变")
+		t.Error("the trustworthiness verdict of a practice-target scan should not change")
 	}
 
 	mixed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -129,22 +138,23 @@ func TestNormalScanAndMixedStubsStayTrustworthy(t *testing.T) {
 	t.Cleanup(mixed.Close)
 	res2, _ := diagRun(t, mixed.URL+"/", nil, Options{})
 	if res2.Diagnostics.NoUsablePage() || !res2.Report.Trustworthy() || res2.Report.Warning() != "" {
-		t.Errorf("有正常页面时不该按没进站点处理: noUsable=%v trustworthy=%v warning=%q",
+		t.Errorf("with a normal page present it must not be treated as never got inside: noUsable=%v trustworthy=%v warning=%q",
 			res2.Diagnostics.NoUsablePage(), res2.Report.Trustworthy(), res2.Report.Warning())
 	}
 }
 
-// 入口地址超过 120 字节: 警告仍然点名跳转的主机 (以前落点丢了, 退回"纯接口主机"的泛泛说法)。
+// An entry URL over 120 bytes: the warning still names the host it was redirected to (the landing
+// used to be lost, falling back to the vague "API-only host" wording).
 func TestLongEntryURLStillNamesTheRedirect(t *testing.T) {
 	srv := ssoStub(t)
 	res, _ := diagRun(t, srv.URL+"/"+strings.Repeat("a", 150), nil, Options{})
 	w := res.Report.Warning()
-	if !strings.Contains(w, "127.0.0.2") || strings.Contains(w, "纯接口主机") {
-		t.Errorf("长入口地址的警告应当点名跳转主机:\n%s", w)
+	if !strings.Contains(w, "127.0.0.2") || strings.Contains(w, "API-only host") {
+		t.Errorf("the warning for a long entry URL should name the host it was redirected to:\n%s", w)
 	}
 }
 
-// cancelSink 在入口页抓完 (第一次进度回调) 时取消扫描。
+// cancelSink cancels the scan once the entry page has been fetched (the first progress callback).
 type cancelSink struct {
 	memSink
 	once   sync.Once
@@ -175,7 +185,8 @@ func linkedSite(t *testing.T, links int) *httptest.Server {
 	return srv
 }
 
-// 入口页抓完时被中断: 警告说中断 (并给出排队中的地址数), 不说"纯接口主机 / 加大深度没有用"。
+// Interrupted once the entry page had been fetched: the warning says it was interrupted (and gives
+// the number of URLs left queued), and does not say "API-only host / a larger depth will not help".
 func TestInterruptedAfterEntryPageIsNotCalledAPIHost(t *testing.T) {
 	srv := linkedSite(t, 20)
 	cfg := config.Default()
@@ -196,49 +207,51 @@ func TestInterruptedAfterEntryPageIsNotCalledAPIHost(t *testing.T) {
 	}
 	s := res.Report.Summary
 	if !res.Interrupted || s.Pages != 1 || s.Endpoints != 0 {
-		t.Fatalf("前提不成立: interrupted=%v pages=%d endpoints=%d", res.Interrupted, s.Pages, s.Endpoints)
+		t.Fatalf("precondition not met: interrupted=%v pages=%d endpoints=%d", res.Interrupted, s.Pages, s.Endpoints)
 	}
 	if d := res.Diagnostics; d == nil || d.Crawl == nil || d.Crawl.LeftoverAtStop != 20 {
-		t.Fatalf("前提不成立: 应当有 20 个地址排在队列里: %+v", res.Diagnostics)
+		t.Fatalf("precondition not met: 20 URLs should be left queued: %+v", res.Diagnostics)
 	}
 	w := res.Report.Warning()
-	if !strings.Contains(w, "中断") || !strings.Contains(w, "20 个") || strings.Contains(w, "纯接口主机") || strings.Contains(w, "加大深度没有用") {
-		t.Errorf("被中断的扫描应当说中断:\n%s", w)
+	if !strings.Contains(w, "interrupted") || !strings.Contains(w, "20 discovered URLs") || strings.Contains(w, "API-only host") || strings.Contains(w, "a larger depth will not help") {
+		t.Errorf("an interrupted scan should say it was interrupted:\n%s", w)
 	}
 	if res.Report.Trustworthy() {
-		t.Error("被中断在入口页的扫描不可信")
+		t.Error("a scan interrupted at the entry page is not trustworthy")
 	}
 }
 
-// 请求预算在入口页附近用尽: 警告说预算并指向 --max-requests。
+// The request budget runs out around the entry page: the warning says budget and points at
+// --max-requests.
 func TestBudgetCutAtEntryPageIsNotCalledAPIHost(t *testing.T) {
 	srv := linkedSite(t, 20)
 	res, _ := diagRun(t, srv.URL+"/", func(c *config.Config) { c.MaxRequests = 4 }, Options{})
 	s := res.Report.Summary
 	if s.Pages != 1 || s.Endpoints != 0 || s.Coverage == nil || !s.Coverage.BudgetExhausted {
-		t.Fatalf("前提不成立: pages=%d endpoints=%d coverage=%+v", s.Pages, s.Endpoints, s.Coverage)
+		t.Fatalf("precondition not met: pages=%d endpoints=%d coverage=%+v", s.Pages, s.Endpoints, s.Coverage)
 	}
 	w := res.Report.Warning()
-	if !strings.Contains(w, "请求预算") || !strings.Contains(w, "--max-requests") || strings.Contains(w, "纯接口主机") {
-		t.Errorf("预算用尽的扫描应当说预算:\n%s", w)
+	if !strings.Contains(w, "request budget") || !strings.Contains(w, "--max-requests") || strings.Contains(w, "API-only host") {
+		t.Errorf("a scan whose budget ran out should say budget:\n%s", w)
 	}
 }
 
-// 目标拒绝连接、同时 --url-file 里夹着几个站外种子: 主要原因是连接被拒绝, 不是"入口不在作用域内"。
+// The target refuses the connection while --url-file carries a few off-site seeds: the main reason
+// is connection refused, not "the entry URL is outside the scope".
 func TestRefusedConnectionNotShadowedBySkippedSeeds(t *testing.T) {
 	srv := httptest.NewServer(http.NotFoundHandler())
 	addr := srv.Listener.Addr().String()
-	srv.Close() // 端口关掉: 连接被拒绝
+	srv.Close() // close the port: connection refused
 	res, _ := diagRun(t, "http://"+addr+"/", func(c *config.Config) {
 		c.SeedURLs = []string{"http://elsewhere.example/a", "http://elsewhere.example/b"}
 	}, Options{})
 	w := res.Report.Warning()
-	if !strings.Contains(w, "连接被拒绝") || strings.Contains(w, "一个请求都没发") {
-		t.Errorf("应当说连接被拒绝:\n%s", w)
+	if !strings.Contains(w, "connection refused") || strings.Contains(w, "no request was sent") {
+		t.Errorf("it should say connection refused:\n%s", w)
 	}
 }
 
-// ---- 兄弟主机提示 ----
+// ---- the sibling-host hint ----
 
 func TestSiblingPredicateExcludesSharedHostingTenants(t *testing.T) {
 	mk := func(target string) func(string) bool {
@@ -246,7 +259,7 @@ func TestSiblingPredicateExcludesSharedHostingTenants(t *testing.T) {
 		cfg.Targets = []string{target}
 		return siblingPredicate(cfg)
 	}
-	// 共享托管后缀: 同一后缀下的别的租户不是兄弟。
+	// Shared hosting suffixes: another tenant under the same suffix is no sibling.
 	for _, c := range []struct{ target, other string }{
 		{"https://alice.github.io/", "bob.github.io"},
 		{"https://alice.github.io/", "alice.github.io"},
@@ -256,27 +269,30 @@ func TestSiblingPredicateExcludesSharedHostingTenants(t *testing.T) {
 		{"https://a.blob.core.windows.net/", "b.blob.core.windows.net"},
 	} {
 		if mk(c.target)(c.other) {
-			t.Errorf("%s 与 %s 是共享托管后缀下互不相干的租户, 不该当作兄弟主机", c.target, c.other)
+			t.Errorf("%s and %s are unrelated tenants under a shared hosting suffix, they should not be taken for sibling hosts", c.target, c.other)
 		}
 	}
-	// 对照: 普通域名和两段式后缀下, 同一可注册域的主机照旧是兄弟; 别的域名不是。
+	// control: under an ordinary domain and under a two-part suffix, hosts on the same registrable
+	// domain are still siblings; other domains are not.
 	isSib := mk("https://www.example.com/")
 	if !isSib("api.example.com") || !isSib("cdn.static.example.com") || isSib("example.org") || isSib("evil-example.com") {
-		t.Error("普通域名的兄弟判断不该变")
+		t.Error("the sibling verdict for an ordinary domain should not change")
 	}
 	if !mk("https://shop.example.co.uk/")("api.example.co.uk") || mk("https://shop.example.co.uk/")("other.co.uk") {
-		t.Error("两段式后缀的兄弟判断不该变")
+		t.Error("the sibling verdict for a two-part suffix should not change")
 	}
-	// 通配符写法和 IP 目标。
+	// The wildcard form and an IP target.
 	if !mk("*.example.com")("x.example.com") {
-		t.Error("通配符目标应当识别兄弟")
+		t.Error("a wildcard target should recognise siblings")
 	}
 	if mk("http://10.1.0.5/")("192.168.0.5") {
-		t.Error("IP 不参与兄弟判断")
+		t.Error("an IP does not take part in the sibling verdict")
 	}
 }
 
-// 形状表满了 (账目只记下前若干类): 说明行要如实说"类数和榜单是下限", 总数不丢; 没满时一个字不多。
+// The shape table is full (the ledger records only the first so many shapes): the note line must
+// honestly say "the shape count and the ranking are lower bounds", the total must not be lost; and
+// when it is not full, not one extra word.
 func TestReportLedgerSaysWhenFoldTableIsFull(t *testing.T) {
 	say := func(overflow int) string {
 		sink := &memSink{}
@@ -288,10 +304,10 @@ func TestReportLedgerSaysWhenFoldTableIsFull(t *testing.T) {
 		return sink.joined()
 	}
 	full := say(77)
-	if !strings.Contains(full, "形状表已满") || !strings.Contains(full, "另有 77 个折叠没能归类") || !strings.Contains(full, "9000 个地址") {
-		t.Errorf("形状表满时应当如实交代:\n%s", full)
+	if !strings.Contains(full, "the shape table is full") || !strings.Contains(full, "77 more folds could not be classified") || !strings.Contains(full, "9000 URLs") {
+		t.Errorf("when the shape table is full it should say so honestly:\n%s", full)
 	}
-	if plain := say(0); strings.Contains(plain, "形状表已满") || !strings.Contains(plain, "9000 个地址") {
-		t.Errorf("没满时不该多说:\n%s", plain)
+	if plain := say(0); strings.Contains(plain, "the shape table is full") || !strings.Contains(plain, "9000 URLs") {
+		t.Errorf("when it is not full it should say no more:\n%s", plain)
 	}
 }

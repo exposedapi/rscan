@@ -4,15 +4,18 @@ import (
 	"strings"
 )
 
-// 这个文件收的是"浏览器会跟、我们没跟"的链接写法, 以及"根本不是链接、不该跟"的几种东西。
-// 都只是把页面字节里已经有的东西读得更像浏览器, 不产生新的请求家族:
-// 每一条读出来的地址仍然要过 collect 的作用域、IsDangerous、端点签名去重和名额上限。
+// This file collects the link spellings that "the browser would follow, we did not", plus the few
+// kinds of thing that are "not links at all and should not be followed". All of it merely reads what
+// is already in the page bytes more like a browser does, and produces no new request family:
+// every URL read out still has to pass collect's scope, IsDangerous, endpoint-signature dedup and slot cap.
 
-// stripURLWhitespace 删掉地址里所有的 Tab / 换行 / 回车。
+// stripURLWhitespace deletes every Tab / newline / carriage return in a URL.
 //
-// WHATWG URL 规范要求解析前删掉它们 (不是替换成空格), 浏览器照做: href="/a&#10;b" 就是 /ab。
-// Go 的 url.Parse 碰到控制字符直接报错, 于是整条链接丢了 —— 手写的、从 Word 贴出来的长链接里
-// 折行很常见。只在真有这三种字符时才多做一步 (绝大多数地址没有, 不分配)。
+// The WHATWG URL spec requires deleting them before parsing (not replacing them with a space), and browsers
+// do exactly that: href="/a&#10;b" is /ab.
+// Go's url.Parse errors out outright on a control character, so the whole link is lost -- a line break is
+// very common in a long link typed by hand or pasted out of Word. The extra step is only taken when one of
+// those three characters is really there (the vast majority of URLs have none, so nothing is allocated).
 func stripURLWhitespace(s string) string {
 	if !strings.ContainsAny(s, "\t\n\r") {
 		return s
@@ -20,19 +23,22 @@ func stripURLWhitespace(s string) string {
 	return strings.NewReplacer("\t", "", "\n", "", "\r", "").Replace(s)
 }
 
-// needsQueryEscape 判断查询串里的一个字节浏览器会不会编码 (WHATWG 的 special-query 编码集):
-// C0 控制字符和空格、双引号、#、尖括号、单引号, 以及全部 >= 0x7F 的字节。
-// '%' 不在里面: 已有的 %XX 原样保留, 不会被二次编码。
+// needsQueryEscape decides whether a browser would encode a given byte in the query string (WHATWG's
+// special-query percent-encode set):
+// the C0 control characters and space, the double quote, #, the angle brackets, the single quote, plus every byte >= 0x7F.
+// '%' is not in the set: an existing %XX is kept as it is and is never double-encoded.
 func needsQueryEscape(c byte) bool {
 	return c <= 0x20 || c >= 0x7F || c == '"' || c == '#' || c == '<' || c == '>' || c == '\''
 }
 
-// encodeRawQuery 按浏览器的规则把查询串里不能裸写的字节编码成 %XX。
+// encodeRawQuery encodes the bytes that cannot be written raw in a query string into %XX, by the browser's rules.
 //
-// 原来 RawQuery 原样保留: 裸空格发出去是 "GET /z?q=a b HTTP/1.1" 这种三段式请求行, 服务端直接回 400,
-// 这一页就再也抓不到 (它的参数倒是登记了注入点, 但没有一次真请求); 裸的中文 / GBK 字节 / 尖括号 / 引号
-// 严格的服务端 (新版 Tomcat) 同样会拒。浏览器一律编码, GBK 页面里的原始字节也只是变成 %XX。
-// 已经是合法写法的查询串原样返回, 不分配。
+// RawQuery used to be kept as it was: a raw space goes out as a three-token request line of the form
+// "GET /z?q=a b HTTP/1.1", the server answers 400 outright, and this page can then never be fetched again
+// (its parameters do get registered as injection points, but not one real request is ever made); raw Chinese /
+// GBK bytes / angle brackets / quotes are refused just the same by a strict server (a recent Tomcat).
+// A browser encodes all of them, and the raw bytes from a GBK page merely turn into %XX.
+// A query string that is already written legally is returned as it is, with no allocation.
 func encodeRawQuery(q string) string {
 	need := false
 	for i := 0; i < len(q); i++ {
@@ -60,9 +66,9 @@ func encodeRawQuery(q string) string {
 	return b.String()
 }
 
-// ---------------- 不带 data- 前缀的自定义地址属性 ----------------
+// ---------------- custom URL attributes without the data- prefix ----------------
 
-// standardURLAttrs 是 HTML 本身定义的地址属性名: 它们有自己的处理路径 (或者故意不处理), 不归自定义属性这一档。
+// standardURLAttrs are the URL attribute names HTML itself defines: they have their own handling path (or are deliberately not handled), and do not belong to the custom-attribute tier.
 var standardURLAttrs = map[string]bool{
 	"src": true, "href": true, "action": true, "formaction": true, "poster": true, "cite": true,
 	"data": true, "manifest": true, "ping": true, "xmlns": true, "itemid": true, "longdesc": true,
@@ -70,38 +76,39 @@ var standardURLAttrs = map[string]bool{
 	"icon": true, "srcset": true, "imagesrcset": true, "itemtype": true, "ng-href": true, "ng-src": true,
 }
 
-// customStemAllow 是自定义地址属性名的"额外允许词": 在 dataURLNameAllow 之外, 语料里见过、
-// 而且指向的是只读端点的词。现在只有一个:
-//   - aria: 某门户首页 body 的 aria-url, 指向无障碍版页面。
+// customStemAllow holds the "extra allowed words" for custom URL attribute names: words that, beyond
+// dataURLNameAllow, were seen in the corpus and point at a read-only endpoint. There is only one right now:
+//   - aria: the aria-url on the body of one portal's home page, pointing at the accessible version of the page.
 //
-// 刻意只放这一个。这一档没有 data- 前缀可以挑, 名字闸只能靠"认得才收"的允许名单:
-// 光靠黑名单 (skippedDataName) 挡不住 buyurl / refundurl / poweroffurl 这类陌生动词 ——
-// 第三轮复审拿 data-poweroff-url 一类名字证明过黑名单永远列不完, 自定义属性同理。
-// request 曾经也在这里 (某门户首页 49 个广告位的 requesturl), 复审证明不能留: requesturl / request-url 在别的站点上
-// 常常是动作端点 (/cart/clear、/user/follow/9), 同一个词在 data-request-url 里本来就不收, 这里也不收。
+// Deliberately only this one. This tier has no data- prefix to pick on, so the name gate can only rely on an
+// "accept only what we recognise" allow-list:
+// a blocklist alone (skippedDataName) cannot stop unfamiliar verbs of the buyurl / refundurl / poweroffurl kind --
+// the third review round used names like data-poweroff-url to prove that a blocklist can never be complete, and the same goes for custom attributes.
+// request used to be here as well (the requesturl on the 49 ad slots of one portal's home page), and the review proved it cannot stay: on other sites requesturl / request-url
+// is often an action endpoint (/cart/clear, /user/follow/9), and the same word is already not accepted inside data-request-url, so it is not accepted here either.
 var customStemAllow = map[string]bool{"aria": true}
 
-// customURLAttr 判断一个属性名是不是"不带 data- 前缀的自定义地址属性":
-// requesturl、_src、_url、aria-url、lazy-src ……
+// customURLAttr decides whether an attribute name is a "custom URL attribute without the data- prefix":
+// requesturl, _src, _url, aria-url, lazy-src ...
 //
-// 形状: 不是 data-*、不是标准地址属性、不是事件处理器、名字里没有 ':@.[]()*' (框架绑定语法 :src / @click / v-bind.x / [src] / (click) / *ngIf),
-// 以 url / uri / _src / -src 收尾, 且不是光秃秃的 url / uri。
-// 名字闸有两道, 和 data-*-url 那一档同口径 (见 dataURLExtraAttr):
+// Shape: not data-*, not a standard URL attribute, not an event handler, no ':@.[]()*' in the name (framework binding syntax :src / @click / v-bind.x / [src] / (click) / *ngIf),
+// ends in url / uri / _src / -src, and is not a bare url / uri.
+// There are two name gates, to the same standard as the data-*-url tier (see dataURLExtraAttr):
 //
-//	主闸  去掉后缀之后的名字, 每个词都得是允许词 (readOnlyDataName 的允许名单, 加 customStemAllow); 没有词 (_src、_url) 算通过;
-//	次闸  skippedDataName: 破坏性 / 动作 / 资源类的词 (deleteurl、logouturl、logourl ……) 直接挡。
+//	main gate    in the name with the suffix removed, every word must be an allowed word (readOnlyDataName's allow-list, plus customStemAllow); no word at all (_src, _url) counts as passing;
+//	second gate  skippedDataName: destructive / action / asset words (deleteurl, logouturl, logourl ...) are blocked outright.
 //
-// 取值的闸 (looksLikePath、不是静态后缀) 在调用处。
+// The gates on the value (looksLikePath, not a static suffix) sit at the call site.
 func customURLAttr(key string) bool {
 	return customURLAttrWith(key, customStemAllowed)
 }
 
-// customURLAttrWith 是 customURLAttr 的本体, 主闸 (名字词表判定) 由调用方给。
-// 生产代码永远传 customStemAllowed; 测试传一个"什么都放行"的假主闸, 用来验证次闸自己还拦得住 (同 dataURLExtraAttrWith)。
+// customURLAttrWith is the body of customURLAttr, with the main gate (the name word-list decision) supplied by the caller.
+// Production code always passes customStemAllowed; tests pass a fake main gate that "lets everything through", to verify that the second gate still blocks on its own (same as dataURLExtraAttrWith).
 func customURLAttrWith(key string, stemAllowed func(stem string) bool) bool {
 	k := strings.ToLower(key)
-	// 光秃秃的 url= / uri= 没有任何名字可挑: 不知道它指向什么, 不收。
-	// (_url / _src 这类带下划线或连字符的写法词干也是空的, 但那是懒加载 / 数据源的惯用写法, 照旧通过名字闸。)
+	// A bare url= / uri= leaves no name at all to pick on: there is no telling what it points at, so it is not accepted.
+	// (Spellings with an underscore or a hyphen, such as _url / _src, also have an empty stem, but those are the idiomatic lazy-loading / data-source spellings, so they pass the name gate as before.)
 	if k == "url" || k == "uri" {
 		return false
 	}
@@ -118,20 +125,20 @@ func customURLAttrWith(key string, stemAllowed func(stem string) bool) bool {
 		return false
 	}
 	stem = strings.TrimRight(stem, "-_")
-	// 次闸看两遍: 整个名字 (用分隔符拆开的写法, 如 log-out-url), 以及去掉后缀的词干 (拼在一起的写法, 如 logourl 的 logo)。
+	// The second gate looks twice: at the whole name (the spelling split by separators, such as log-out-url), and at the stem with the suffix removed (the run-together spelling, such as the logo in logourl).
 	return stemAllowed(stem) && !skippedDataName("data-"+k) && !skippedDataName("data-"+stem)
 }
 
-// customValueExtraVerbs 是自定义属性这一档额外拦的动词, 补 routeVerbTokens 里没有的几个常见缩写。
+// customValueExtraVerbs are the verbs this custom-attribute tier blocks on top of the others, topping up the few common abbreviations routeVerbTokens does not have.
 var customValueExtraVerbs = map[string]bool{"close": true, "del": true, "rm": true, "shutdown": true, "poweroff": true}
 
-// customValueHasVerb 判断自定义地址属性的取值路径里有没有"动作"词 (clear、close、disable ……)。
+// customValueHasVerb decides whether the value path of a custom URL attribute contains an "action" word (clear, close, disable ...).
 //
-// 这一档 (requesturl、ajaxurl、_src ……) 是新收的来源, IsDangerous 只认 13 个英文关键词, 拦不住
-// /cart/clear2、/account/close2、/panel/disable3 这类看着像动作的地址。名字闸只看属性名不看取值,
-// 所以在取值的路径上再看一遍: 路径按字母段拆开 (数字也当分隔: clear2 → clear), 命中动词表就不收。
-// 只管这一档,不动 data-*-url 那一档 (那是原版就有的行为)。宁可多拦: 这一档本来就是新增的,
-// 多拦的地址在原版里同样没被抓过。
+// This tier (requesturl, ajaxurl, _src ...) is a newly accepted source, and IsDangerous only knows 13 English keywords, so it cannot stop
+// URLs that look like actions, of the /cart/clear2, /account/close2, /panel/disable3 kind. The name gate only looks at the attribute name, not at the value,
+// so the value's path is looked at once more: the path is split into letter runs (digits count as separators too: clear2 -> clear), and a match in the verb table means it is not accepted.
+// Only this tier is touched, the data-*-url tier is left alone (that is behaviour the original already had). Better to block too much: this tier is an addition in the first place,
+// and the URLs blocked extra were not fetched in the original either.
 func customValueHasVerb(val string) bool {
 	p := val
 	if i := strings.IndexAny(p, "?#"); i >= 0 {
@@ -148,8 +155,8 @@ func customValueHasVerb(val string) bool {
 	return false
 }
 
-// customStemAllowed 是 readOnlyDataName 的自定义属性版: 名字 (已去掉后缀) 里每个词都得在
-// dataURLNameAllow、版本号词或 customStemAllow 里; 没有词 (_src、_url) 算通过。
+// customStemAllowed is the custom-attribute version of readOnlyDataName: every word in the name (suffix already
+// removed) must be in dataURLNameAllow, be a version-number word, or be in customStemAllow; no word at all (_src, _url) counts as passing.
 func customStemAllowed(stem string) bool {
 	for _, tok := range strings.FieldsFunc(stem, func(r rune) bool { return r == '-' || r == '_' }) {
 		if !dataURLNameAllow[tok] && !isVersionToken(tok) && !customStemAllow[tok] {
@@ -159,20 +166,20 @@ func customStemAllowed(stem string) bool {
 	return true
 }
 
-// ---------------- 没渲染的模板占位符 ----------------
+// ---------------- unrendered template placeholders ----------------
 
-// looksPlaceholder 判断一个原始 href 是不是客户端模板没渲染 (或渲染失败) 留下的占位符:
-// {{id}}、${link}、<%= url %>、undefined、null、NaN、[object Object]。
-// 这些不是地址: 解析出来是 /undefined 或 /%7B%7Bid%7D%7D, 请求出去只会拿到 404, 还会在垃圾路径上登记一堆路径注入点。
+// looksPlaceholder decides whether a raw href is a placeholder left behind by a client-side template that was not rendered (or failed to render):
+// {{id}}, ${link}, <%= url %>, undefined, null, NaN, [object Object].
+// These are not URLs: they parse out as /undefined or /%7B%7Bid%7D%7D, requesting them only gets a 404, and they also register a pile of path injection points on junk paths.
 func looksPlaceholder(raw string) bool {
 	t := strings.TrimSpace(raw)
-	if len(t) <= 15 { // 最长的 "[object Object]" 是 15 个字符
+	if len(t) <= 15 { // the longest one, "[object Object]", is 15 characters
 		switch strings.ToLower(t) {
 		case "undefined", "null", "nan", "[object object]":
 			return true
 		}
 	}
-	// 绝大多数地址里没有这几个字符, 一遍扫描就放行
+	// the vast majority of URLs contain none of these characters, so a single scan lets them through
 	if !strings.ContainsAny(t, "{}$<%") {
 		return false
 	}

@@ -6,29 +6,31 @@ import (
 	"testing"
 )
 
-// TestUserAgentLooksLikeBrowser 是一条守卫测试。
+// TestUserAgentLooksLikeBrowser is a guard test.
 //
-// 默认 User-Agent 一旦带上 scanner、bot、crawler 这类字样, Akamai 之类的 CDN
-// 会直接返回 403。实测过: 带 "scanner" 的 UA 拿到 403, 无头 Chrome 自报的
-// "HeadlessChrome" 同样 403, 换成普通 Chrome UA 才放行。
-// 被拦之后整轮扫描会以"未发现漏洞"收场, 而这个结论是假的。
+// As soon as the default User-Agent carries a word such as scanner, bot or crawler, a CDN like
+// Akamai returns a 403 outright. Measured: a UA carrying "scanner" got a 403, the "HeadlessChrome"
+// that headless Chrome reports for itself got a 403 just the same, and only an ordinary Chrome UA
+// got through.
+// Once blocked, the whole scan ends with "no vulnerabilities found", and that conclusion is false.
 func TestUserAgentLooksLikeBrowser(t *testing.T) {
 	ua := strings.ToLower(DefaultUserAgent)
 	for _, bad := range []string{"scan", "bot", "crawler", "spider", "headless", "python", "curl", "go-http"} {
 		if strings.Contains(ua, bad) {
-			t.Errorf("默认 UA 不能含有 %q 这类会被 CDN 直接拒绝的字样: %s", bad, DefaultUserAgent)
+			t.Errorf("the default UA must not contain a word like %q that a CDN refuses outright: %s", bad, DefaultUserAgent)
 		}
 	}
 	for _, want := range []string{"mozilla/5.0", "applewebkit", "chrome", "safari"} {
 		if !strings.Contains(ua, want) {
-			t.Errorf("默认 UA 应当是完整的浏览器标识, 缺少 %q: %s", want, DefaultUserAgent)
+			t.Errorf("the default UA should be a complete browser identifier, missing %q: %s", want, DefaultUserAgent)
 		}
 	}
 }
 
-// TestFingerprintHeadersComplete 验证特征头齐全。
-// 只换 User-Agent 是不够的: 实测同一目标只换 UA 仍然 403,
-// 补齐 Sec-Fetch-* 与 Sec-Ch-Ua-* 之后才放行。CDN 校验的是整套头的自洽性。
+// TestFingerprintHeadersComplete verifies the fingerprint headers are complete.
+// Changing the User-Agent alone is not enough: measured on the same target, swapping the UA alone
+// still got a 403, and only filling in Sec-Fetch-* and Sec-Ch-Ua-* got it through. What the CDN
+// checks is the self-consistency of the whole set of headers.
 func TestFingerprintHeadersComplete(t *testing.T) {
 	h := http.Header{}
 	ApplyFingerprint(h)
@@ -40,50 +42,51 @@ func TestFingerprintHeadersComplete(t *testing.T) {
 	}
 	for _, k := range required {
 		if h.Get(k) == "" {
-			t.Errorf("缺少浏览器特征头 %s", k)
+			t.Errorf("missing browser fingerprint header %s", k)
 		}
 	}
 }
 
-// TestFingerprintDoesNotOverride 验证已有的头不会被覆盖。
-// 请求头本身也是注入点之一, 覆盖会把针对请求头的测试抹掉。
+// TestFingerprintDoesNotOverride verifies a header that already exists does not get overwritten.
+// A request header is itself one of the injection points, and overwriting would wipe out the test
+// aimed at request headers.
 func TestFingerprintDoesNotOverride(t *testing.T) {
 	h := http.Header{}
-	h.Set("Accept-Language", "自定义值")
+	h.Set("Accept-Language", "custom value")
 	h.Set("Sec-Fetch-Site", "same-origin")
 	ApplyFingerprint(h)
 
-	if h.Get("Accept-Language") != "自定义值" {
-		t.Errorf("已设置的头不应被覆盖, 实际 %q", h.Get("Accept-Language"))
+	if h.Get("Accept-Language") != "custom value" {
+		t.Errorf("a header already set should not be overwritten, got %q", h.Get("Accept-Language"))
 	}
 	if h.Get("Sec-Fetch-Site") != "same-origin" {
-		t.Errorf("已设置的头不应被覆盖, 实际 %q", h.Get("Sec-Fetch-Site"))
+		t.Errorf("a header already set should not be overwritten, got %q", h.Get("Sec-Fetch-Site"))
 	}
 	if h.Get("Sec-Fetch-Dest") == "" {
-		t.Error("未设置的头仍应补齐")
+		t.Error("a header that was not set should still be filled in")
 	}
 }
 
-// TestApplyAuthKeepsInjectedHeaders 验证请求头注入不会被认证配置抹掉。
+// TestApplyAuthKeepsInjectedHeaders verifies a request header injection is not wiped out by the authentication configuration.
 func TestApplyAuthKeepsInjectedHeaders(t *testing.T) {
 	cfg := Default()
-	cfg.UserAgent = "配置里的 UA"
+	cfg.UserAgent = "the UA from the config"
 	cfg.Cookies = "a=1"
 
 	h := http.Header{}
-	h.Set("User-Agent", "注入的 payload")
+	h.Set("User-Agent", "the injected payload")
 	cfg.ApplyAuth(h)
 
-	if h.Get("User-Agent") != "注入的 payload" {
-		t.Errorf("针对 User-Agent 的注入被配置覆盖了, 实际 %q", h.Get("User-Agent"))
+	if h.Get("User-Agent") != "the injected payload" {
+		t.Errorf("the injection aimed at User-Agent was overwritten by the config, got %q", h.Get("User-Agent"))
 	}
 	if h.Get("Cookie") != "a=1" {
-		t.Errorf("未设置的 Cookie 仍应填入, 实际 %q", h.Get("Cookie"))
+		t.Errorf("the Cookie that was not set should still be filled in, got %q", h.Get("Cookie"))
 	}
 }
 
-// TestSeedURLsStillScoped 验证外部喂入的 URL 同样受作用域约束。
-// 一个 URL 列表如果能绕过作用域, 扫描就会打到授权范围之外的资产上。
+// TestSeedURLsStillScoped verifies URLs fed in from outside are bound by the scope just the same.
+// If a URL list could get around the scope, the scan would hit assets outside the authorised range.
 func TestSeedURLsStillScoped(t *testing.T) {
 	cfg := Default()
 	cfg.Targets = []string{"https://inside.com/"}
@@ -92,9 +95,9 @@ func TestSeedURLsStillScoped(t *testing.T) {
 		t.Fatal(err)
 	}
 	if cfg.InScope("https://outside.com/a") {
-		t.Error("喂入的 URL 不应扩大作用域")
+		t.Error("a fed URL should not widen the scope")
 	}
 	if !cfg.InScope("https://inside.com/b") {
-		t.Error("作用域内的喂入 URL 应被接受")
+		t.Error("a fed URL inside the scope should be accepted")
 	}
 }

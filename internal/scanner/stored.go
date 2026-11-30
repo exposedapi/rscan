@@ -12,50 +12,51 @@ import (
 	"github.com/r1s1226/rscan/internal/payload"
 )
 
-// seedTag 是播种数据的可识别前缀。
-// 存储型检测必然会往目标系统里写数据, 留一个固定前缀, 客户事后能搜出来清理干净。
+// seedTag is the recognisable prefix of the seeded data.
+// Stored detection inevitably writes data into the target system, so a fixed prefix is left behind and the client can search it out afterwards and clean it up completely.
 const seedTag = "rscan"
 
-// 会改变服务端状态的方法。只有这些方法才可能产生存储型漏洞,
-// 对 GET 播种既污染数据又浪费预算。
+// Methods that change server-side state. Only these methods can produce a stored vulnerability,
+// and seeding a GET both pollutes data and wastes budget.
 var mutatingMethods = map[string]bool{
 	http.MethodPost:   true,
 	http.MethodPut:    true,
 	http.MethodPatch:  true,
-	http.MethodDelete: false, // 明确排除: 不往删除接口写东西
+	http.MethodDelete: false, // explicitly excluded: never write anything to a delete endpoint
 }
 
-// seed 是一次播种记录。
+// seed is one seeding record.
 type seed struct {
 	point *model.InjectionPoint
 	probe *detect.Probe
 }
 
-// storedHit 表示某个种子在某个页面上被找到了。
+// storedHit means a given seed was found on a given page.
 type storedHit struct {
 	seed    *seed
 	pageURL string
 	surv    detect.Survival
 }
 
-// ScanStored 做存储型 XSS 的两阶段检测。
+// ScanStored runs the two-stage detection for stored XSS.
 //
-// 第一阶段往每个写入型参数里播一颗带唯一标记的种子, 第二阶段重新遍历站点,
-// 看哪颗种子在别的页面上冒了出来。注入点和触发点分离, 正是存储型区别于
-// 反射型的地方, 也是单请求检测发现不了它的原因。
+// The first stage plants one seed carrying a unique marker into every write-type parameter; the
+// second stage walks the site again and sees which seeds surfaced on other pages. The injection
+// point and the trigger point being separate is exactly what sets stored apart from
+// reflected, and the reason single-request detection cannot find it.
 func (s *Scanner) ScanStored(ctx context.Context, points []*model.InjectionPoint, pages []string) {
 	seeds := s.plantSeeds(ctx, points)
 	if len(seeds) == 0 {
 		return
 	}
-	s.Log("存储型: 已在 %d 个写入型参数上播种, 开始回溯 %d 个页面", len(seeds), len(pages))
+	s.Log("stored: seeded %d write-type parameters, now going back over %d pages", len(seeds), len(pages))
 
 	hits := s.huntSeeds(ctx, seeds, pages)
 	if len(hits) == 0 {
-		s.Log("存储型: 未发现跨页面回显")
+		s.Log("stored: no cross-page reflection found")
 		return
 	}
-	s.Log("存储型: 发现 %d 处跨页面回显, 开始确认可利用性", len(hits))
+	s.Log("stored: found %d cross-page reflections, now confirming exploitability", len(hits))
 
 	for i := range hits {
 		if ctx.Err() != nil {
@@ -65,7 +66,7 @@ func (s *Scanner) ScanStored(ctx context.Context, points []*model.InjectionPoint
 	}
 }
 
-// plantSeeds 向所有写入型参数播种。
+// plantSeeds seeds every write-type parameter.
 func (s *Scanner) plantSeeds(ctx context.Context, points []*model.InjectionPoint) []*seed {
 	var (
 		mu    sync.Mutex
@@ -95,7 +96,7 @@ func (s *Scanner) plantSeeds(ctx context.Context, points []*model.InjectionPoint
 				return
 			}
 			if resp.RateLimited {
-				s.noteAuxInconclusive(req.URL) // 播种被限速, 种子多半没写进去
+				s.noteAuxInconclusive(req.URL) // seeding was rate limited, the seed most likely was not written
 			}
 			mu.Lock()
 			out = append(out, &seed{point: p, probe: pr})
@@ -106,7 +107,7 @@ func (s *Scanner) plantSeeds(ctx context.Context, points []*model.InjectionPoint
 	return out
 }
 
-// huntSeeds 重新遍历页面, 找出哪些种子在哪些页面上露头了。
+// huntSeeds walks the pages again and finds out which seeds surfaced on which pages.
 func (s *Scanner) huntSeeds(ctx context.Context, seeds []*seed, pages []string) []storedHit {
 	var (
 		mu    sync.Mutex
@@ -132,7 +133,7 @@ func (s *Scanner) huntSeeds(ctx context.Context, seeds []*seed, pages []string) 
 				BodyKind: model.BodyNone,
 			})
 			if err == nil && resp.RateLimited {
-				s.noteAuxInconclusive(pageURL) // 这一页没回查成, 不是"页面上没有种子"
+				s.noteAuxInconclusive(pageURL) // the check-back on this page did not go through, this is not "no seed on the page"
 			}
 			if err != nil || !resp.IsHTML() {
 				return
@@ -142,7 +143,7 @@ func (s *Scanner) huntSeeds(ctx context.Context, seeds []*seed, pages []string) 
 				return
 			}
 			body := resp.Text()
-			// 先用一次廉价的子串判断整页有没有播种痕迹, 没有就跳过全部种子比对
+			// first a cheap substring check for whether the whole page carries any trace of seeding at all; if not, skip comparing every seed
 			if !strings.Contains(body, seedTag) {
 				return
 			}
@@ -154,7 +155,7 @@ func (s *Scanner) huntSeeds(ctx context.Context, seeds []*seed, pages []string) 
 					mu.Lock()
 					hits = append(hits, storedHit{seed: sd, pageURL: resp.URL, surv: sv})
 					mu.Unlock()
-					break // 同一页面同一种子记一次就够
+					break // one record per seed per page is enough
 				}
 			}
 		}(pg)
@@ -163,17 +164,18 @@ func (s *Scanner) huntSeeds(ctx context.Context, seeds []*seed, pages []string) 
 	return hits
 }
 
-// confirmStored 对一处跨页面回显做可利用性确认。
+// confirmStored confirms exploitability for one cross-page reflection.
 func (s *Scanner) confirmStored(ctx context.Context, h *storedHit) {
 	if !payload.Feasible(h.surv.Context, h.surv.Quote, &h.surv) {
-		// 内容确实被存下来了, 但展示页面做了正确的输出编码。
-		// 这是防护到位, 不是漏洞。
+		// The content really was stored, but the display page applied correct output encoding.
+		// This means the protection holds, not a vulnerability.
 		s.Stats.PointsProtect.Add(1)
 		return
 	}
 
-	// 侦察模式下到此为止: 播下的探针已经证明数据被存住并且会在别的页面上
-	// 原样渲染出来, 存储型的成立条件已经齐了, 不必再打一发攻击载荷。
+	// In recon mode this is as far as it goes: the planted probe has already proved that the data
+	// is stored and is rendered verbatim on another page, so the conditions for stored are all
+	// met and there is no need to send another attack payload.
 	if s.Mode == ModeRecon {
 		s.recordStoredRecon(h)
 		return
@@ -190,7 +192,7 @@ func (s *Scanner) confirmStored(ctx context.Context, h *storedHit) {
 			return
 		}
 
-		// 用真实 payload 覆盖之前播下的探针
+		// overwrite the probe planted earlier with a real payload
 		writeReq := inject(h.seed.point, c.Value)
 		s.Stats.PayloadsSent.Add(1)
 		wresp, err := s.cli.Do(ctx, writeReq)
@@ -223,9 +225,10 @@ func (s *Scanner) confirmStored(ctx context.Context, h *storedHit) {
 		}
 
 		conf := model.ConfProbable
-		// 不再要求 payload 属于"自动触发"类型。验证器在页面静置后会主动派发
-		// 一轮 focus 和 mouseover 事件, 并点击 javascript: 伪协议链接,
-		// 所以需要交互才生效的 payload 同样能被确认。
+		// The payload is no longer required to be of the "fires automatically" kind. Once the page
+		// has settled, the verifier dispatches a round of focus and mouseover events of its own
+		// and clicks javascript: pseudo-protocol links, so a payload that only takes effect on
+		// interaction can be confirmed just as well.
 		if s.ver != nil {
 			s.Stats.BrowserChecks.Add(1)
 			if ok, verr := s.ver.ConfirmURL(ctx, h.pageURL, c.Token); verr == nil && ok {
@@ -248,17 +251,18 @@ func (s *Scanner) confirmStored(ctx context.Context, h *storedHit) {
 			Evidence:    evidence,
 			TriggerURL:  h.pageURL,
 			CURL:        httpx.CURL(writeReq, s.cfg),
-			Remediation: remediationFor(h.surv.Context) + " 存储型漏洞的输出编码必须做在展示环节, 只在写入时过滤无法覆盖历史数据。",
+			Remediation: remediationFor(h.surv.Context) + " The output encoding for a stored vulnerability must be done at the display stage; filtering only on write cannot cover historical data.",
 		}
 		if s.record(f) {
-			s.Log("[%s] 存储型 XSS 写入 %s 参数 %s, 触发于 %s",
+			s.Log("[%s] stored XSS written to %s parameter %s, triggers at %s",
 				strings.ToUpper(string(conf)), f.URL, p.Name, h.pageURL)
 		}
 		return
 	}
 }
 
-// findExecutable 在响应中定位令牌, 返回第一个会执行的上下文及取证片段。
+// findExecutable locates the token in the response and returns the first context that will
+// execute, together with the evidence snippet.
 func findExecutable(body, token string) (model.Context, string) {
 	for _, r := range detect.Analyze(body, detect.FindAll(body, token)) {
 		if looksExecutable(r.Context) {
@@ -268,14 +272,15 @@ func findExecutable(body, token string) (model.Context, string) {
 	return model.CtxUnknown, ""
 }
 
-// recordStoredRecon 记录一条存储型的侦察结论, 不发送任何攻击载荷。
+// recordStoredRecon records one stored recon verdict without sending any attack payload.
 func (s *Scanner) recordStoredRecon(h *storedHit) {
 	p := h.seed.point
 	sv := &h.surv
 	direct := payload.FeasibleTier(sv.Context, sv.Quote, sv, payload.TierDirect)
 
-	// 存储型不需要诱导受害者点链接, 任何访问展示页面的人都会中招,
-	// 所以即使只是"确认可注入", 级别也要比反射型高一档。
+	// Stored does not need the victim to be lured into clicking a link: anyone who visits the
+	// display page is hit, so even when it is only "confirmed injectable" the severity has to be
+	// one notch above reflected.
 	sev := model.SevHigh
 	if !direct {
 		sev = model.SevMedium
@@ -296,8 +301,8 @@ func (s *Scanner) recordStoredRecon(h *storedHit) {
 		Reflections: 1,
 		Suggested:   payload.Suggest(sv.Context, sv.Quote, sv.TagName, sv, 4),
 		TriggerURL:  h.pageURL,
-		CURL:        httpx.CURL(inject(p, "在此填入载荷"), s.cfg),
-		Remediation: remediationFor(sv.Context) + " 存储型漏洞的输出编码必须做在展示环节, 只在写入时过滤无法覆盖历史数据。",
+		CURL:        httpx.CURL(inject(p, "fill in the payload here"), s.cfg),
+		Remediation: remediationFor(sv.Context) + " The output encoding for a stored vulnerability must be done at the display stage; filtering only on write cannot cover historical data.",
 	}
 	s.record(f)
 }

@@ -18,11 +18,14 @@ import (
 	"github.com/r1s1226/rscan/internal/httpx"
 )
 
-// 可调的固定上限 (crawler.CapOptions) 在引擎里的接线: 选项真的传到爬虫、默认时一字不差、
-// 撞顶的文字点名选项并给出建议值、覆盖留档带着分账。
+// How the adjustable fixed caps (crawler.CapOptions) are wired up inside the engine: the options
+// really do reach the crawler, the default output is word for word identical, the text for a cap
+// that was reached names the option and gives a suggested value, and the coverage record carries
+// the breakdown.
 
-// capRecSite 起一个单页应用并记下每个请求: 入口脚本字面量引用 nChunks 个分包并声明 source map
-// (与 deepChunkSite 同一形态, 只是多了请求记录)。
+// capRecSite starts a single-page application and records every request: the entry script refers
+// to nChunks chunks as literals and declares a source map (the same shape as deepChunkSite, only
+// with request recording added).
 func capRecSite(t *testing.T, nChunks int) (*httptest.Server, func() []string) {
 	t.Helper()
 	var mu sync.Mutex
@@ -63,7 +66,8 @@ func capRecSite(t *testing.T, nChunks int) (*httptest.Server, func() []string) {
 	}
 }
 
-// capCrawl 对 srv 跑一遍抓取, 在 Run 之前按 caps 设置上限 (与引擎里同一个调用)。
+// capCrawl runs one crawl over srv, setting the caps from caps before Run (the same call the engine
+// makes).
 func capCrawl(t *testing.T, srv *httptest.Server, caps *crawler.CapOptions) (*config.Config, *crawler.Crawler, *httpx.Client) {
 	t.Helper()
 	cfg := config.Default()
@@ -96,117 +100,123 @@ func chunkHits(hits []string) (n int) {
 	return
 }
 
-// 40 个分包 + source map = 41 个深挖需求, 默认每主机 30: 11 个轮不到, 调到 60 全部取回。
-// 控制: 缺省 / 全填默认值 / 不设置, 三者的请求日志逐条一致。
+// 40 chunks + a source map = 41 deep-mining demands, 30 per host by default: 11 never get their
+// turn, and raising it to 60 fetches them all.
+// control: default / every default value filled in / not set at all -- the request logs of all
+// three match line for line.
 func TestDeepPerHostOptionEndToEnd(t *testing.T) {
 	logs := map[string][]string{}
 	for name, caps := range map[string]*crawler.CapOptions{
-		"不设置":  nil,
-		"全缺省":  {},
-		"填默认值": {DeepPerHost: 30, SitemapEntries: 500, HostEntries: 15, HostEntriesTotal: 300},
+		"not set":               nil,
+		"all default":           {},
+		"default values filled": {DeepPerHost: 30, SitemapEntries: 500, HostEntries: 15, HostEntriesTotal: 300},
 	} {
 		srv, hits := capRecSite(t, 40)
 		_, cw, _ := capCrawl(t, srv, caps)
 		logs[name] = hits()
 		if _, over, _, share := cw.DeepBudget(); over != 11 || share != 30 {
-			t.Errorf("%s: 默认应有 11 个轮不到 (份额 30): over=%d share=%d", name, over, share)
+			t.Errorf("%s: by default 11 should never get their turn (share 30): over=%d share=%d", name, over, share)
 		}
 	}
-	// 站点地址不同 (端口), 请求路径要逐条一致。
+	// The site URLs differ (the port), so the request paths must match line for line.
 	for name, l := range logs {
-		if !reflect.DeepEqual(l, logs["不设置"]) {
-			t.Errorf("%s 的请求日志与不设置不同:\n%v\n%v", name, l, logs["不设置"])
+		if !reflect.DeepEqual(l, logs["not set"]) {
+			t.Errorf("the request log of %s differs from not set:\n%v\n%v", name, l, logs["not set"])
 		}
 	}
-	if n := chunkHits(logs["不设置"]); n != 30-1 { // 30 个名额里有一个给了 source map
-		t.Errorf("默认应取回 29 个分包 + 1 个 source map, 实际分包请求 %d", n)
+	if n := chunkHits(logs["not set"]); n != 30-1 { // one of the 30 slots went to the source map
+		t.Errorf("by default 29 chunks + 1 source map should be fetched, got %d chunk requests", n)
 	}
 
 	srv, hits := capRecSite(t, 40)
 	_, cw, _ := capCrawl(t, srv, &crawler.CapOptions{DeepPerHost: 60})
 	if used, over, _, share := cw.DeepBudget(); over != 0 || share != 60 || used != 41 {
-		t.Errorf("调到 60 应全部取回: used=%d over=%d share=%d", used, over, share)
+		t.Errorf("raised to 60 should fetch them all: used=%d over=%d share=%d", used, over, share)
 	}
 	if n := chunkHits(hits()); n != 40 {
-		t.Errorf("调到 60 应取回全部 40 个分包, 实际 %d", n)
+		t.Errorf("raised to 60 should fetch all 40 chunks, got %d", n)
 	}
 }
 
-// 撞顶的文字点名选项并给建议值; 调到建议值之后同一个站点不再撞顶, 结尾汇总一个字都不说。
+// The text for a cap that was reached names the option and gives a suggested value; after it is
+// raised to the suggested value the same site reaches no cap again and the closing summary says
+// not a single word.
 func TestDeepQuotaTextNamesTheOption(t *testing.T) {
-	srv := deepChunkSite(t, 40) // 41 个需求, 默认每主机 30
+	srv := deepChunkSite(t, 40) // 41 demands, 30 per host by default
 	cfg, cw, cli := capCrawl(t, srv, nil)
 
 	sink := &memSink{}
 	reportCaps(cfg, cw, 0, sink)
 	out := sink.joined()
-	for _, want := range []string{"--deep-per-host", "现为 30", ">= 41", "--max-requests", "深挖配额"} {
+	for _, want := range []string{"--deep-per-host", "is now 30", ">= 41", "--max-requests", "deep-mining quota"} {
 		if !strings.Contains(out, want) {
-			t.Errorf("结尾汇总缺 %q:\n%s", want, out)
+			t.Errorf("the closing summary is missing %q:\n%s", want, out)
 		}
 	}
-	if strings.Contains(out, "每主机份额是固定的") {
-		t.Errorf("份额现在能调, 不该再说它是固定的:\n%s", out)
+	if strings.Contains(out, "each host's share is fixed") {
+		t.Errorf("the share can be adjusted now, it should no longer be called fixed:\n%s", out)
 	}
 	if strings.Contains(out, "--deep-fetches") {
-		t.Errorf("全局配额没撞顶, 不该让人去调它:\n%s", out)
+		t.Errorf("the global quota reached no cap, nobody should be sent to adjust it:\n%s", out)
 	}
 
-	// 覆盖留档带着分账, 建议值和日志一致。
+	// The coverage record carries the breakdown, and the suggested value matches the log.
 	cov := collectCoverage(cfg, cw, cli, 0, nil)
 	if cov == nil || cov.CapAdvice == nil || cov.CapAdvice.Deep == nil {
-		t.Fatalf("覆盖留档缺分账: %+v", cov)
+		t.Fatalf("the coverage record is missing the breakdown: %+v", cov)
 	}
 	d := cov.CapAdvice.Deep
 	if d.NeedHost != 41 || d.OverHost != 11 || d.HostShare != 30 {
-		t.Errorf("分账不对: %+v", d)
+		t.Errorf("the breakdown is wrong: %+v", d)
 	}
 	b, _ := json.Marshal(cov)
 	if !strings.Contains(string(b), `"cap_advice"`) || !strings.Contains(string(b), `"need_host":41`) {
-		t.Errorf("JSON 里要带 cap_advice.need_host: %s", b)
+		t.Errorf("the JSON must carry cap_advice.need_host: %s", b)
 	}
 
-	// 照建议调: 不再撞顶, 覆盖留档为 nil, 汇总沉默。
+	// Adjusted as advised: no cap is reached again, the coverage record is nil, the summary is silent.
 	cfg2, cw2, cli2 := capCrawl(t, srv, &crawler.CapOptions{DeepPerHost: d.NeedHost})
 	if cov := collectCoverage(cfg2, cw2, cli2, 0, nil); cov != nil {
-		t.Errorf("照建议值调整之后不该再撞顶: %+v", cov)
+		t.Errorf("no cap should be reached again after adjusting to the suggested value: %+v", cov)
 	}
 	sink2 := &memSink{}
 	reportCaps(cfg2, cw2, 0, sink2)
 	if sink2.count() != 0 {
-		t.Errorf("没撞顶却说话了:\n%s", sink2.joined())
+		t.Errorf("no cap was reached, yet it spoke:\n%s", sink2.joined())
 	}
 }
 
-// 控制: 没撞顶的扫描, 覆盖留档的 JSON 里没有 cap_advice (没有 coverage 就不会有它)。
+// control: for a scan that reached no cap, the coverage record's JSON has no cap_advice (without a
+// coverage there can be none).
 func TestCapAdviceAbsentWhenNothingBinds(t *testing.T) {
 	srv := deepChunkSite(t, 10)
 	cfg, cw, cli := capCrawl(t, srv, nil)
 	if cw.CapAdvice() != nil {
-		t.Error("没撞顶不该有分账")
+		t.Error("no cap was reached, there should be no breakdown")
 	}
 	if cov := collectCoverage(cfg, cw, cli, 0, nil); cov != nil {
-		t.Errorf("没撞顶应返回 nil: %+v", cov)
+		t.Errorf("should return nil when no cap was reached: %+v", cov)
 	}
 }
 
-// 站点入口与通配符主机入口: 汇总点名 --sitemap-entries / --host-entries / --host-entries-total 并给数。
+// Site entries and the entries of wildcard hosts: the summary names --sitemap-entries /
+// --host-entries / --host-entries-total and gives the numbers.
 func TestWellKnownTextNamesTheOptions(t *testing.T) {
-	target := wkCapsSite(t, 0, 620) // 620 条同一模板, 采纳上限 500
-	host := wkCapsSite(t, 22, 0)    // 22 个目录, 每主机上限 15
+	target := wkCapsSite(t, 0, 620) // 620 URLs of one template, adoption cap 500
+	host := wkCapsSite(t, 22, 0)    // 22 directories, cap 15 per host
 	out := wkCapsReport(t, target, host)
-	for _, want := range []string{"上限 500", "--sitemap-entries", ">= 620", "--host-entries", ">= 22", "每主机最多 15 个"} {
+	for _, want := range []string{"cap 500", "--sitemap-entries", ">= 620", "--host-entries", ">= 22", "at most 15 per host"} {
 		if !strings.Contains(out, want) {
-			t.Errorf("汇总缺 %q:\n%s", want, out)
+			t.Errorf("the summary is missing %q:\n%s", want, out)
 		}
 	}
-	// 合计上限没撞 (22 < 300): 不该让人去调它。
+	// The total cap was not reached (22 < 300): nobody should be sent to adjust it.
 	if strings.Contains(out, "--host-entries-total") {
-		t.Errorf("合计上限没撞顶, 不该提它:\n%s", out)
+		t.Errorf("the total cap was not reached, it should not be mentioned:\n%s", out)
 	}
 }
 
-// 照建议调之后, 同样的站点不再被截断。
+// After adjusting as advised, the same site is no longer truncated.
 func TestWellKnownSuggestedValuesFixTheTruncation(t *testing.T) {
 	target := wkCapsSite(t, 0, 620)
 	host := wkCapsSite(t, 22, 0)
@@ -222,7 +232,7 @@ func TestWellKnownSuggestedValuesFixTheTruncation(t *testing.T) {
 			t.Fatal(err)
 		}
 		cw := crawler.New(cfg, httpx.New(cfg))
-		cw.MaxPagesPerHost = 100 // 每主机页数的一半 (50) 不压住 22
+		cw.MaxPagesPerHost = 100 // half of the pages per host (50) does not hold 22 down
 		cw.SetCaps(caps)
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
@@ -234,15 +244,17 @@ func TestWellKnownSuggestedValuesFixTheTruncation(t *testing.T) {
 		return sink.joined()
 	}
 	if out := run(crawler.CapOptions{}); !strings.Contains(out, "robots.txt / sitemap") {
-		t.Fatalf("前提不成立: 默认应当撞顶:\n%s", out)
+		t.Fatalf("precondition not met: the default should reach a cap:\n%s", out)
 	}
 	if out := run(crawler.CapOptions{SitemapEntries: 620, HostEntries: 22}); strings.Contains(out, "robots.txt / sitemap") {
-		t.Errorf("照建议值调整之后不该再说 robots/sitemap 被截断:\n%s", out)
+		t.Errorf("after adjusting to the suggested values it should no longer say robots/sitemap was truncated:\n%s", out)
 	}
 }
 
-// Options.Caps 经 engine.Run 真的传到爬虫: 全流程跑一遍, 默认取不全, 调大取全。
-// 全缺省 / 填默认值时日志里没有"高级上限"这一行 (默认扫描的输出一字不差)。
+// Options.Caps really do reach the crawler through engine.Run: run the whole flow once, the default
+// does not fetch everything, raised it fetches everything.
+// With all defaults / with the default values filled in, the log has no "advanced cap" line (the
+// output of a default scan is word for word identical).
 func TestEngineRunWiresCaps(t *testing.T) {
 	count := func(caps crawler.CapOptions) (chunks int, log string) {
 		srv, hits := capRecSite(t, 40)
@@ -250,20 +262,20 @@ func TestEngineRunWiresCaps(t *testing.T) {
 		return chunkHits(hits()), sink.joined()
 	}
 	n, log := count(crawler.CapOptions{})
-	if n != 29 || strings.Contains(log, "高级上限") {
-		t.Errorf("默认应取回 29 个分包且不提高级上限: n=%d\n%s", n, log)
+	if n != 29 || strings.Contains(log, "advanced cap") {
+		t.Errorf("the default should fetch 29 chunks and not mention an advanced cap: n=%d\n%s", n, log)
 	}
-	if n, log := count(crawler.CapOptions{DeepPerHost: 30, SitemapEntries: 500}); n != 29 || strings.Contains(log, "高级上限") {
-		t.Errorf("填默认值应与缺省一样: n=%d\n%s", n, log)
+	if n, log := count(crawler.CapOptions{DeepPerHost: 30, SitemapEntries: 500}); n != 29 || strings.Contains(log, "advanced cap") {
+		t.Errorf("filling in the default values should behave like the default: n=%d\n%s", n, log)
 	}
 	n, log = count(crawler.CapOptions{DeepPerHost: 60})
 	if n != 40 {
-		t.Errorf("DeepPerHost=60 应取回全部 40 个分包, 实际 %d", n)
+		t.Errorf("DeepPerHost=60 should fetch all 40 chunks, got %d", n)
 	}
-	if !strings.Contains(log, "高级上限") || !strings.Contains(log, "--deep-per-host 60") {
-		t.Errorf("调了上限要在日志里说清楚:\n%s", log)
+	if !strings.Contains(log, "advanced cap") || !strings.Contains(log, "--deep-per-host 60") {
+		t.Errorf("an adjusted cap must be made clear in the log:\n%s", log)
 	}
-	if strings.Contains(log, "深挖配额") {
-		t.Errorf("调大之后不该再撞深挖配额:\n%s", log)
+	if strings.Contains(log, "deep-mining quota") {
+		t.Errorf("after raising it the deep-mining quota should no longer be reached:\n%s", log)
 	}
 }

@@ -14,15 +14,18 @@ import (
 	"github.com/r1s1226/rscan/internal/model"
 )
 
-// 目标整体拦截时必须止损, 不能一直对着防火墙空转。
+// When the target blocks wholesale the losses must be cut, it cannot keep spinning against the
+// firewall.
 //
-// 这条守的是一次真实失败: 扫 franceinfo 时被拦六千七百多次, 扫描器全程
-// 在撞墙, 最后给出"未发现漏洞"。既白花几十分钟, 又可能让对方收紧策略。
+// This one guards a real failure: scanning franceinfo it was blocked more than six thousand
+// seven hundred times, the scanner was hitting the wall the whole way, and in the end reported
+// "no vulnerabilities found". It burned tens of minutes for nothing, and it may get the other
+// side to tighten its policy.
 func TestBlockGuardStopsProbingBlockedHost(t *testing.T) {
 	var served atomic.Int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		served.Add(1)
-		// 模拟防护设备: 一律返回带厂商特征的拦截页
+		// simulate a WAF: always return a block page carrying a vendor signature
 		w.Header().Set("Content-Type", "text/html")
 		w.WriteHeader(http.StatusForbidden)
 		fmt.Fprint(w, `<html><head><title>Attention Required! | Cloudflare</title></head>`+
@@ -42,7 +45,7 @@ func TestBlockGuardStopsProbingBlockedHost(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
-	// 喂进去远多于阈值的注入点
+	// feed in far more injection points than the threshold
 	const total = 300
 	for i := 0; i < total; i++ {
 		p := &model.InjectionPoint{
@@ -55,45 +58,47 @@ func TestBlockGuardStopsProbingBlockedHost(t *testing.T) {
 
 	got := served.Load()
 	if got >= total {
-		t.Fatalf("被拦 %d 次仍在继续发请求 (共发出 %d 个, 注入点 %d 个), 止损没生效",
+		t.Fatalf("blocked %d times and still sending requests (%d sent in all, %d injection points), the stop-loss did not take effect",
 			got, got, total)
 	}
-	// 止损后应当很快停下, 给一点余量容纳并发下的竞争
+	// after the stop-loss it should come to a halt quickly, with a little slack for the race under concurrency
 	if got > blockTripThreshold*3 {
-		t.Errorf("止损太晚: 发了 %d 个请求才停, 阈值是 %d", got, blockTripThreshold)
+		t.Errorf("the stop-loss came too late: %d requests were sent before it stopped, the threshold is %d", got, blockTripThreshold)
 	}
-	t.Logf("%d 个注入点, 实际只发了 %d 个请求就止损了", total, got)
+	t.Logf("%d injection points, only %d requests were actually sent before the stop-loss", total, got)
 
 	if len(sc.guard.downHosts()) == 0 {
-		t.Error("应当记录下被放弃的主机, 报告里要交代")
+		t.Error("the host given up on should be recorded, the report has to account for it")
 	}
 }
 
-// 偶发的拦截不该触发止损 —— 正常返回一次就把连续计数清零。
+// An occasional block should not trip the stop-loss -- one normal response clears the
+// consecutive count to zero.
 func TestBlockGuardResetsOnSuccess(t *testing.T) {
 	g := newBlockGuard()
 	const u = "https://a.example.com/x"
 	for i := 0; i < blockTripThreshold*3; i++ {
 		if g.blocked(u) {
-			t.Fatalf("第 %d 次: 中间一直有正常返回, 不该触发止损", i)
+			t.Fatalf("attempt %d: there was a normal response in between all along, the stop-loss should not have tripped", i)
 		}
 		g.ok(u)
 	}
 	if g.isDown(u) {
-		t.Error("偶发拦截不该让主机被放弃")
+		t.Error("an occasional block should not get the host given up on")
 	}
 }
 
-// 一台主机被拦不该连累其他主机 —— 通配符扫描下几十个主机共用一个扫描器。
+// One host being blocked should not drag the other hosts down with it -- under a wildcard scan
+// dozens of hosts share one scanner.
 func TestBlockGuardIsPerHost(t *testing.T) {
 	g := newBlockGuard()
 	for i := 0; i < blockTripThreshold; i++ {
 		g.blocked("https://blocked.example.com/x")
 	}
 	if !g.isDown("https://blocked.example.com/y") {
-		t.Error("被拦的主机应当已放弃")
+		t.Error("the blocked host should already be given up on")
 	}
 	if g.isDown("https://other.example.com/x") {
-		t.Error("别的主机不该被连累")
+		t.Error("the other hosts should not be dragged down with it")
 	}
 }

@@ -2,37 +2,45 @@ package crawler
 
 import "strings"
 
-// 挖参数名之前那道门槛的一道前置检查。
+// A pre-check sitting in front of the gate that precedes mining parameter names.
 //
-// 这段代码是量出来的, 而且第一版量错了方向, 记在这里免得再走一遍。
+// This code came out of measurement, and the first version measured in the wrong
+// direction; it is written down here so nobody walks that road a second time.
 //
-// 起点: 8MB 的打包产物上, urlReadRe.MatchString 要跑 1.02 秒 ——
-// 比同一份输入上的 MinePaths (2.2ms) 慢四百倍。Go 的正则是 RE2,
-// 不会指数爆炸, 但这条规则是一串没有公共前缀的或分支, 引擎只能退回
-// NFA 逐字节走。
+// Starting point: on an 8MB bundle, urlReadRe.MatchString takes 1.02 seconds --
+// four hundred times slower than MinePaths (2.2ms) on the same input. Go's
+// regexp is RE2, so it cannot blow up exponentially, but this rule is a chain of
+// alternations with no common prefix, and the engine can only fall back to
+// walking the NFA byte by byte.
 //
-// 于是把整条规则改写成了 strings.Index 的手写版本。跑分一看, 反了:
+// So the whole rule was rewritten as a hand-written strings.Index version. One
+// look at the benchmark and it was the other way round:
 //
-//	命中的输入   正则 51µs    手写 5.8ms
-//	不命中的输入 正则 1.02s   手写 ~3ms
+//	matching input      regexp 51µs    hand-written 5.8ms
+//	non-matching input  regexp 1.02s   hand-written ~3ms
 //
-// MatchString 撞上第一个匹配就返回, 所以"命中"这一侧它快得很;
-// 那 1.02 秒是我自己构造的、什么都不含的输入 —— 一个不具代表性的最坏情况。
-// 真实脚本上二十个文件里十四个通过门槛, 占 83% 的字节。
-// 换句话说: 手写版本在真实分布上是负优化。
+// MatchString returns the moment it strikes the first match, so on the "match"
+// side it is very fast indeed; that 1.02 seconds came from an input I
+// constructed myself that contains nothing at all -- an unrepresentative worst
+// case. On real scripts fourteen out of twenty files pass the gate, accounting
+// for 83% of the bytes.
+// In other words: the hand-written version is a negative optimisation on the
+// real distribution.
 //
-// 留下来的是这个折中: 正则仍然是判据本身, 前面只加一道"只会否定、
-// 绝不会肯定"的便宜检查。urlReadRe 的每一个分支都要求下面某个词出现,
-// 一个都没有就绝不可能命中, 这时候不必让 NFA 走完八百万字节。
+// What is left is this compromise: the regexp is still the criterion itself, and
+// only one cheap check that "can only say no, never yes" is added in front of
+// it. Every branch of urlReadRe requires one of the words below to appear, so
+// with not one of them present a match is impossible, and in that case there is
+// no need to let the NFA walk through eight million bytes.
 //
-//	命中   多扫一遍 location (SIMD, 毫秒级), 然后照常跑正则
-//	不命中 八次 strings.Contains 代替 1.02 秒的 NFA
+//	match      one extra scan for location (SIMD, millisecond scale), then run the regexp as usual
+//	no match   eight strings.Contains calls instead of a 1.02-second NFA
 //
-// 两个方向都不会更差。
+// Neither direction gets worse.
 
-// urlReadWords 是 urlReadRe 各个分支各自必需的词。
+// urlReadWords are the words each branch of urlReadRe requires for itself.
 //
-// 一一对应, 少一个就会漏判:
+// One to one; leave one out and a verdict is missed:
 //
 //	location\s*\.\s*(hash|search|href)  ->  location
 //	URLSearchParams                     ->  URLSearchParams
@@ -43,17 +51,19 @@ import "strings"
 //	queryString                         ->  queryString
 //	\bqs\s*\.\s*parse                   ->  qs
 //
-// 按出现概率排序: 命中时越早撞上, 越早不用往下扫。
+// Sorted by probability of occurrence: on a match, the earlier it is struck, the
+// sooner there is no need to scan further down.
 var urlReadWords = []string{
 	"location", "qs", "queryString", "URLSearchParams",
 	"getParameterByName", "getUrlVar", "getVars", "parseQuery",
 }
 
-// readsURL 判断一段脚本有没有读 URL 的写法。
+// readsURL reports whether a script contains any form that reads the URL.
 //
-// 结果必须和 urlReadRe.MatchString 完全一致 —— 这里只是省掉注定不命中的
-// 那次全文 NFA 扫描, 判据一个字都没改。readsurl_test.go 拿真实脚本、
-// 构造用例和两万条随机输入逐条比对。
+// The result must be completely identical to urlReadRe.MatchString -- all this
+// saves is the full-text NFA scan that was bound not to match, and not one word
+// of the criterion was changed. readsurl_test.go compares them entry by entry
+// against real scripts, constructed cases and twenty thousand random inputs.
 func readsURL(js string) bool {
 	for _, w := range urlReadWords {
 		if strings.Contains(js, w) {

@@ -8,50 +8,54 @@ import (
 	"testing"
 )
 
-// plainHTTPRe 找出源码里写死的明文 http 地址。
+// plainHTTPRe finds plaintext http URLs hard-coded in the source.
 var plainHTTPRe = regexp.MustCompile(`"http://[^"]+"`)
 
-// 情报源一律走 https。
+// Intelligence sources all go over https.
 //
-// 这条规则是拿代价换来的: Wayback 的 CDX 地址原来写的是明文 http,
-// 在某些网络下连续三次连接被重置, 一个字节都收不到, 而换成 https
-// 同一时刻就能握手。归档地址源是侦察阶段最值钱的一环, 它悄无声息地挂掉,
-// 用户看到的是"这个站在归档里没有足迹", 而不是"我们没连上归档"。
+// This rule was bought at a price: the Wayback CDX URL used to be written as plaintext http, and
+// on some networks it gave connection reset by peer three times in a row without receiving a
+// single byte, while https shook hands at that same moment. The archive URL sources are the most
+// valuable link in the reconnaissance stage, and when one dies without a sound what the user sees
+// is "this site has no footprint in the archives" rather than "we did not connect to the
+// archives".
 //
-// 所以这里不只盯住 cdxBase 那一个常量, 而是扫整个包的源码:
-// 下次有人加新源时顺手写个 http, 这个测试会当场拦下来。
+// So this does not watch only the one cdxBase constant, it scans the whole package's source:
+// the next time somebody adds a new source and casually writes http, this test catches it on the
+// spot.
 func TestPassiveSourcesUseHTTPS(t *testing.T) {
 	files, err := filepath.Glob("*.go")
 	if err != nil {
-		t.Fatalf("列源码文件失败: %v", err)
+		t.Fatalf("listing the source files failed: %v", err)
 	}
 	checked := 0
 	for _, f := range files {
 		if strings.HasSuffix(f, "_test.go") {
-			continue // 测试里指向本地测试服务器的 http 是正当的
+			continue // http pointing at a local test server inside a test is legitimate
 		}
 		b, err := os.ReadFile(f)
 		if err != nil {
-			t.Fatalf("读 %s 失败: %v", f, err)
+			t.Fatalf("reading %s failed: %v", f, err)
 		}
 		checked++
 		for _, m := range plainHTTPRe.FindAllString(string(b), -1) {
-			// 本地回环没有中间设备可干扰, 也没有证书可言。
+			// Loopback has no middlebox that could interfere, and no certificate to speak of.
 			if strings.Contains(m, "127.0.0.1") || strings.Contains(m, "localhost") {
 				continue
 			}
-			t.Errorf("%s 里有明文 http 地址 %s: 情报源必须走 https, "+
-				"明文在部分网络下会被直接重置, 而且失败得没有声音", f, m)
+			t.Errorf("%s contains the plaintext http URL %s: intelligence sources must go over https, "+
+				"plaintext is reset outright on some networks, and it fails without a sound", f, m)
 		}
 	}
 	if checked == 0 {
-		t.Fatal("一个源码文件都没扫到, 这个测试等于没跑")
+		t.Fatal("not a single source file was scanned, so this test amounts to not having run")
 	}
 }
 
-// cdxBase 是重灾区, 单独再钉一遍, 免得有人只改常量不看测试。
+// cdxBase is the worst-hit spot, so pin it once more on its own, in case somebody changes only the
+// constant without looking at the tests.
 func TestCDXBaseIsHTTPS(t *testing.T) {
 	if !strings.HasPrefix(cdxBase, "https://") {
-		t.Fatalf("cdxBase = %q, 必须是 https", cdxBase)
+		t.Fatalf("cdxBase = %q, must be https", cdxBase)
 	}
 }

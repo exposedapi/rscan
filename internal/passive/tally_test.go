@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-// fakeSource 是一个可以按要求成功或失败的源。
+// fakeSource is a source that can succeed or fail on demand.
 type fakeSource struct {
 	name string
 	urls []string
@@ -35,39 +35,42 @@ func collectWith(t *testing.T, urlSrc []Source, subSrc []Source) Result {
 	})
 }
 
-// 全部地址源失败时, 必须能跟"查到了但是空的"区分开。
+// When every URL source fails, it must be possible to tell that apart from "it was queried, but it
+// is empty".
 //
-// 这条界线是有代价才立起来的: 分不清的时候, 调用方会对着一次
-// 四源全灭的扫描说"该域名在各大归档里没有留下足迹" —— 使用者据此
-// 判定这个资产没得挖, 就此收手, 而真相只是本机连不上归档服务。
+// This line was only drawn at a price: when the two cannot be told apart, the caller says of a
+// scan in which all four sources were wiped out that "this domain left no footprint in the major
+// archives" -- the user judges from that that this asset has nothing to mine and stops right
+// there, while the truth is only that the local machine could not connect to the archive services.
 func TestAllURLSourcesFailedIsNotEmptyArchive(t *testing.T) {
-	boom := errors.New("连接被重置")
+	boom := errors.New("connection reset by peer")
 	res := collectWith(t, []Source{
 		fakeSource{name: "A", err: boom},
 		fakeSource{name: "B", err: boom},
 	}, nil)
 
 	if len(res.URLs) != 0 {
-		t.Fatalf("全失败却拿到了 %d 条地址", len(res.URLs))
+		t.Fatalf("everything failed, yet %d URLs were obtained", len(res.URLs))
 	}
 	if !res.URL.AllFailed() {
-		t.Errorf("两个源全失败, AllFailed 应该为真 (Tried=%d Failed=%d)",
+		t.Errorf("both sources failed, AllFailed should be true (Tried=%d Failed=%d)",
 			res.URL.Tried, res.URL.Failed)
 	}
 	if res.URL.Degraded() {
-		t.Error("全失败不该同时算作降级, 两者的提示语完全不同")
+		t.Error("a total failure should not count as degraded at the same time, the two messages are completely different")
 	}
 	if got := len(res.URL.Reasons()); got != 2 {
-		t.Errorf("失败原因应有 2 条, 实际 %d 条", got)
+		t.Errorf("there should be 2 failure reasons, got %d", got)
 	}
 	for _, r := range res.URL.Reasons() {
-		if !strings.Contains(r, "连接被重置") {
-			t.Errorf("原因里没带上真实错误: %s", r)
+		if !strings.Contains(r, "connection reset by peer") {
+			t.Errorf("the reason does not carry the real error: %s", r)
 		}
 	}
 }
 
-// 源确实查成了、只是没有数据, 这时才轮到"归档里没有足迹"那句话。
+// Only when the sources really did query successfully and simply have no data does the sentence
+// "no footprint in the archives" get its turn.
 func TestSourcesSucceedButEmptyIsNotAFailure(t *testing.T) {
 	res := collectWith(t, []Source{
 		fakeSource{name: "A"},
@@ -75,58 +78,60 @@ func TestSourcesSucceedButEmptyIsNotAFailure(t *testing.T) {
 	}, nil)
 
 	if res.URL.AllFailed() {
-		t.Error("源都成功了, 不该报全军覆没")
+		t.Error("the sources all succeeded, a total wipeout should not be reported")
 	}
 	if res.URL.Degraded() {
-		t.Error("源都成功了, 不该报降级")
+		t.Error("the sources all succeeded, degraded should not be reported")
 	}
 	if len(res.URLs) != 0 {
-		t.Errorf("本来就没数据, 却拿到 %d 条", len(res.URLs))
+		t.Errorf("there was no data to begin with, yet %d were obtained", len(res.URLs))
 	}
 }
 
-// 一部分源掉队 = 覆盖面打折。数据还在, 但必须说出来。
+// Some of the sources falling behind = discounted coverage. The data is still there, but it has to
+// be said out loud.
 func TestPartialFailureIsReportedAsDegraded(t *testing.T) {
 	res := collectWith(t, []Source{
-		fakeSource{name: "好的", urls: []string{"https://example.com/a"}},
-		fakeSource{name: "坏的", err: errors.New("状态码 503")},
+		fakeSource{name: "good", urls: []string{"https://example.com/a"}},
+		fakeSource{name: "bad", err: errors.New("status code 503")},
 	}, nil)
 
 	if res.URL.AllFailed() {
-		t.Error("还有源活着, 不该报全军覆没")
+		t.Error("there are still sources alive, a total wipeout should not be reported")
 	}
 	if !res.URL.Degraded() {
-		t.Errorf("一个源掉队应报降级 (Tried=%d Failed=%d)", res.URL.Tried, res.URL.Failed)
+		t.Errorf("one source falling behind should report degraded (Tried=%d Failed=%d)", res.URL.Tried, res.URL.Failed)
 	}
 	if len(res.URLs) != 1 {
-		t.Errorf("活着的源那条数据应该留下, 实际 %d 条", len(res.URLs))
+		t.Errorf("the one record from the source that is alive should stay, got %d", len(res.URLs))
 	}
 }
 
-// 子域源单独统计, 不跟地址源混在一起。
+// Subdomain sources are tallied separately, not mixed in with the URL sources.
 //
-// 混在一起的话, 地址源全好、子域源全挂, 会被算成"部分降级",
-// 于是"子域一个都没发现"这件事就被一句轻描淡写盖过去了。
+// Mixed together, URL sources all fine and subdomain sources all down would be counted as
+// "partially degraded", and then the fact that "not a single subdomain was found" would be papered
+// over by one offhand remark.
 func TestURLAndSubTalliesAreSeparate(t *testing.T) {
 	res := collectWith(t,
-		[]Source{fakeSource{name: "地址源", urls: []string{"https://example.com/a"}}},
-		[]Source{fakeSource{name: "子域源", err: errors.New("状态码 502")}},
+		[]Source{fakeSource{name: "URL source", urls: []string{"https://example.com/a"}}},
+		[]Source{fakeSource{name: "subdomain source", err: errors.New("status code 502")}},
 	)
 
 	if res.URL.Failed != 0 {
-		t.Errorf("地址源没失败, Failed 却是 %d", res.URL.Failed)
+		t.Errorf("the URL source did not fail, yet Failed is %d", res.URL.Failed)
 	}
 	if !res.Sub.AllFailed() {
-		t.Errorf("子域源全挂, Sub.AllFailed 应为真 (Tried=%d Failed=%d)",
+		t.Errorf("the subdomain sources are all down, Sub.AllFailed should be true (Tried=%d Failed=%d)",
 			res.Sub.Tried, res.Sub.Failed)
 	}
 }
 
-// 没开子域查询时, Sub 是"没查", 不是"查失败了"。
+// With subdomain querying switched off, Sub means "not queried", not "the query failed".
 func TestNotQueryingSubdomainsIsNotFailure(t *testing.T) {
-	res := collectWith(t, []Source{fakeSource{name: "地址源"}}, nil)
+	res := collectWith(t, []Source{fakeSource{name: "URL source"}}, nil)
 	if res.Sub.AllFailed() || res.Sub.Degraded() {
-		t.Errorf("压根没查子域, 不该报失败 (Tried=%d Failed=%d)",
+		t.Errorf("subdomains were never queried at all, a failure should not be reported (Tried=%d Failed=%d)",
 			res.Sub.Tried, res.Sub.Failed)
 	}
 }

@@ -1,13 +1,15 @@
-// Package block 识别 WAF、CDN 等防护设备返回的拦截页。
+// Package block recognises the block pages returned by WAFs, CDNs and other protection devices.
 //
-// 识别拦截是扫描器必须做的事。被拦之后什么漏洞也发现不了, 如果此时安静地
-// 输出"未发现漏洞", 使用者会据此认为目标是安全的。这个结论是假的,
-// 而且比直接报错危险得多 —— 报错至少会让人去查, 假的安全结论不会。
+// Recognising a block is something the scanner must do. Once blocked it can find no
+// vulnerability at all, and if it quietly prints "no vulnerabilities found" at that point, the
+// user will conclude from it that the target is safe. That conclusion is false, and far more
+// dangerous than an outright error -- an error at least makes someone go and check, a false
+// safe verdict does not.
 package block
 
 import "strings"
 
-// titleMarks 是各类防护产品拦截页的标题特征。
+// titleMarks are the title signatures of the block pages of the various protection products.
 var titleMarks = []string{
 	"access denied",
 	"forbidden",
@@ -23,7 +25,7 @@ var titleMarks = []string{
 	"安全验证",
 }
 
-// bodyMarks 是拦截页正文里的典型痕迹。
+// bodyMarks are the typical traces found in the body of a block page.
 var bodyMarks = []string{
 	"errors.edgesuite.net", // Akamai
 	"cloudflare",
@@ -38,18 +40,23 @@ var bodyMarks = []string{
 	"access to this page has been denied",
 }
 
-// maxBlockPageSize 是拦截页的经验体积上限。
-// 正常业务页面几乎不会只有一两千字节, 拦截页几乎总是很短。
+// maxBlockPageSize is the empirical size cap for a block page.
+// A normal application page is almost never just one or two thousand bytes, while a block page
+// is almost always very short.
 const maxBlockPageSize = 1500
 
-// Looks 只根据页面内容判断是否来自防护设备, 不涉及状态码。
+// Looks judges whether a page came from a protection device from its content alone, without
+// involving the status code.
 //
-// 判定必须依据明确的防护产品特征, 不能只凭"页面很短又没标题"。
-// 正常的 404 页面同样又短又没标题, 按体积判会把它误当成拦截,
-// 扫描器于是对着一个健康的站点报"被防护拦截", 并停掉本来能走的探测通道。
+// The verdict must rest on a definite protection-product signature, it cannot rest merely on
+// "the page is very short and has no title". A normal 404 page is equally short and equally
+// without a title, so judging by size would mistake it for a block, and the scanner would then
+// report "blocked by the WAF" against a healthy site and switch off a probe channel that would
+// otherwise have worked.
 //
-// 体积检查仍然保留, 但只作为前置过滤: 一篇正文里恰好提到 cloudflare 的新闻,
-// 或者标题里含 forbidden 的文章, 都不该因为关键字命中就被判成拦截页。
+// The size check is still kept, but only as a pre-filter: a news item whose body happens to
+// mention cloudflare, or an article whose title contains forbidden, should neither of them be
+// judged a block page just because a keyword matched.
 func Looks(title, body string, bodyLen int) bool {
 	if bodyLen <= 0 || bodyLen >= maxBlockPageSize {
 		return false
@@ -69,11 +76,12 @@ func Looks(title, body string, bodyLen int) bool {
 	return false
 }
 
-// LooksHTTP 结合 HTTP 状态码判断是否被拦截。
+// LooksHTTP judges whether the response was blocked, taking the HTTP status code into account.
 //
-// 有状态码可用时判据更强: 一个又短、又没标题、状态码还是 403 或 429 的响应,
-// 基本可以断定是防护设备返回的。只有这一层才敢用"无标题"这条弱规则,
-// 浏览器那边拿不到状态码, 就只认明确的防护特征。
+// With a status code available the grounds are stronger: a response that is short, has no title
+// and on top of that carries status 403 or 429 can basically be settled as coming from a
+// protection device. Only this layer dares to use the weak "no title" rule; on the browser side
+// the status code is not available, so only a definite protection signature counts there.
 func LooksHTTP(status int, body string) bool {
 	if len(body) >= maxBlockPageSize {
 		return false
@@ -82,25 +90,29 @@ func LooksHTTP(status int, body string) bool {
 		return true
 	}
 	switch status {
-	// 412 是 mod_security 与 OWASP CRS 的默认拒绝码,
-	// 418 是 DataDome 拦截机器人时用的码, 两者都不是业务语义。
+	// 412 is the default reject code of mod_security and the OWASP CRS,
+	// 418 is the code DataDome uses when it blocks a robot; neither carries application semantics.
 	case 403, 406, 412, 418, 429, 503:
 		return strings.TrimSpace(ExtractTitle(body)) == ""
 	}
 	return false
 }
 
-// asciiLower 只把 ASCII 大写字母就地转成小写。
+// asciiLower lowercases the ASCII uppercase letters, and nothing else, in place.
 //
-// 必须用它而不是 strings.ToLower: 后者按 Unicode 规则转换, 会改变字节长度 ——
-// 非 UTF-8 的字节被替换成 U+FFFD 会膨胀成三字节, 土耳其语的 İ 则会缩短。
-// 一旦长度变了, 在小写副本上算出的下标就不能再拿去切原串。
+// It must be used instead of strings.ToLower: the latter converts by Unicode rules and changes
+// the byte length -- a non-UTF-8 byte replaced with U+FFFD swells to three bytes, while the
+// Turkish İ gets shorter. Once the length has changed, an index computed on the lowercased copy
+// can no longer be used to slice the original string.
 //
-// 实测踩过: 主机探测抓到一个非 UTF-8 的响应体, 875 字节转换后涨到一千多字节,
-// <title 匹配到的下标越过了原串末尾, 直接 panic 把整轮扫描打断。
-// 反方向不会崩, 但会静默取出错位的标题, 更难发现。
+// Hit for real: host probing fetched a non-UTF-8 response body, 875 bytes grew to over a
+// thousand bytes after conversion, the index matched for <title ran past the end of the original
+// string, and an outright panic cut the whole scan round short.
+// The other direction does not crash, but silently picks out a misplaced title, which is harder
+// to notice.
 //
-// 这里要找的 <title、> 和 </title> 全是 ASCII, 逐字节处理就够, 长度必然不变。
+// The <title, > and </title> being looked for here are all ASCII, so handling it byte by byte
+// is enough and the length necessarily stays unchanged.
 func asciiLower(s string) string {
 	b := []byte(s)
 	for i := range b {
@@ -111,7 +123,7 @@ func asciiLower(s string) string {
 	return string(b)
 }
 
-// ExtractTitle 从 HTML 里取出 title 文本, 不做完整解析。
+// ExtractTitle pulls the title text out of HTML, without doing a full parse.
 func ExtractTitle(body string) string {
 	low := asciiLower(body)
 	i := strings.Index(low, "<title")

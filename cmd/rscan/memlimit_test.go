@@ -25,27 +25,27 @@ func TestParseSize(t *testing.T) {
 		{"8GB", 8 << 30},
 		{" 8GiB ", 8 << 30},
 		{"1T", 1 << 40},
-		// 小数写法在磁盘和内存单位里很常见, 不该因为不是整数就被拒掉。
+		// Decimal notation is very common in disk and memory units, and should not be rejected just for not being an integer.
 		{"1.5G", 1536 << 20},
 	}
 	for _, c := range cases {
 		got, err := parseSize(c.in)
 		if err != nil {
-			t.Errorf("parseSize(%q) 报错: %v", c.in, err)
+			t.Errorf("parseSize(%q) reported an error: %v", c.in, err)
 			continue
 		}
 		if got != c.want {
-			t.Errorf("parseSize(%q) = %d, 期望 %d", c.in, got, c.want)
+			t.Errorf("parseSize(%q) = %d, want %d", c.in, got, c.want)
 		}
 	}
 }
 
 func TestParseSizeRejects(t *testing.T) {
-	// 看不懂的写法必须报错而不是默默当成 0 ——
-	// 当成 0 就等于"不限", 和使用者想表达的意思正好相反。
+	// An unintelligible notation must report an error rather than quietly becoming 0 --
+	// taking it as 0 means "unlimited", exactly the opposite of what the user meant to say.
 	for _, in := range []string{"", "  ", "abc", "8X", "-1", "-1G", "G"} {
 		if got, err := parseSize(in); err == nil {
-			t.Errorf("parseSize(%q) 该报错却返回了 %d", in, got)
+			t.Errorf("parseSize(%q) should have reported an error but returned %d", in, got)
 		}
 	}
 }
@@ -56,13 +56,13 @@ func TestApplyMemLimitFlagWins(t *testing.T) {
 
 	got, err := applyMemLimit("512m")
 	if err != nil {
-		t.Fatalf("applyMemLimit 报错: %v", err)
+		t.Fatalf("applyMemLimit reported an error: %v", err)
 	}
 	if got != 512<<20 {
-		t.Errorf("生效值 = %d, 期望 %d", got, int64(512<<20))
+		t.Errorf("the value in effect = %d, want %d", got, int64(512<<20))
 	}
 	if cur := debug.SetMemoryLimit(-1); cur != 512<<20 {
-		t.Errorf("runtime 上限 = %d, 期望 %d", cur, int64(512<<20))
+		t.Errorf("the runtime cap = %d, want %d", cur, int64(512<<20))
 	}
 }
 
@@ -72,13 +72,13 @@ func TestApplyMemLimitZeroMeansUnlimited(t *testing.T) {
 
 	got, err := applyMemLimit("0")
 	if err != nil {
-		t.Fatalf("applyMemLimit 报错: %v", err)
+		t.Fatalf("applyMemLimit reported an error: %v", err)
 	}
 	if got != 0 {
-		t.Errorf("生效值 = %d, 期望 0 (不限)", got)
+		t.Errorf("the value in effect = %d, want 0 (unlimited)", got)
 	}
 	if cur := debug.SetMemoryLimit(-1); cur != math.MaxInt64 {
-		t.Errorf("runtime 上限 = %d, 期望 MaxInt64", cur)
+		t.Errorf("the runtime cap = %d, want MaxInt64", cur)
 	}
 }
 
@@ -89,10 +89,10 @@ func TestApplyMemLimitDefault(t *testing.T) {
 
 	got, err := applyMemLimit("")
 	if err != nil {
-		t.Fatalf("applyMemLimit 报错: %v", err)
+		t.Fatalf("applyMemLimit reported an error: %v", err)
 	}
 	if got != defaultMemLimit {
-		t.Errorf("生效值 = %d, 期望默认值 %d", got, int64(defaultMemLimit))
+		t.Errorf("the value in effect = %d, want the default value %d", got, int64(defaultMemLimit))
 	}
 }
 
@@ -101,35 +101,35 @@ func TestFormatSize(t *testing.T) {
 		in   int64
 		want string
 	}{
-		{0, "不限"},
-		{-1, "不限"},
+		{0, "unlimited"},
+		{-1, "unlimited"},
 		{8 << 30, "8 GiB"},
 		{512 << 20, "512 MiB"},
 		{512, "512 B"},
 	}
 	for _, c := range cases {
 		if got := formatSize(c.in); got != c.want {
-			t.Errorf("formatSize(%d) = %q, 期望 %q", c.in, got, c.want)
+			t.Errorf("formatSize(%d) = %q, want %q", c.in, got, c.want)
 		}
 	}
 }
 
 func TestMemoryInUse(t *testing.T) {
-	// 读不到占用就等于看门狗永远不报警, 属于静默失效 ——
-	// 正是这个指标存在意义的反面, 所以要守住。
-	// 这条测试抓到过一次真问题: 最早用的 /gc/heap/live:bytes 在第一次 GC
-	// 之前恒为 0, 单元测试里跑不出 GC, 看门狗等于从来没装上。
+	// Not being able to read the usage means the watchdog never warns, which is a silent failure --
+	// precisely the opposite of the reason this metric exists, so it has to be held.
+	// This test caught a real problem once: the /gc/heap/live:bytes used at first is constantly 0 before
+	// the first GC, no GC happens in a unit test, and the watchdog was therefore never fitted at all.
 	if got := memoryInUse(); got <= 0 {
-		t.Fatalf("memoryInUse() = %d, 期望正数", got)
+		t.Fatalf("memoryInUse() = %d, want a positive number", got)
 	}
 }
 
 func TestWatchMemLimitIgnoresUnlimited(t *testing.T) {
-	// 不限时不该起看门狗协程: 没有上限就没有"逼近上限"可言。
+	// When unlimited no watchdog goroutine should start: with no cap there is no "approaching the cap" to speak of.
 	before := runtime.NumGoroutine()
 	watchMemLimit(0)
 	watchMemLimit(-1)
 	if after := runtime.NumGoroutine(); after > before {
-		t.Errorf("不限时不该起协程, 之前 %d 个, 之后 %d 个", before, after)
+		t.Errorf("no goroutine should start when unlimited, %d before, %d after", before, after)
 	}
 }

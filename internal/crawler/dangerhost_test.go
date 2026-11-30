@@ -10,10 +10,12 @@ import (
 	"github.com/r1s1226/rscan/internal/httpx"
 )
 
-// 主机名带 drop/exit/remove/delete/purge 的目标 (dropzone.example.com): 起始地址不该因为主机名
-// 就被当成破坏性链接跳过 —— 那会让整轮扫描一个页面也抓不到。
+// A target whose hostname contains drop/exit/remove/delete/purge (dropzone.example.com): the start
+// URL must not be treated as a destructive link and skipped just because of the hostname -- that
+// would leave the whole scan without a single page fetched.
 //
-// 用一个已经取消的 context 跑 Run: 只走"起始地址准入"这一段, 不发任何请求。
+// Run is driven with an already-cancelled context: only the "start URL admission" stretch runs, no
+// request is sent at all.
 func TestRunAdmitsStartURLWhoseHostContainsKeyword(t *testing.T) {
 	for _, target := range []string{
 		"https://www.dropzone.example.com/",
@@ -33,15 +35,15 @@ func TestRunAdmitsStartURLWhoseHostContainsKeyword(t *testing.T) {
 		cancel()
 		_ = c.Run(ctx)
 
-		if n := sink.count("被跳过"); n != 0 {
-			t.Errorf("%s: 起始地址被当成越界/破坏性跳过了: %v", target, sink.lines)
+		if n := sink.count("skipped"); n != 0 {
+			t.Errorf("%s: the start URL was skipped as out of scope / destructive: %v", target, sink.lines)
 		}
 		if !c.seenURL[normalizeURL(target)] {
-			t.Errorf("%s: 起始地址没有进入抓取队列", target)
+			t.Errorf("%s: the start URL did not enter the crawl queue", target)
 		}
 	}
 
-	// 对照: 路径上真有破坏性关键字的起始地址照旧被跳过。
+	// control: a start URL that really does carry a destructive keyword in its path is still skipped.
 	for _, target := range []string{
 		"https://www.dropzone.example.com/logout",
 		"https://www.dropzone.example.com/account/delete",
@@ -58,17 +60,18 @@ func TestRunAdmitsStartURLWhoseHostContainsKeyword(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		_ = c.Run(ctx)
-		if sink.count("被跳过") != 1 || c.seenURL[normalizeURL(target)] {
-			t.Errorf("%s: 路径上有破坏性关键字, 必须被跳过: %v", target, sink.lines)
+		if sink.count("skipped") != 1 || c.seenURL[normalizeURL(target)] {
+			t.Errorf("%s: it carries a destructive keyword in its path and must be skipped: %v", target, sink.lines)
 		}
 	}
 }
 
-// 抓取链路上所有的破坏性闸门, 对这类主机同样只看路径和查询串。
+// Every destructive gate along the crawl path looks only at the path and the query string for a
+// host like this too.
 func TestCrawlerGatesIgnoreKeywordInHost(t *testing.T) {
 	c := c2NewCrawler(t, "https://www.dropzone.example.com/")
 
-	// 种子准入
+	// seed admission
 	got := c.admitSeeds([]string{
 		"https://www.dropzone.example.com/home",
 		"https://www.dropzone.example.com/logout",
@@ -79,7 +82,7 @@ func TestCrawlerGatesIgnoreKeywordInHost(t *testing.T) {
 		t.Errorf("admitSeeds = %v", got)
 	}
 
-	// 链接过滤
+	// link filtering
 	next := c.collect([]string{
 		"https://www.dropzone.example.com/about",
 		"https://www.dropzone.example.com/account/delete",
@@ -89,18 +92,18 @@ func TestCrawlerGatesIgnoreKeywordInHost(t *testing.T) {
 		t.Errorf("collect = %v", next)
 	}
 
-	// 注入点登记
+	// injection point registration
 	c.pointsFromURL("https://www.dropzone.example.com/find?q=1")
 	if len(c.Points()) == 0 {
-		t.Error("dropzone.example.com 上的带参数地址应当登记注入点")
+		t.Error("a URL with parameters on dropzone.example.com should register an injection point")
 	}
 	before := len(c.Points())
 	c.pointsFromURL("https://www.dropzone.example.com/find2?action=drop")
 	if len(c.Points()) != before {
-		t.Error("查询串里有 drop 的地址不该登记注入点")
+		t.Error("a URL with drop in its query string should not register an injection point")
 	}
 
-	// 归档吸收
+	// archive absorption
 	_, st := c.AbsorbPassive([]string{
 		"https://www.dropzone.example.com/a?x=1",
 		"https://www.dropzone.example.com/b?x=1",
@@ -108,9 +111,9 @@ func TestCrawlerGatesIgnoreKeywordInHost(t *testing.T) {
 		fmt.Sprintf("https://www.dropzone.example.com/%s", "logout"),
 	})
 	if st.Dangerous != 2 {
-		t.Errorf("归档里只有 /delete 和 /logout 两条是破坏性的, 实际 %d 条", st.Dangerous)
+		t.Errorf("only the two entries /delete and /logout in the archive are destructive, got %d", st.Dangerous)
 	}
 	if st.Distinct != 2 {
-		t.Errorf("其余两条应当各成一个端点, 实际 %d", st.Distinct)
+		t.Errorf("the other two should each become an endpoint, got %d", st.Distinct)
 	}
 }

@@ -14,39 +14,49 @@ import (
 	"github.com/r1s1226/rscan/internal/report"
 )
 
-// 这一层只做"看见"和"说出来", 不参与任何放行或截断的决定:
-// 读的都是各闸门本来就在记的计数, 不改变哪些地址被抓、哪些请求被发。
+// This layer only "sees" and "says", it takes part in no decision to let something through or to
+// truncate: everything it reads is a counter the gates were already keeping, and it changes
+// neither which URLs get fetched nor which requests get sent.
 
-// maxHostCapsKept 是留档里最多记几个"少抓得最多"的主机。
+// maxHostCapsKept is how many of the hosts that "lost the most pages" the record keeps at most.
 const maxHostCapsKept = 8
 
-// maxHostsDroppedKept 是留档里最多记几个"因主机数上限整个没扫"的主机名。
-// 通配符展开动辄几百个主机, 留一百个足够使用者看出丢的是哪一类; 真实总数另有计数。
+// maxHostsDroppedKept is how many names of hosts that "went entirely unscanned because of the
+// host-count cap" the record keeps at most.
+// A wildcard expansion easily reaches several hundred hosts, and keeping a hundred is enough for
+// the user to see which kind was lost; the real total is counted separately.
 const maxHostsDroppedKept = 100
 
-// 上限撞顶的种类, 传给 CapNotifier。界面按种类自己拼提示 (带上对应的参数名和当前值),
-// 引擎这边只负责说"哪一道撞顶了"。
+// The kinds of cap that can be reached, passed to CapNotifier. The UI builds the hint per kind
+// itself (with the matching option name and current value), and the engine side is only in charge
+// of saying "which gate was reached".
 const (
-	CapPages  = "pages"  // 全局页数上限
-	CapHost   = "host"   // 单主机页数上限
-	CapBudget = "budget" // 请求预算
+	CapPages  = "pages"  // the global page cap
+	CapHost   = "host"   // the single-host page cap
+	CapBudget = "budget" // the request budget
 )
 
-// CapNotifier 是 Sink 可以选择实现的扩展: 某道上限第一次撞顶时收到一次通知。
+// CapNotifier is an extension a Sink may choose to implement: it receives one notification the
+// first time a given cap is reached.
 //
-// 做成可选接口而不是给 Sink 加方法, 是为了不动命令行和测试里现成的那些实现 ——
-// 不关心的 Sink 什么都不用改, 照样能从日志里看到同样的提示。
+// It is an optional interface rather than a method added to Sink so that the implementations
+// already present in the command line and in the tests are left untouched -- a Sink that does not
+// care changes nothing and still sees the same hints in the log.
 type CapNotifier interface {
 	CapHit(kind string)
 }
 
-// collectCoverage 把各道上限的截断情况汇成一份留档, 一道都没卡住时返回 nil。
+// collectCoverage gathers how each cap truncated the scan into one record, and returns nil when
+// not a single one got in the way.
 //
-// 返回 nil 是为了让命令行的 JSON 报告在没被截断时跟以前一字不差。
-// 网页版需要分辨"确实没被截断"和"老记录", 由它自己在收尾时补一个全零的 (见 web.Scan.finish)。
+// Returning nil is what keeps the command line's JSON report word for word identical to before
+// when nothing was truncated.
+// The web version needs to tell "genuinely not truncated" apart from "an old record", and it adds
+// an all-zero one itself when it wraps up (see web.Scan.finish).
 //
-// hostsDropped 是因主机数上限整个没扫的主机数, droppedNames 是其中的主机名 (可为 nil),
-// 留档里最多留 maxHostsDroppedKept 个, 总数以 hostsDropped 为准。
+// hostsDropped is the number of hosts that went entirely unscanned because of the host-count cap,
+// droppedNames are their host names (may be nil); the record keeps at most maxHostsDroppedKept of
+// them, and hostsDropped is the authority on the total.
 func collectCoverage(cfg *config.Config, cw *crawler.Crawler, cli *httpx.Client, hostsDropped int, droppedNames []string) *report.Coverage {
 	byPages, byDepth := cw.Capped()
 	hostDropped, hostCaps := cw.HostCapped()
@@ -71,8 +81,9 @@ func collectCoverage(cfg *config.Config, cw *crawler.Crawler, cli *httpx.Client,
 		RouteCollapsed:   cw.RouteCollapsed(),
 		BudgetExhausted:  cfg.MaxRequests > 0 && cli.Remaining() <= 0,
 	}
-	// 可调上限撞顶的分账: 只在已有的计数撞顶时才会非 nil, 而且不参与 Any(),
-	// 所以没撞顶的扫描, JSON 报告里仍然没有 coverage、一字不差。
+	// The breakdown of the adjustable caps that were reached: it is non-nil only when an existing
+	// counter reached its cap, and it does not take part in Any(), so a scan that reached no cap
+	// still has no coverage in its JSON report, word for word as before.
 	cov.CapAdvice = cw.CapAdvice()
 	if n := min(len(droppedNames), maxHostsDroppedKept); n > 0 {
 		cov.HostsDroppedNames = append([]string(nil), droppedNames[:n]...)
@@ -83,20 +94,27 @@ func collectCoverage(cfg *config.Config, cw *crawler.Crawler, cli *httpx.Client,
 		}
 		cov.HostCaps = append(cov.HostCaps, report.HostCap{Host: h.Host, Dropped: h.Dropped})
 	}
-	// 只有真的被截断了才写留档。有意折叠的计数 (分面导航、取值路由) 只在同时有截断时随之带上:
-	// 单独存在时不写, 命令行的 JSON 报告在没被截断时要跟以前一字不差 (读它的脚本会拿
-	// "有没有 coverage 这一项"当截断的标志)。折叠本身照样在日志里交代 (reportFolds)。
+	// Only write the record when something really was truncated. Counts of deliberate folds (facet
+	// navigation, value routing) are carried along only when there is a truncation at the same time:
+	// on their own they are not written, because the command line's JSON report must stay word for
+	// word identical to before when nothing was truncated (a script reading it treats "whether there
+	// is a coverage item" as the flag that truncation happened). The folds themselves are still
+	// accounted for in the log (reportFolds).
 	if !cov.Any() {
 		return nil
 	}
 	return cov
 }
 
-// withQueryProbeOff 把"哪些主机的 DOM 查询串探测因持续被拦而停掉了"并进覆盖留档。
+// withQueryProbeOff merges "which hosts had their DOM query string probe switched off for being
+// blocked continuously" into the coverage record.
 //
-// 这是真实的覆盖缺口 (这些主机上"往查询串放污点让页面脚本读取"这一轮没做完), 所以算截断:
-// cov 为 nil 时新建一份只含这一项的留档。名单已由 scanner 排序并封顶, total 是总数。
-// 没有停用任何主机时原样返回 cov, 命令行 JSON 与加这一项之前一字不差。
+// This is a real coverage gap (on those hosts the round that "puts a taint on the query string for
+// the page scripts to read" was left unfinished), so it counts as truncation: when cov is nil, a
+// new record holding only this item is created. The list has already been sorted and capped by the
+// scanner, and total is the total count.
+// When no host was disabled it returns cov unchanged, so the command line JSON is word for word
+// identical to before this item was added.
 func withQueryProbeOff(cov *report.Coverage, names []string, total int) *report.Coverage {
 	if total <= 0 && len(names) == 0 {
 		return cov
@@ -109,18 +127,24 @@ func withQueryProbeOff(cov *report.Coverage, names []string, total int) *report.
 	return cov
 }
 
-// queryProbeReporter 是扫描器里"哪些主机的 DOM 查询串轮被省掉了"的只读视图 (便于测试替身)。
+// queryProbeReporter is the read-only view of "which hosts had their DOM query string round
+// skipped" inside the scanner (so a test double is easy).
 type queryProbeReporter interface {
 	QueryProbeOffHosts() (names []string, total int)
 }
 
-// queryProbeCoverage 只在 DOM 阶段确实跑过 (domRan) 时才把查询串探测被停掉的主机并进留档。
+// queryProbeCoverage merges the hosts whose query string probe was switched off into the record
+// only when the DOM stage really did run (domRan).
 //
-// 实测教训: 第一版无条件并入。--no-dom、浏览器起不来、扫描在 DOM 阶段之前被中断, 或者只是抓取阶段
-// 的 429/403 把计数推到了阈值, 这些情形下并没有什么 DOM 查询串探测被"停掉", 留档却会凭空多出一个
-// coverage 键 (命令行 JSON 里它的出现意味着"被截断"), 还附带"片段探测照常进行"的保证。
-// 现在 DOM 阶段没跑就原样返回 cov (nil 仍是 nil), 与加这一项之前一字不差;
-// 跑过时也只报"这一轮确实因停用而被省掉"的主机 (见 scanner.QueryProbeOffHosts)。
+// A lesson from real runs: the first version merged them unconditionally. With --no-dom, with a
+// browser that will not start, with a scan interrupted before the DOM stage, or simply with the
+// crawl stage's 429/403 pushing the counter to the threshold, no DOM query string probe was
+// "switched off" at all, yet the record would grow an extra coverage key out of nowhere (its
+// presence in the command line JSON means "truncated"), carrying along the assurance that
+// "fragment probing continues as usual".
+// Now, when the DOM stage did not run it returns cov unchanged (nil stays nil), word for word as
+// before this item was added; and when it did run it reports only the hosts whose round really was
+// skipped because the probe is disabled (see scanner.QueryProbeOffHosts).
 func queryProbeCoverage(cov *report.Coverage, domRan bool, r queryProbeReporter) *report.Coverage {
 	if !domRan || r == nil {
 		return cov
@@ -129,23 +153,30 @@ func queryProbeCoverage(cov *report.Coverage, domRan bool, r queryProbeReporter)
 	return withQueryProbeOff(cov, names, total)
 }
 
-// failureShareForDiagnostics 是"抓取失败占比"的触发线: 失败次数达到尝试次数的 10% 时,
-// 抓取健康度值得写进命令行 JSON (退化的扫描); 低于它的偶发失败不写。
-const failureShareForDiagnostics = 10 // 百分比
+// failureShareForDiagnostics is the trigger line for the "share of fetch failures": when the
+// failure count reaches 10% of the attempt count, the crawl health is worth writing into the
+// command line JSON (a degenerate scan); occasional failures below it are not written.
+const failureShareForDiagnostics = 10 // percentage
 
-// collectDiagnostics 取抓取账目。账目全是计数和有界的名单, 读它不发请求、不改变任何结果。
+// collectDiagnostics takes the crawl ledger. The ledger is nothing but counts and bounded lists,
+// and reading it sends no request and changes no result.
 //
-// 站外链接里与目标同属一个可注册域的主机会单独列成"兄弟主机", 只是提示使用者可以用
-// --scope 把它们纳入, 作用域本身绝不会因此自动放宽。
+// Among the off-site links, hosts that belong to the same registrable domain as the target are
+// listed separately as "sibling hosts", purely as a hint that the user may bring them in with
+// --scope; the scope itself is never widened automatically because of it.
 func collectDiagnostics(cfg *config.Config, cw *crawler.Crawler) *report.Diagnostics {
 	return cw.Diagnostics(siblingPredicate(cfg))
 }
 
-// sharedHostingSuffixes 是"很多互不相干的租户共用的域名后缀": alice.github.io 和 bob.github.io
-// 同属 github.io, 却是两个不同的主人, 不能因此当作"兄弟主机"提示使用者纳入扫描范围
-// (那等于诱导他去扫别人的站点)。RegistrableDomain 只认一小撮两段式后缀, 认不出这些,
-// 所以这里内嵌一份常见的共享托管 / 平台后缀 (公共后缀表里 PRIVATE 部分的常见项)。
-// 列表之外的共享后缀仍可能被当作兄弟——但它只是个提示, 作用域从不因此放宽。
+// sharedHostingSuffixes are the "domain suffixes shared by many unrelated tenants":
+// alice.github.io and bob.github.io both belong to github.io, yet they have two different owners,
+// so that is no reason to treat them as "sibling hosts" and hint to the user that they be brought
+// into the scan scope (that would amount to luring them into scanning somebody else's site).
+// RegistrableDomain only knows a small handful of two-part suffixes and does not recognise these,
+// so a list of the common shared hosting / platform suffixes is embedded here (the common entries
+// of the PRIVATE section of the public suffix list).
+// A shared suffix outside the list may still be taken for a sibling -- but it is only a hint, and
+// the scope is never widened because of it.
 var sharedHostingSuffixes = map[string]bool{
 	"github.io": true, "githubusercontent.com": true, "gitlab.io": true, "bitbucket.io": true,
 	"herokuapp.com": true, "herokudns.com": true, "amazonaws.com": true, "cloudfront.net": true,
@@ -160,9 +191,11 @@ var sharedHostingSuffixes = map[string]bool{
 	"myqcloud.com": true, "aliyuncs.com": true, "vercel.dev": true, "deno.dev": true,
 }
 
-// siblingPredicate 返回"这个站外主机是不是目标的兄弟主机"的判断: 与某个目标同属一个可注册域。
-// IP 地址没有可注册域 (RegistrableDomain 会把 10.1.0.5 和 192.168.0.5 都归成 0.5), 不参与;
-// 共享托管后缀 (github.io、herokuapp.com 一类, 见 sharedHostingSuffixes) 下的不同租户互不相干, 也不参与。
+// siblingPredicate returns the test for "is this off-site host a sibling host of the target", that
+// is, does it belong to the same registrable domain as one of the targets. An IP address has no
+// registrable domain (RegistrableDomain reduces both 10.1.0.5 and 192.168.0.5 to 0.5), so it does
+// not take part; and different tenants under a shared hosting suffix (github.io, herokuapp.com and
+// the like, see sharedHostingSuffixes) are unrelated to each other, so they do not take part either.
 func siblingPredicate(cfg *config.Config) func(host string) bool {
 	isIP := func(h string) bool { return net.ParseIP(strings.Trim(h, "[]")) != nil }
 	domains := map[string]bool{}
@@ -178,7 +211,8 @@ func siblingPredicate(cfg *config.Config) func(host string) bool {
 	}
 }
 
-// targetHost 取目标写法里的主机名: 兼容 https://a.b/x、a.b、*.a.b 几种写法。
+// targetHost takes the hostname out of the way a target is written: it accepts https://a.b/x, a.b
+// and *.a.b alike.
 func targetHost(t string) string {
 	t = strings.TrimSpace(t)
 	if i := strings.Index(t, "://"); i >= 0 {
@@ -197,12 +231,17 @@ func targetHost(t string) string {
 	return strings.ToLower(t)
 }
 
-// degenerateScan 判断这是不是退化的扫描: 只抓到不超过 1 页、抓取失败占尝试次数的一成以上,
-// 或抓取到的响应里一个正常页面都没有 (全是跳到站外的 3xx 存根 / 被拦 / 失败, 见 Diagnostics.NoUsablePage)。
-// 退化的扫描最容易被读成"站点干净", 所以命令行 JSON 在这时才附带账目 (正常的多页扫描不带)。
+// degenerateScan decides whether this is a degenerate scan: no more than 1 page was fetched, fetch
+// failures are a tenth or more of the attempts, or not one normal page is among the responses that
+// were fetched (all of them 3xx stubs redirecting off-site / blocked / failed, see
+// Diagnostics.NoUsablePage).
+// A degenerate scan is the easiest to read as "this site is clean", which is why the command line
+// JSON attaches the ledger only then (a normal multi-page scan does not carry it).
 //
-// 第三种不看页数: 入口带查询串 302 到单点登录、或一批页面全是跳去同一个站外的存根时,
-// 页数和端点数都不为零, 只数它们会漏掉 (复审实测)。账目附带之后 report.Trustworthy / Warning 据此判断。
+// The third case ignores the page count: when an entry with a query string 302s to single sign-on,
+// or when a batch of pages are all stubs redirecting to the same off-site host, neither the page
+// count nor the endpoint count is zero, so counting only those would miss it (measured during
+// review). Once the ledger is attached, report.Trustworthy / Warning judge by it.
 func degenerateScan(d *report.Diagnostics, pages int) bool {
 	if pages <= 1 || d.NoUsablePage() {
 		return true
@@ -211,7 +250,7 @@ func degenerateScan(d *report.Diagnostics, pages int) bool {
 	return f != nil && f.Attempts > 0 && f.Failures*100 >= f.Attempts*failureShareForDiagnostics
 }
 
-// diagnosticsWanted: 报告 (命令行 JSON) 里要不要带账目。
+// diagnosticsWanted: whether the report (the command line JSON) should carry the ledger.
 func diagnosticsWanted(d *report.Diagnostics, pages int, verbose bool) bool {
 	if d == nil {
 		return false
@@ -219,8 +258,10 @@ func diagnosticsWanted(d *report.Diagnostics, pages int, verbose bool) bool {
 	return verbose || degenerateScan(d, pages)
 }
 
-// wellKnownDropped 是 robots.txt / sitemap 因采纳上限没采纳的入口数。
-// 目标源的候选没选上的、候选池撑满后丢掉的, 加上已发现主机那边没选上的; 都是上界。
+// wellKnownDropped is the number of robots.txt / sitemap entries that were not adopted because of
+// the adoption cap.
+// The candidates of the target source that were not picked, those dropped once the candidate pool
+// was full, plus those not picked on the discovered-host side; all of them are upper bounds.
 func wellKnownDropped(wk crawler.WellKnownStats) int {
 	n := wk.PoolDropped
 	if wk.Candidates > wk.Adopted {
@@ -232,20 +273,26 @@ func wellKnownDropped(wk crawler.WellKnownStats) int {
 	return n
 }
 
-// watchInterval 是盯上限的轮询间隔。计数都是内存里的整数, 读一次几乎没有成本。
-// 是变量而不是常量, 只为让测试不必真等两秒。
+// watchInterval is the polling interval for watching the caps. The counters are all integers in
+// memory, so one read costs almost nothing.
+// It is a variable rather than a constant purely so the tests do not have to really wait two seconds.
 var watchInterval = 2 * time.Second
 
-// watchCaps 在扫描进行中盯着各道上限, 第一次撞顶时立刻说一句。
+// watchCaps watches each cap while the scan is running, and says a word the moment one is reached
+// for the first time.
 //
-// 结尾的汇总只在扫描结束时才出现, 而一次大扫描要跑几个小时 —— 页数或预算
-// 早在开头就卡死了, 使用者却要等到最后才知道这几个小时是在白扫。
-// 每种情况只说一次, 不刷屏; 说的内容和结尾汇总一致, 只是提前。
+// The closing summary appears only when the scan ends, and one big scan runs for hours -- the page
+// count or the budget was already stuck right at the start, yet the user only finds out at the very
+// end that those hours were scanned for nothing.
+// Each case is said once only, with no flooding; what is said matches the closing summary, it just
+// comes earlier.
 //
-// crawlDone 关闭表示抓取已经结束。那之后页数和单主机上限的事已经由结尾汇总说清楚了,
-// 再说一遍 (而且是"之后发现的新地址不再抓取"这种已经不成立的话) 只会误导人;
-// 只有预算耗尽还要继续盯, 因为侦察和 DOM 检测是在抓取之后才把预算吃光的。
-// 传 nil 表示抓取没有"结束"这回事 (测试里用)。
+// A closed crawlDone means the crawl has already ended. After that, the page count and the
+// single-host cap have already been explained by the closing summary, and saying it a second time
+// (saying something like "newly discovered URLs will no longer be fetched", which no longer holds)
+// only misleads; only the budget running out still needs watching, because reconnaissance and DOM
+// detection are what eat the budget up after the crawl.
+// Passing nil means there is no such thing as the crawl "ending" (used in the tests).
 func watchCaps(ctx context.Context, done <-chan struct{}, crawlDone <-chan struct{},
 	cfg *config.Config, cw *crawler.Crawler, cli *httpx.Client, sink Sink) {
 
@@ -277,26 +324,26 @@ func watchCaps(ctx context.Context, done <-chan struct{}, crawlDone <-chan struc
 		if !saidPages {
 			if byPages, _ := cw.Capped(); byPages > 0 {
 				saidPages = true
-				logf("提示: 已达到页数上限 (最多页数 / --max-pages %d), 之后发现的新地址不再抓取。", cfg.MaxPages)
-				logf("      它们 URL 上的参数仍会检测, 但页面里的链接、表单、脚本不会再展开。")
-				logf("      想扫全: 停止后调大「最多页数」重新扫描。")
+				logf("Hint: the page cap was reached (Max pages / --max-pages %d), newly discovered URLs will no longer be fetched.", cfg.MaxPages)
+				logf("      the parameters on their URLs are still tested, but the links, forms and scripts inside those pages are no longer expanded.")
+				logf("      want full coverage: stop, raise \"Max pages\" and rescan.")
 				notify(CapPages)
 			}
 		}
 		if !saidHost {
 			if dropped, hosts := cw.HostCapped(); dropped > 0 {
 				saidHost = true
-				logf("提示: 有主机已达单主机页数上限 (每主机页数 / --pages-per-host %d), 例如 %s, 这些主机上更多页面不再抓取。",
+				logf("Hint: a host has reached the single-host page cap (Pages per host / --pages-per-host %d), e.g. %s, further pages on those hosts will no longer be fetched.",
 					cw.MaxPagesPerHost, hosts[0].Host)
-				logf("      调大「最多页数」对这一道没有作用, 要调「每主机页数」。")
+				logf("      raising \"Max pages\" has no effect on this gate, you have to raise \"Pages per host\".")
 				notify(CapHost)
 			}
 		}
 		if !saidBudget && cfg.MaxRequests > 0 && cli.Remaining() <= 0 {
 			saidBudget = true
-			logf("警告: 请求预算 (请求预算 / --max-requests %d) 已用尽, 之后的注入点侦察发不出请求。", cfg.MaxRequests)
-			logf("      进度里显示的「无回显」不代表没有反射 —— 那部分根本没有扫过。")
-			logf("      想扫全: 停止后调大「请求预算」重新扫描。")
+			logf("Warning: the request budget (Request budget / --max-requests %d) is exhausted, the injection point reconnaissance after this cannot send any request.", cfg.MaxRequests)
+			logf("      the \"no reflection\" shown in the progress log does not mean nothing reflects -- that part was never scanned at all.")
+			logf("      want full coverage: stop, raise \"Request budget\" and rescan.")
 			notify(CapBudget)
 		}
 		if saidPages && saidHost && saidBudget {
@@ -305,7 +352,7 @@ func watchCaps(ctx context.Context, done <-chan struct{}, crawlDone <-chan struc
 	}
 }
 
-// hostCapNames 把少抓得最多的几个主机拼成一句, 最多列三个。
+// hostCapNames joins the few hosts that lost the most pages into one phrase, listing at most three.
 func hostCapNames(hosts []crawler.HostCap) string {
 	var parts []string
 	for i, h := range hosts {
@@ -314,9 +361,9 @@ func hostCapNames(hosts []crawler.HostCap) string {
 		}
 		parts = append(parts, h.Host)
 	}
-	out := strings.Join(parts, "、")
+	out := strings.Join(parts, ", ")
 	if len(hosts) > 3 {
-		out += fmt.Sprintf(" 等共 %d 个主机", len(hosts))
+		out += fmt.Sprintf(" and %d hosts in total", len(hosts))
 	}
 	return out
 }

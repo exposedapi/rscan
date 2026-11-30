@@ -11,21 +11,21 @@ import (
 
 func TestIsBackgroundMarker(t *testing.T) {
 	if isBackground(context.Background()) {
-		t.Fatal("普通 context 不该带后台标记")
+		t.Fatal("a plain context should not carry the background mark")
 	}
 	ctx := WithBackground(context.Background())
 	if !isBackground(ctx) {
-		t.Fatal("WithBackground 之后应当带标记")
+		t.Fatal("after WithBackground it should carry the mark")
 	}
-	// 派生的 context 继承标记 (载荷确认走的就是同一个 ctx)
+	// a derived context inherits the mark (payload confirmation goes through the very same ctx)
 	child, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 	if !isBackground(child) {
-		t.Fatal("子 context 应当继承后台标记")
+		t.Fatal("a child context should inherit the background mark")
 	}
 }
 
-// 零值不限制: 随便占多少条都立刻成功。
+// The zero value imposes no limit: however many lanes are taken, each one succeeds immediately.
 func TestLaneGateZeroValueIsUnlimited(t *testing.T) {
 	var g laneGate
 	var rels []func()
@@ -43,11 +43,12 @@ func TestLaneGateZeroValueIsUnlimited(t *testing.T) {
 		r()
 	}
 	if g.running() != 0 {
-		t.Fatalf("释放后 running=%d", g.running())
+		t.Fatalf("running=%d after release", g.running())
 	}
 }
 
-// 车道满了就等, 有人释放立刻放行下一个 (不靠轮询: 这里的等待者只在通道上睡)。
+// When the lanes are full it waits, and as soon as someone releases one the next is let through
+// (no polling: the waiter here only sleeps on the channel).
 func TestLaneGateBlocksUntilRelease(t *testing.T) {
 	var g laneGate
 	g.setLimit(2)
@@ -65,7 +66,7 @@ func TestLaneGateBlocksUntilRelease(t *testing.T) {
 	}()
 	select {
 	case <-got:
-		t.Fatal("车道已满, 第三个不该放行")
+		t.Fatal("the lanes are full, the third should not be let through")
 	case <-time.After(80 * time.Millisecond):
 	}
 	r1()
@@ -73,10 +74,10 @@ func TestLaneGateBlocksUntilRelease(t *testing.T) {
 	case rel := <-got:
 		rel()
 	case <-time.After(3 * time.Second):
-		t.Fatal("释放之后等待者没被唤醒")
+		t.Fatal("the waiter was not woken after the release")
 	}
 	r2()
-	// 重复调用释放函数不能把计数减成负数
+	// calling the release function twice must not drive the count negative
 	r2()
 	if g.running() != 0 {
 		t.Fatalf("running=%d", g.running())
@@ -100,17 +101,17 @@ func TestLaneGateContextCancelWhileWaiting(t *testing.T) {
 	select {
 	case err := <-errc:
 		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("应当返回取消错误: %v", err)
+			t.Fatalf("should return the cancellation error: %v", err)
 		}
 	case <-time.After(3 * time.Second):
-		t.Fatal("取消后等待者没有退出")
+		t.Fatal("the waiter did not exit after the cancellation")
 	}
 	if g.running() != 1 {
-		t.Fatalf("取消的等待者不该占车道: running=%d", g.running())
+		t.Fatalf("a cancelled waiter should not hold a lane: running=%d", g.running())
 	}
 }
 
-// 抓取结束时放开上限 (setLimit(0)): 正在排队的全部立刻放行。
+// When the crawl ends the cap is lifted (setLimit(0)): everyone queued is let through at once.
 func TestLaneGateLiftingLimitWakesEveryone(t *testing.T) {
 	var g laneGate
 	g.setLimit(1)
@@ -134,7 +135,7 @@ func TestLaneGateLiftingLimitWakesEveryone(t *testing.T) {
 	}
 	time.Sleep(50 * time.Millisecond)
 	if passed.Load() != 0 {
-		t.Fatalf("上限没放开时不应有人通过: %d", passed.Load())
+		t.Fatalf("nobody should get through while the cap is not lifted: %d", passed.Load())
 	}
 	g.setLimit(0)
 	done := make(chan struct{})
@@ -142,14 +143,15 @@ func TestLaneGateLiftingLimitWakesEveryone(t *testing.T) {
 	select {
 	case <-done:
 	case <-time.After(3 * time.Second):
-		t.Fatal("放开上限后排队者没有全部通过")
+		t.Fatal("not everyone queued got through after the cap was lifted")
 	}
 	if passed.Load() != n {
 		t.Fatalf("passed=%d", passed.Load())
 	}
 }
 
-// 压力: 很多协程反复抢 3 条车道, 同一时刻在车道里的永远不超过 3。
+// Stress: many goroutines grab 3 lanes over and over, and at any one moment never more than 3 are
+// in the lanes.
 func TestLaneGateNeverExceedsLimit(t *testing.T) {
 	var g laneGate
 	const limit = 3
@@ -181,17 +183,18 @@ func TestLaneGateNeverExceedsLimit(t *testing.T) {
 	}
 	wg.Wait()
 	if peak.Load() > limit {
-		t.Fatalf("峰值 %d 超过车道数 %d", peak.Load(), limit)
+		t.Fatalf("peak %d exceeds the lane count %d", peak.Load(), limit)
 	}
 	if g.running() != 0 {
 		t.Fatalf("running=%d", g.running())
 	}
 }
 
-// Browser.visit 的闸门顺序: 后台访问在车道满时卡在车道上 (没碰到标签页池), 普通访问不受影响。
+// Browser.visit's gate order: when the lanes are full a background page load is stuck on the lane
+// (it never touches the tab pool), and a plain page load is unaffected.
 func TestBrowserVisitBackgroundWaitsForLaneAndPlainDoesNot(t *testing.T) {
 	p, _ := newTestPool(t, 1000)
-	p.close() // 关掉之后 newTab 立刻返回 errBrowserClosed, 测的只是 visit 前面的闸门
+	p.close() // once closed newTab returns errBrowserClosed at once, so what is tested is only the gate ahead of visit
 	b := &Browser{sem: make(chan struct{}, 2), pool: p}
 	b.SetBackgroundLanes(1)
 	hold, err := b.lanes.acquire(context.Background())
@@ -199,12 +202,12 @@ func TestBrowserVisitBackgroundWaitsForLaneAndPlainDoesNot(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 普通访问: 直接走到 newTab 才失败, 不受车道影响。
+	// A plain page load: it only fails once it reaches newTab, and is unaffected by the lanes.
 	if _, err := b.Visit(context.Background(), "http://x.test/", ""); !errors.Is(err, errBrowserClosed) {
-		t.Fatalf("普通访问应当不被车道拦住: %v", err)
+		t.Fatalf("a plain page load should not be held up by the lanes: %v", err)
 	}
 
-	// 后台访问: 车道被占着就一直等。
+	// A background page load: while the lane is held it waits.
 	errc := make(chan error, 1)
 	go func() {
 		_, err := b.Visit(WithBackground(context.Background()), "http://x.test/", "")
@@ -212,32 +215,33 @@ func TestBrowserVisitBackgroundWaitsForLaneAndPlainDoesNot(t *testing.T) {
 	}()
 	select {
 	case err := <-errc:
-		t.Fatalf("车道被占着, 后台访问不该返回: %v", err)
+		t.Fatalf("the lane is held, the background page load should not return: %v", err)
 	case <-time.After(80 * time.Millisecond):
 	}
 	hold()
 	select {
 	case err := <-errc:
 		if !errors.Is(err, errBrowserClosed) {
-			t.Fatalf("放行后应当走到 newTab: %v", err)
+			t.Fatalf("after being let through it should reach newTab: %v", err)
 		}
 	case <-time.After(3 * time.Second):
-		t.Fatal("车道释放后后台访问没有继续")
+		t.Fatal("the background page load did not continue after the lane was released")
 	}
 	if b.lanes.running() != 0 {
-		t.Fatalf("访问结束后车道应当释放: %d", b.lanes.running())
+		t.Fatalf("the lane should be released once the page load ends: %d", b.lanes.running())
 	}
-	// 车道满时 ctx 超时要能退出
+	// a ctx timeout while the lanes are full must be able to exit
 	hold, _ = b.lanes.acquire(context.Background())
 	defer hold()
 	ctx, cancel := context.WithTimeout(WithBackground(context.Background()), 60*time.Millisecond)
 	defer cancel()
 	if _, err := b.Visit(ctx, "http://x.test/", ""); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("等车道时超时应当返回 ctx 错误: %v", err)
+		t.Fatalf("a timeout while waiting for a lane should return the ctx error: %v", err)
 	}
 }
 
-// 回收出新一代之后 onNewGen 被调用, 且调用时新一代已经是当前代。
+// After recycling produces a new generation onNewGen is called, and by the time it is called the
+// new generation is already the current one.
 func TestGenPoolCallsOnNewGenAfterSwitch(t *testing.T) {
 	p, _ := newTestPool(t, 2)
 	var mu sync.Mutex
@@ -261,16 +265,16 @@ func TestGenPoolCallsOnNewGenAfterSwitch(t *testing.T) {
 	select {
 	case ok := <-curAtCall:
 		if !ok {
-			t.Fatal("onNewGen 调用时新一代应当已经是当前代")
+			t.Fatal("by the time onNewGen is called the new generation should already be the current one")
 		}
 	case <-time.After(3 * time.Second):
-		t.Fatal("没有调用 onNewGen")
+		t.Fatal("onNewGen was not called")
 	}
 	mu.Lock()
 	n := len(seen)
 	mu.Unlock()
 	if n != 1 {
-		t.Fatalf("应当恰好回调一次: %d", n)
+		t.Fatalf("should call back exactly once: %d", n)
 	}
 	if got := len(p.allGens()); got < 1 {
 		t.Fatalf("allGens=%d", got)
@@ -278,23 +282,24 @@ func TestGenPoolCallsOnNewGenAfterSwitch(t *testing.T) {
 	p.close()
 }
 
-// 后台上下文: 浏览器没就绪 (这里是假的一代) 时创建失败, 失败会被记住; 释放之后不允许再建。
+// The background context: creation fails while the browser is not ready (a fake generation here)
+// and the failure is remembered; after release no new one may be created.
 func TestBackgroundContextFailureIsRememberedAndReleaseBlocksNewOnes(t *testing.T) {
 	g := &gen{baseCtx: context.Background()}
 	_, err := g.backgroundContextID()
 	if !IsNoBackgroundContext(err) {
-		t.Fatalf("应当是 errNoBackgroundContext: %v", err)
+		t.Fatalf("should be errNoBackgroundContext: %v", err)
 	}
 	_, err2 := g.backgroundContextID()
 	if err2 == nil || err2.Error() != err.Error() {
-		t.Fatalf("失败应当被记住: %v vs %v", err2, err)
+		t.Fatalf("the failure should be remembered: %v vs %v", err2, err)
 	}
 	g2 := &gen{baseCtx: context.Background()}
-	g2.releaseBackgroundContext() // 没创建过也不 panic
+	g2.releaseBackgroundContext() // does not panic even though none was ever created
 	if _, err := g2.backgroundContextID(); !IsNoBackgroundContext(err) {
-		t.Fatalf("释放之后不允许再创建: %v", err)
+		t.Fatalf("no new one may be created after release: %v", err)
 	}
 	if g2.hasBackgroundContext() {
-		t.Fatal("不应持有上下文")
+		t.Fatal("should not hold a context")
 	}
 }

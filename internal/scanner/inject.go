@@ -12,8 +12,8 @@ import (
 	"github.com/r1s1226/rscan/internal/model"
 )
 
-// inject 把给定值写入注入点, 返回一个可直接发送的新请求。
-// 原请求不会被修改, 因为同一个注入点会被并发地反复测试。
+// inject writes the given value into the injection point and returns a new request that can be sent as is.
+// The original request is never modified, because the same injection point gets tested over and over concurrently.
 func inject(p *model.InjectionPoint, value string) *model.Request {
 	r := p.Base.Clone()
 	if r.Headers == nil {
@@ -42,7 +42,7 @@ func inject(p *model.InjectionPoint, value string) *model.Request {
 	return r
 }
 
-// replaceCookie 替换 Cookie 头中某一项的值, 其余项保持不变。
+// replaceCookie replaces the value of one item in the Cookie header, leaving the other items unchanged.
 func replaceCookie(raw, name, value string) string {
 	parts := strings.Split(raw, ";")
 	found := false
@@ -68,12 +68,13 @@ func replaceCookie(raw, name, value string) string {
 	return strings.Join(out, "; ")
 }
 
-// replaceJSONString 把 JSON 文本中指定键的字符串值换掉。
+// replaceJSONString swaps out the string value of the named key in a JSON text.
 //
-// 这里刻意不做反序列化再序列化: 一旦走 encoding/json 往返,
-// 键的顺序和数字格式都可能变化, 服务端的签名校验会失败,
-// 而且 payload 里的特殊字符会被重新转义, 反而测不出问题。
-// 做法是直接在原文上定位并替换, 尽量少动其它字节。
+// Deserialising and re-serialising is deliberately avoided here: once it goes through an
+// encoding/json round trip, the key order and the number format can both change, the server's
+// signature check then fails, and on top of that the special characters in the payload get escaped
+// again, so the problem cannot be detected at all.
+// The approach is to locate and replace directly in the original text, touching as few of the other bytes as possible.
 func replaceJSONString(body, key, value string) string {
 	needle := "\"" + key + "\""
 	i := strings.Index(body, needle)
@@ -92,12 +93,12 @@ func replaceJSONString(body, key, value string) string {
 		j++
 	}
 	if j >= len(body) || body[j] != '"' {
-		return body // 非字符串值, 不处理
+		return body // not a string value, left alone
 	}
 	start := j
 	j++
 	for j < len(body) {
-		if body[j] == 0x5c { // 反斜杠转义, 跳过下一个字节
+		if body[j] == 0x5c { // a backslash escape, skip the next byte
 			j += 2
 			continue
 		}
@@ -110,11 +111,11 @@ func replaceJSONString(body, key, value string) string {
 	return body[:start] + jsonQuote(value) + body[j:]
 }
 
-// jsonQuote 把字符串编码成 JSON 字符串字面量。
+// jsonQuote encodes a string into a JSON string literal.
 //
-// 必须关掉 encoding/json 默认的 HTML 转义。默认行为会把尖括号和 & 号
-// 写成 u003c 这类 Unicode 转义形式, payload 送到服务端时已经失去攻击性,
-// 真实漏洞会因此被漏掉。
+// encoding/json's default HTML escaping has to be turned off. The default behaviour writes angle
+// brackets and the & sign as Unicode escapes such as u003c, so the payload has already lost its
+// bite by the time it reaches the server, and a real vulnerability gets missed because of it.
 func jsonQuote(s string) string {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
@@ -122,18 +123,19 @@ func jsonQuote(s string) string {
 	if err := enc.Encode(s); err != nil {
 		return `""`
 	}
-	// Encode 会在末尾补一个换行, 去掉它
+	// Encode adds a newline at the end, strip it
 	return strings.TrimRight(buf.String(), "\n")
 }
 
-// replacePathSegment 替换 URL 路径中的某一段。
-// injectPathSegment 把值放进 URL 路径的指定段。
+// replacePathSegment replaces one segment in the URL path.
+// injectPathSegment puts the value into the named segment of the URL path.
 //
-// 不能在原始 URL 上做字符串替换: 段值常常也出现在主机名或查询串里
-// (比如 /api/api?v=api), 替换会打到错的位置。按段下标重建路径才可靠。
+// A string replacement on the original URL will not do: the segment value often also appears in the
+// hostname or in the query string (for example /api/api?v=api), so the replacement would land in the
+// wrong place. Rebuilding the path by segment index is the only reliable way.
 //
-// 重建时自己拼字符串而不是走 url.URL.String(): 后者会把我们已经编码好的
-// %3C 再编一遍变成 %253C, 探针就废了。
+// The rebuild concatenates the string by hand rather than going through url.URL.String(): the latter
+// re-encodes the %3C we have already encoded into %253C, and then the probe is useless.
 func injectPathSegment(rawURL, name, value string) string {
 	u, err := url.Parse(rawURL)
 	if err != nil {
@@ -157,12 +159,13 @@ func injectPathSegment(rawURL, name, value string) string {
 	return out
 }
 
-// escapePathValue 把探针值编成能安全放进一个路径段的形式。
+// escapePathValue encodes the probe value into a form that can safely go inside one path segment.
 //
-// 只编码在路径里有结构含义的那几个: / 会切出新的一段, ? 和 # 会提前结束路径,
-// % 会打乱后续解码, 空格和控制字符不少服务端直接拒收。反斜杠也要编 ——
-// 很多服务端和反向代理会把它规范化成斜杠, 同样会把段切开。
-// 其余特殊字符必须原样送达, 否则就测不出它们在路径上下文里到底活不活。
+// Only the few characters that carry structural meaning in a path are encoded: / cuts out a new
+// segment, ? and # end the path early, % disturbs the decoding that follows, and quite a few servers
+// refuse spaces and control characters outright. The backslash has to be encoded too --
+// many servers and reverse proxies normalise it into a slash, which cuts the segment apart just the same.
+// Every other special character must arrive verbatim, or there is no way to detect whether it really survives in a path context.
 func escapePathValue(v string) string {
 	var b strings.Builder
 	for i := 0; i < len(v); i++ {

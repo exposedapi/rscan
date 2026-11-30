@@ -2,19 +2,21 @@ package scanner
 
 import "strings"
 
-// angleProbe 跟在污点后面一起送出去的无害字符。
+// angleProbe is the harmless characters sent out right behind the taint.
 //
-// 只有三个字符, 不含任何标签名、事件处理器或协议前缀 —— 防护设备不会把它
-// 当成攻击特征, 但足以回答唯一要紧的那个问题: 尖括号到底活不活得下来。
+// Only three characters, with no tag name, event handler or protocol prefix in it -- a WAF
+// will not take it for an attack signature, but it is enough to answer the one question that
+// matters: do angle brackets survive at all.
 //
-// 这和反射型那条线用的是同一套思路 (无害字符探测), 只是 DOM 这边一直漏了。
+// This is the same approach the Reflected line uses (harmless-character probing), it is just
+// that the DOM side had been missing it all along.
 const angleProbe = "<x>"
 
-// htmlSinks 是必须靠尖括号才能利用的接收点。
+// htmlSinks are the sinks that can only be exploited with angle brackets.
 //
-// 只有这些才受尖括号存活的约束。eval、setTimeout 这类收的是 JS 代码,
-// 靠的是闭合引号; location.href 这类收的是地址, 靠的是伪协议 ——
-// 拿尖括号去卡它们会把真漏洞误杀掉。
+// Only these are bound by angle-bracket survival. eval, setTimeout and the like take JS code,
+// and rely on closing a quote; location.href and the like take a URL, and rely on a
+// pseudo-protocol -- gating those on angle brackets would kill off real vulnerabilities.
 var htmlSinks = map[string]bool{
 	"innerHTML": true, "outerHTML": true, "insertAdjacentHTML": true,
 	"document.write": true, "document.writeln": true,
@@ -26,31 +28,37 @@ var htmlSinks = map[string]bool{
 	"jQuery.wrap": true, "jQuery.parseHTML": true,
 }
 
-// angleSurvived 判断污点后面那个左尖括号有没有原样到达接收点。
+// angleSurvived decides whether the opening angle bracket behind the taint reached the sink
+// verbatim.
 //
-// 判据是"紧跟在污点后面"而不是"取值里含有尖括号": 接收 innerHTML 的那段
-// HTML 本身就满是尖括号, 只看有没有会永远为真。
+// The criterion is "immediately after the taint" and not "the value contains angle brackets":
+// the stretch of HTML that innerHTML receives is itself full of angle brackets, so merely
+// looking at whether any are present would always be true.
 //
-// 这条判据针对的是一类实测过的误报: 应用把搜索词渲染进页面 (数据流确实成立),
-// 但渲染前把标签整段剥掉了。实测 rossmann.de 送 rsA<rsB>rsC 进去,
-// 八处落点出来全是 rsArsC —— 尖括号连同中间内容一起没了, 根本打不通。
+// This criterion targets a class of false positive measured in the field: the application
+// renders the search term into the page (the data flow really does hold), but strips the whole
+// tag out before rendering. Measured on rossmann.de, sending rsA<rsB>rsC in, all eight
+// reflection sites came back as rsArsC -- the angle brackets went away together with the
+// content between them, and it does not go through at all.
 func angleSurvived(sinkValue, taint string) bool {
 	if taint == "" {
-		return true // 没有污点可比对时不做判断, 交给后面的确认环节
+		return true // with no taint to compare against, make no judgement; leave it to the confirmation step later
 	}
 	i := strings.Index(sinkValue, taint)
 	if i < 0 {
 		return true
 	}
-	// 要认出"这是我们送进去的那个尖括号", 所以连同后面那个标记一起比对。
-	// 只看紧跟的第一个字符是不是尖括号是不够的 —— 页面自己的标签也可能
-	// 正好跟在后面 (比如 <b>污点</b> 里紧跟的就是 </b>), 那样会把被剥干净的
-	// 情况误判成存活。单测里有这一条。
+	// To recognise "this is the angle bracket we sent in", compare it together with the marker
+	// that follows. Looking only at whether the character immediately following is an angle
+	// bracket is not enough -- the page's own tag may happen to follow right there (inside
+	// <b>taint</b>, for instance, what follows immediately is </b>), and that would mistake a
+	// cleanly stripped case for survival. There is a unit test for this.
 	//
-	// 只比到左尖括号加标记为止, 不要求闭合的右尖括号: 有些应用只吃右尖括号,
-	// 那种情况下左边这半截仍然可能有利用价值。
+	// Compare only as far as the opening angle bracket plus the marker, and do not require the
+	// closing angle bracket: some applications eat only the closing angle bracket, and in that
+	// case this left-hand half may still be of use for exploitation.
 	return strings.HasPrefix(sinkValue[i+len(taint):], angleProbe[:2])
 }
 
-// needsAngle 判断这个接收点是不是非尖括号不可。
+// needsAngle decides whether this sink absolutely requires angle brackets.
 func needsAngle(sink string) bool { return htmlSinks[sink] }

@@ -11,12 +11,15 @@ import (
 	"time"
 )
 
-// 全部取页都失败时必须报错, 绝不能安静地返回空。
+// When every page fetch fails it must report an error; it must never quietly return empty.
 //
-// 这是这个代码库反复踩到的同一类坑: 空结果和"目标确实没有东西"长得一样。
-// 被限流时二十四页全军覆没, 如果只返回空切片, 上层会把它当成"归档里没有记录",
-// 扫描照常跑完并给出"未发现漏洞" —— 一个没有任何迹象提示它不可信的假结论。
-// 实测见过: 取页并发调到八之后 Wayback 整源归零, 而报告看不出任何异常。
+// This is the same class of trap this codebase has walked into again and again: an empty result
+// looks the same as "the target really has nothing". When rate limited, all twenty-four pages are
+// wiped out, and if only an empty slice were returned the layer above would take it as "the
+// archive has no record", the scan would run to completion as usual and give "no vulnerabilities
+// found" -- a false conclusion with not a single sign suggesting it cannot be trusted. It has been
+// seen measured: after the page-fetch concurrency was turned up to eight, the whole Wayback source
+// went to zero, and nothing in the report looked out of the ordinary.
 func TestSampledReportsFailureWhenEveryPageFails(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)
@@ -30,23 +33,24 @@ func TestSampledReportsFailureWhenEveryPageFails(t *testing.T) {
 
 	out, err := waybackSampled(context.Background(), srv.Client(), "*.a.com/*", 500)
 	if err == nil {
-		t.Fatal("每一页都失败时必须报错, 不能安静地返回空")
+		t.Fatal("when every page fails it must report an error, it must not quietly return empty")
 	}
 	if len(out) != 0 {
-		t.Errorf("失败时不该返回数据, 实际 %d 条", len(out))
+		t.Errorf("no data should be returned on failure, got %d", len(out))
 	}
-	if !strings.Contains(err.Error(), "全部失败") {
-		t.Errorf("报错信息要说清是取页全败, 实际: %v", err)
+	if !strings.Contains(err.Error(), "all failed") {
+		t.Errorf("the error message must make clear that the page fetches all failed, got: %v", err)
 	}
 }
 
-// 只挂掉一部分页时不该放弃已经拿到的数据。
+// When only some of the pages go down, the data already obtained must not be given up.
 //
-// 归档服务偶发超时太常见了, 为一两页丢掉其余二十几页的成果是明显的负优化。
+// Occasional timeouts from the archive service are far too common; dropping the results of the
+// other twenty-odd pages for the sake of one or two is a plain pessimisation.
 func TestSampledKeepsPartialResults(t *testing.T) {
 	var n int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// 每隔一个请求失败一次
+		// Fail every other request
 		if atomic.AddInt32(&n, 1)%2 == 0 {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
@@ -56,28 +60,29 @@ func TestSampledKeepsPartialResults(t *testing.T) {
 	defer srv.Close()
 
 	restoreDelays, restoreBase := retryDelays, cdxBaseOverride
-	retryDelays = nil // 不重试, 让一半干脆地失败
+	retryDelays = nil // no retries, let half of them fail outright
 	cdxBaseOverride = srv.URL
 	defer func() { retryDelays, cdxBaseOverride = restoreDelays, restoreBase }()
 
 	out, err := waybackSampled(context.Background(), srv.Client(), "*.a.com/*", 500)
 	if err != nil {
-		t.Fatalf("部分页成功时不该整体失败: %v", err)
+		t.Fatalf("it should not fail as a whole when some of the pages succeed: %v", err)
 	}
 	if len(out) == 0 {
-		t.Fatal("应当保留成功那些页的结果")
+		t.Fatal("the results of the pages that succeeded should be kept")
 	}
 }
 
-// 行数上限要按页摊开, 不能被前几页吃光。
+// The row cap has to be spread out across the pages; it must not be eaten up by the first few.
 //
-// 吃光的后果是后面那些页白抽 —— 抽样又退回只看键空间的前半段,
-// 而那正是这次改动要解决的问题。
+// The consequence of it being eaten up is that the pages after that are sampled for nothing -- the
+// sampling falls back to looking only at the first half of the keyspace, which is exactly the
+// problem this change set out to solve.
 func TestSampledSpreadsRowBudgetAcrossPages(t *testing.T) {
 	var pagesSeen sync.Map
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		pagesSeen.Store(r.URL.Query().Get("page"), true)
-		// 每页都想吐出远超配额的行数
+		// Every page tries to spit out far more rows than the quota
 		var b strings.Builder
 		for i := 0; i < waybackRowsPerPage*3; i++ {
 			b.WriteString("https://a.com/p")
@@ -95,17 +100,18 @@ func TestSampledSpreadsRowBudgetAcrossPages(t *testing.T) {
 
 	out, err := waybackSampled(context.Background(), srv.Client(), "*.a.com/*", 5000)
 	if err != nil {
-		t.Fatalf("不该失败: %v", err)
+		t.Fatalf("it should not fail: %v", err)
 	}
 	if len(out) > maxPerSource {
-		t.Errorf("总行数 %d 超过了单源上限 %d", len(out), maxPerSource)
+		t.Errorf("the total row count %d exceeds the single-source cap %d", len(out), maxPerSource)
 	}
 
 	count := 0
 	pagesSeen.Range(func(_, _ any) bool { count++; return true })
-	// 配额若被前几页吃光, 请求过的页数会明显少于抽样页数
+	// If the quota is eaten up by the first few pages, the number of pages requested will be
+	// noticeably smaller than the number of pages sampled
 	if count < waybackPageSamples/2 {
-		t.Errorf("只请求了 %d 页, 抽样本该覆盖 %d 页 —— 行数预算被前几页吃光了",
+		t.Errorf("only %d pages were requested, the sampling should have covered %d -- the row budget was eaten up by the first few pages",
 			count, waybackPageSamples)
 	}
 }

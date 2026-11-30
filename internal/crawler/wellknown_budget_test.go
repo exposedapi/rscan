@@ -12,16 +12,20 @@ import (
 	"github.com/r1s1226/rscan/internal/model"
 )
 
-// 已发现主机的 robots.txt / sitemap 读取发生在抓取之前, 花的是同一份全局请求预算。
+// Reading the robots.txt / sitemap of discovered hosts happens before the crawl and spends the
+// same global request budget.
 //
-// 复核里证明过的缺陷: 这一步不看预算大小, 40 个主机固定花掉 80 到 200 个请求,
-// --max-requests 调小时抓取还没开始预算就没了 (预算 50: 老代码抓 47 个页面, 改后 0 个)。
-// 这个文件里的测试只用 seedWellKnown、Run 和公共的构造函数, 不引用任何新增符号,
-// 所以能原样放到修复之前的代码上跑 —— 那正是"改前失败"的证据。
+// The defect proved in review: this step does not look at the size of the budget, 40 hosts spend
+// a fixed 80 to 200 requests, and when --max-requests is turned down the budget is gone before
+// the crawl even starts (budget 50: the old code fetched 47 pages, 0 after the change).
+// The tests in this file use only seedWellKnown, Run and the public constructors, they reference
+// no newly added symbol, so they can be dropped unchanged onto the code from before the fix --
+// which is exactly the evidence of "failing before the change".
 
-// wktStarveFixture 造复核里的通配符场景: 一个目标 (apex) 加 n 个已发现主机。
-// 每个主机 robots.txt 有 2 条 Disallow、首页链到 2 个页面; 目标只有首页。
-// 不限速、不重试, 请求数才算得准。
+// wktStarveFixture builds the wildcard scenario from the review: one target (apex) plus n
+// discovered hosts. Each host's robots.txt has 2 Disallow lines and its home page links to 2
+// pages; the target has only a home page.
+// No rate limit and no retries, so the request count comes out exact.
 func wktStarveFixture(t *testing.T, n int) (apex *wktSite, hosts []*wktSite, seedURLs []string) {
 	t.Helper()
 	apex = newWktSite(t, func(w http.ResponseWriter, r *http.Request, o string) {
@@ -51,7 +55,8 @@ func wktStarveFixture(t *testing.T, n int) (apex *wktSite, hosts []*wktSite, see
 	return apex, hosts, seedURLs
 }
 
-// wktWellKnownHits 数各主机上 robots.txt / sitemap 请求的总数 (即这一步花掉的预算)。
+// wktWellKnownHits counts the total robots.txt / sitemap requests across the hosts (that is, the
+// budget this step spent).
 func wktWellKnownHits(hosts []*wktSite) (total, hostsRead int) {
 	for _, h := range hosts {
 		n := 0
@@ -68,19 +73,22 @@ func wktWellKnownHits(hosts []*wktSite) (total, hostsRead int) {
 	return total, hostsRead
 }
 
-// 预算很小时, 读已发现主机不能把抓取饿死。
+// With a very small budget, reading discovered hosts must not starve the crawl.
 //
-// 期望值是修复前的老代码 (没有这一步) 在同一夹具上实测抓到的页数: 预算 50 抓 47 个
-// (总共 3 个请求给了目标的 robots 与两个 sitemap 名字), 预算 100 抓 97 个,
-// 预算够了 (150 以上) 抓满 121 个 —— 目标 1 + 首页 40 + 每主机两个链接页 80。
-// 修复后的下限就是这些数: 预算紧的时候这一步宁可不读, 也不能吃掉抓取的份额。
+// The expected values are the page counts the old code from before the fix (which had no such
+// step) was measured to fetch on the same fixture: budget 50 fetches 47 (3 requests in all went
+// to the target's robots and the two sitemap names), budget 100 fetches 97, and once the budget
+// is enough (150 and up) it fetches the full 121 -- target 1 + home pages 40 + two linked pages
+// per host 80.
+// Those numbers are the floor after the fix: when the budget is tight this step would rather read
+// nothing than eat the crawl's share.
 func TestDiscoveredPhaseDoesNotStarveCrawlAtSmallBudget(t *testing.T) {
 	apex, hosts, seedURLs := wktStarveFixture(t, 40)
 
 	for _, tc := range []struct {
 		budget    int
-		minPages  int // 老代码在同一预算下抓到的页数
-		wantHosts int // 期望读了几个主机的 robots.txt (预算的百分之二能读得起几个)
+		minPages  int // pages the old code fetched at the same budget
+		wantHosts int // how many hosts' robots.txt should be read (how many two percent of the budget can afford)
 	}{
 		{50, 47, 0},
 		{100, 97, 0},
@@ -90,7 +98,7 @@ func TestDiscoveredPhaseDoesNotStarveCrawlAtSmallBudget(t *testing.T) {
 		{300, 121, 2},
 	} {
 		tc := tc
-		t.Run(fmt.Sprintf("预算%d", tc.budget), func(t *testing.T) {
+		t.Run(fmt.Sprintf("budget %d", tc.budget), func(t *testing.T) {
 			apex.reset()
 			for _, h := range hosts {
 				h.reset()
@@ -106,30 +114,31 @@ func TestDiscoveredPhaseDoesNotStarveCrawlAtSmallBudget(t *testing.T) {
 
 			pages := len(c.Pages())
 			if pages < tc.minPages {
-				t.Errorf("预算 %d: 抓到 %d 个页面, 老代码能抓到 %d 个 —— 读已发现主机的 robots 把抓取饿死了",
+				t.Errorf("budget %d: fetched %d pages, the old code could fetch %d -- reading the robots of discovered hosts starved the crawl",
 					tc.budget, pages, tc.minPages)
 			}
 			spent, read := wktWellKnownHits(hosts)
-			// 份额是预算的 2%: 这一步合计花的请求不能超过它
+			// the share is 2% of the budget: the requests this step spends in all must not exceed it
 			if limit := tc.budget * 2 / 100; spent > limit {
-				t.Errorf("预算 %d: robots/sitemap 读取花了 %d 个请求, 超过预算的 2%% (%d)", tc.budget, spent, limit)
+				t.Errorf("budget %d: reading robots/sitemap spent %d requests, over 2%% of the budget (%d)", tc.budget, spent, limit)
 			}
 			if read != tc.wantHosts {
-				t.Errorf("预算 %d: 应读 %d 个主机, 实际 %d 个 (请求 %d)", tc.budget, tc.wantHosts, read, spent)
+				t.Errorf("budget %d: %d hosts should be read, got %d (requests %d)", tc.budget, tc.wantHosts, read, spent)
 			}
 		})
 	}
 }
 
-// 对照: 默认预算 (六万) 下这一步和以前一字不差 —— 40 个主机全读,
-// 每家 robots.txt 一次 + sitemap.xml 一次, 采纳的入口 (每家 /adm/ 和 /exp/) 都被抓到。
-// 没有预算限制 (MaxRequests <= 0) 时也一样。
+// control: at the default budget (sixty thousand) this step is word for word as it was -- all 40
+// hosts are read, each one robots.txt once + sitemap.xml once, and the adopted entries (/adm/ and
+// /exp/ on each) are all fetched.
+// The same holds when there is no budget limit (MaxRequests <= 0).
 func TestDiscoveredPhaseIsUnchangedAtDefaultBudget(t *testing.T) {
 	apex, hosts, seedURLs := wktStarveFixture(t, 40)
 
 	for _, budget := range []int{config.DefaultMaxRequests, 0} {
 		budget := budget
-		t.Run(fmt.Sprintf("预算%d", budget), func(t *testing.T) {
+		t.Run(fmt.Sprintf("budget %d", budget), func(t *testing.T) {
 			apex.reset()
 			for _, h := range hosts {
 				h.reset()
@@ -146,25 +155,28 @@ func TestDiscoveredPhaseIsUnchangedAtDefaultBudget(t *testing.T) {
 			}
 			spent, read := wktWellKnownHits(hosts)
 			if read != 40 || spent != 80 {
-				t.Errorf("预算 %d: 40 个主机应全读、每家 2 个请求 (共 80), 实际读了 %d 个、%d 个请求", budget, read, spent)
+				t.Errorf("budget %d: all 40 hosts should be read with 2 requests each (80 in all), got %d read and %d requests", budget, read, spent)
 			}
-			// 目标 1 + 首页 40 + 链接页 80 + robots 入口 80 = 201
+			// target 1 + home pages 40 + linked pages 80 + robots entries 80 = 201
 			if pages := len(c.Pages()); pages != 201 {
-				t.Errorf("预算 %d: 应抓到 201 个页面, 实际 %d", budget, pages)
+				t.Errorf("budget %d: 201 pages should be fetched, got %d", budget, pages)
 			}
 			st := c.WellKnownStats()
 			if st.Hosts != 40 || st.HostSeeds != 80 || st.HostRequests != 80 {
-				t.Errorf("预算 %d: 账目变了: %+v", budget, st)
+				t.Errorf("budget %d: the ledger changed: %+v", budget, st)
 			}
 		})
 	}
 }
 
-// 份额不够读所有主机时按份额缩小规模, 而不是整个跳过或者照读不误。
+// When the share is not enough to read every host, the scale shrinks with the share rather than
+// skipping the step entirely or reading on regardless.
 //
-// 预算 6000 的份额是 120 个请求, 40 个主机每家最多 5 个 (200) 装不下:
-// 先把每家的读取上限压到 3 个请求 (robots.txt + 至多 2 个 sitemap), 40 x 3 = 120 恰好装下, 主机一个不少。
-// 预算 3000 的份额是 60 个, 每家 3 个只装得下 20 个主机: 读前 20 个 (按 SeedURLs 的顺序), 其余不读。
+// The share at budget 6000 is 120 requests, and 40 hosts at up to 5 each (200) do not fit: the
+// per-host read cap is first squeezed down to 3 requests (robots.txt + at most 2 sitemaps),
+// 40 x 3 = 120 fits exactly, and not one host is lost.
+// The share at budget 3000 is 60, and 3 each only fits 20 hosts: the first 20 are read (in
+// SeedURLs order), the rest are not.
 func TestDiscoveredPhaseScalesToTheBudgetShare(t *testing.T) {
 	apex, hosts, seedURLs := wktStarveFixture(t, 40)
 
@@ -176,7 +188,7 @@ func TestDiscoveredPhaseScalesToTheBudgetShare(t *testing.T) {
 		{3000, 20},
 	} {
 		tc := tc
-		t.Run(fmt.Sprintf("预算%d", tc.budget), func(t *testing.T) {
+		t.Run(fmt.Sprintf("budget %d", tc.budget), func(t *testing.T) {
 			apex.reset()
 			for _, h := range hosts {
 				h.reset()
@@ -188,12 +200,13 @@ func TestDiscoveredPhaseScalesToTheBudgetShare(t *testing.T) {
 
 			spent, read := wktWellKnownHits(hosts)
 			if read != tc.wantHosts {
-				t.Errorf("应读 %d 个主机, 实际 %d 个", tc.wantHosts, read)
+				t.Errorf("%d hosts should be read, got %d", tc.wantHosts, read)
 			}
 			if limit := tc.budget * 2 / 100; spent > limit {
-				t.Errorf("robots/sitemap 读取花了 %d 个请求, 超过预算的 2%% (%d)", spent, limit)
+				t.Errorf("reading robots/sitemap spent %d requests, over 2%% of the budget (%d)", spent, limit)
 			}
-			// 读的是排在前面的主机: 顺序由 SeedURLs 决定, 与响应快慢无关
+			// the hosts read are the ones that come first: the order is decided by SeedURLs, not by how fast
+			// they answer
 			for i, h := range hosts {
 				got := h.count("/robots.txt")
 				want := 0
@@ -201,22 +214,25 @@ func TestDiscoveredPhaseScalesToTheBudgetShare(t *testing.T) {
 					want = 1
 				}
 				if got != want {
-					t.Errorf("主机 #%d 的 robots.txt 应读 %d 次, 实际 %d", i, want, got)
+					t.Errorf("host #%d's robots.txt should be read %d times, got %d", i, want, got)
 				}
 			}
-			// 每个读到的主机贡献 /adm/ 和 /exp/ 两个入口; 合计入口数还按预算封顶 (预算的二百分之一)
+			// each host read contributes the two entries /adm/ and /exp/; the total entries are still capped
+			// by the budget (a two-hundredth of the budget)
 			wantSeeds := min(2*tc.wantHosts, tc.budget/200)
 			if len(seeds) != wantSeeds {
-				t.Errorf("应有 %d 个入口, 实际 %d", wantSeeds, len(seeds))
+				t.Errorf("there should be %d entries, got %d", wantSeeds, len(seeds))
 			}
 		})
 	}
 }
 
-// 份额压小之后每个主机的读取上限也跟着压小, 总花费才有保证。
+// Once the share is squeezed, the per-host read cap is squeezed with it, which is what makes the
+// total spend guaranteed.
 //
-// 主机 robots.txt 里声明了 3 个 sitemap, 老上限下要发 1 + 3 = 4 个请求; 预算 6000 的份额下
-// 每家只有 3 个请求的额度: 声明只采纳前两个。
+// A host's robots.txt declares 3 sitemaps, which under the old cap means sending 1 + 3 = 4
+// requests; under the share at budget 6000 each host has an allowance of only 3 requests: only
+// the first two declarations are adopted.
 func TestDiscoveredPhaseScaledHostLimitsHoldTheShare(t *testing.T) {
 	apex := wktHostSite(t, nil, nil)
 	var hosts []*wktSite
@@ -243,46 +259,50 @@ func TestDiscoveredPhaseScaledHostLimitsHoldTheShare(t *testing.T) {
 		total += n
 		if n > 3 {
 			if over == 0 {
-				t.Errorf("主机 #%d 发了 %d 个请求, 份额下每家最多 3 个: %v", i, n, h.requests())
+				t.Errorf("host #%d sent %d requests, under the share each host gets at most 3: %v", i, n, h.requests())
 			}
 			over++
 		}
 	}
 	if over > 1 {
-		t.Errorf("共 %d 个主机超过了每家最多 3 个请求", over)
+		t.Errorf("%d hosts in all went over the limit of 3 requests each", over)
 	}
 	if limit := 6000 * 2 / 100; total > limit {
-		t.Errorf("合计 %d 个请求, 超过预算的 2%% (%d)", total, limit)
+		t.Errorf("%d requests in all, over 2%% of the budget (%d)", total, limit)
 	}
 	if total < 40*3 {
-		// 40 个主机都读满 3 个 (robots + 2 个声明的 sitemap): 份额是用足的, 不是白白留着
-		t.Errorf("份额 120 应当用足 (40 个主机 x 3), 实际只花了 %d", total)
+		// all 40 hosts read their full 3 (robots + the 2 declared sitemaps): the share is used up, not
+		// left idle
+		t.Errorf("the share of 120 should be used up (40 hosts x 3), only %d was spent", total)
 	}
 }
 
-// 份额按"阶段开始时还剩的预算"再取一次小: 前面的阶段已经把预算花掉一大半时,
-// 就算 MaxRequests 本身不小, 这一步也只该拿剩下的一小份。
+// The share takes a second minimum against "the budget still left when the phase starts": when
+// earlier phases have already spent well over half the budget, this step should take only a small
+// slice of what is left, even if MaxRequests itself is not small.
 func TestDiscoveredPhaseShareFollowsRemainingBudget(t *testing.T) {
 	_, hosts, seedURLs := wktStarveFixture(t, 40)
 	apex := wktHostSite(t, nil, nil)
 	c := wktCrawler(t, wktRoots(apex), seedURLs, func(cfg *config.Config, _ *Crawler) {
 		cfg.MaxRequests = 3000
 	})
-	// 预算已经花掉 2000 个, 只剩约 1000: 份额是 1000/20 = 50, 装得下 16 个主机 (每家至少 3 个)。
-	// 光看 MaxRequests 的百分之二 (60) 会放行 20 个主机。
+	// 2000 of the budget has already been spent, only about 1000 is left: the share is 1000/20 = 50,
+	// which fits 16 hosts (at least 3 each).
+	// Looking only at two percent of MaxRequests (60) would let 20 hosts through.
 	spendBudget(t, c, apex, 2000)
 	wktSeeds(t, c)
 
 	spent, read := wktWellKnownHits(hosts)
 	if spent > 50 {
-		t.Errorf("剩余预算约 1000 的二十分之一是 50, 却花了 %d 个请求", spent)
+		t.Errorf("a twentieth of the roughly 1000 remaining budget is 50, yet %d requests were spent", spent)
 	}
 	if read == 0 || read > 16 {
-		t.Errorf("剩余预算约 1000 时应读 1 到 16 个主机, 实际 %d 个", read)
+		t.Errorf("with about 1000 of the budget left 1 to 16 hosts should be read, got %d", read)
 	}
 }
 
-// spendBudget 向站点 site 发 n 个请求, 把客户端的预算花掉 n 个单位, 模拟前面阶段的花费。
+// spendBudget sends n requests to the site, spending n units of the client's budget, to simulate
+// what the earlier phases spent.
 func spendBudget(t *testing.T, c *Crawler, site *wktSite, n int) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -290,24 +310,27 @@ func spendBudget(t *testing.T, c *Crawler, site *wktSite, n int) {
 	for i := 0; i < n; i++ {
 		req := &model.Request{Method: http.MethodGet, URL: site.origin() + "/spend", Headers: http.Header{}, BodyKind: model.BodyNone}
 		if _, err := c.cli.Do(ctx, req); err != nil {
-			t.Fatalf("第 %d 次预热请求失败: %v", i, err)
+			t.Fatalf("warm-up request #%d failed: %v", i, err)
 		}
 	}
 }
 
-// 份额是按逻辑请求算的, 而连不上的主机每个请求会被客户端重试 (默认重试 2 次,
-// 每次尝试都占一个预算单位): 一个主机最坏花掉计划的 3 倍。份额花超之后不再开读新的主机。
+// The share is counted in logical requests, while every request to a host that cannot connect is
+// retried by the client (2 retries by default, and every attempt takes one budget unit): at worst
+// one host spends 3 times what was planned. Once the share is overspent, no new host is opened
+// for reading.
 //
-// 30 个连不上的主机, 预算 1500: 份额 30, 每家最低 3 个请求, 计划读 10 个。
-// 8 路并发, 第一批 8 个主机每家发 robots.txt 与 sitemap.xml 两个请求 x 3 次尝试 = 6 个预算单位,
-// 共 48 个 —— 已经超过份额 30, 第 9、10 个主机不再读。没有这道刹车时 10 个主机要花 60 个。
+// 30 hosts that cannot connect, budget 1500: share 30, at least 3 requests each, 10 planned to be
+// read. With 8-way concurrency the first batch of 8 hosts sends two requests each, robots.txt and
+// sitemap.xml, x 3 attempts = 6 budget units, 48 in all -- already over the share of 30, so hosts
+// 9 and 10 are not read. Without this brake 10 hosts would spend 60.
 func TestDiscoveredPhaseRetriesCannotKeepSpendingPastTheShare(t *testing.T) {
 	apex := wktHostSite(t, nil, nil)
 	var seedURLs []string
 	for i := 0; i < 30; i++ {
 		dead := wktHostSite(t, nil, nil)
 		seedURLs = append(seedURLs, dead.origin()+"/")
-		dead.srv.Close() // 连接被拒绝, 每次尝试都失败并被重试
+		dead.srv.Close() // connection refused, every attempt fails and is retried
 	}
 	c := wktCrawler(t, wktRoots(apex), seedURLs, func(cfg *config.Config, _ *Crawler) {
 		cfg.MaxRequests = 1500
@@ -317,9 +340,9 @@ func TestDiscoveredPhaseRetriesCannotKeepSpendingPastTheShare(t *testing.T) {
 
 	phase := int(c.cli.Sent()) - len(apex.requests())
 	if phase > 8*6 {
-		t.Errorf("份额 30、8 路并发, 第一批 8 个主机之后就该收手 (至多 48 个预算单位), 实际花了 %d", phase)
+		t.Errorf("share 30 with 8-way concurrency should stop after the first batch of 8 hosts (at most 48 budget units), %d was spent", phase)
 	}
 	if phase < 30 {
-		t.Errorf("对照前提: 连不上的主机应当真的被重试并占预算, 实际只花了 %d", phase)
+		t.Errorf("control precondition: a host that cannot connect should really be retried and take budget, only %d was spent", phase)
 	}
 }

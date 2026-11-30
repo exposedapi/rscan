@@ -9,9 +9,10 @@ import (
 	"testing"
 )
 
-// 没渲染的模板占位符: href="/item/{{id}}?q={{term}}"、href="${link}"、href="undefined"、href="[object Object]"。
-// 解析出来是 /undefined 或 /item/%7B%7Bid%7D%7D, 请求出去只会拿到 404, 还会在垃圾路径上登记一堆路径注入点
-// (实测 8 个: path:append / seg0..seg2 / query:q)。这些都不是地址。
+// Unrendered template placeholders: href="/item/{{id}}?q={{term}}", href="${link}", href="undefined",
+// href="[object Object]". They resolve to /undefined or /item/%7B%7Bid%7D%7D, requesting them only
+// gets a 404, and on top of that a pile of path injection points gets registered on junk paths
+// (measured: 8 of them, path:append / seg0..seg2 / query:q). None of these is a URL.
 
 func TestPlaceholderHrefsAreNotCrawled(t *testing.T) {
 	body := `<html><body>
@@ -28,11 +29,12 @@ func TestPlaceholderHrefsAreNotCrawled(t *testing.T) {
 <div data-url="/data/{{id}}"></div>
 </body></html>`
 	for _, l := range linksOf(t, "https://ex.com/", body) {
-		t.Errorf("占位符不是地址, 不该收: %s", l)
+		t.Errorf("a placeholder is not a URL, it should not be accepted: %s", l)
 	}
 }
 
-// 对照: 长得像但是真地址的不受影响 (含有这些单词的路径、查询值、普通花括号)。
+// control: things that look alike but are real URLs are unaffected (paths that contain these words,
+// query values, ordinary curly braces).
 func TestPlaceholderFilterKeepsRealLinks(t *testing.T) {
 	body := `<html><body>
 <a href="/undefined-page">a</a>
@@ -51,24 +53,25 @@ func TestPlaceholderFilterKeepsRealLinks(t *testing.T) {
 	}
 	for _, w := range want {
 		if !hasLink(links, w) {
-			t.Errorf("真地址被误伤: 缺少 %s, Links=%v", w, links)
+			t.Errorf("a real URL was hit by mistake: missing %s, Links=%v", w, links)
 		}
 	}
 }
 
-// 过滤只在 Extract 的链接口径 (accept) 里, 不进共用的 resolve: 表单 action / 脚本 src 的行为不变。
+// The filter lives only in the link criterion (accept) of Extract, it does not reach the shared
+// resolve: the behaviour of form action / script src does not change.
 func TestPlaceholderFilterDoesNotTouchResolve(t *testing.T) {
 	base := mustURLC2(t, "https://ex.com/")
 	if got := resolve(base, "undefined"); got != "https://ex.com/undefined" {
-		t.Errorf("resolve 不该被占位符过滤改动: %q", got)
+		t.Errorf("resolve should not be changed by the placeholder filter: %q", got)
 	}
 	info := Extract(base, []byte(`<html><body><form action="/f/{{id}}" method=post><input name=q></form></body></html>`))
 	if len(info.Forms) != 1 || !strings.Contains(info.Forms[0].Action, "/f/") {
-		t.Errorf("表单 action 的口径不变: %+v", info.Forms)
+		t.Errorf("the criterion for form action does not change: %+v", info.Forms)
 	}
 }
 
-// 抓取层: 这些垃圾 href 一个请求都不该发。
+// Crawl layer: not a single request should be sent for these junk hrefs.
 func TestPlaceholderHrefsSendNoRequests(t *testing.T) {
 	var mu sync.Mutex
 	var uris []string
@@ -89,15 +92,15 @@ func TestPlaceholderHrefsSendNoRequests(t *testing.T) {
 	defer mu.Unlock()
 	for _, u := range uris {
 		if strings.Contains(u, "tpl") || strings.Contains(u, "undefined") || strings.Contains(u, "%7B") || strings.Contains(u, "{") || strings.Contains(u, "object") {
-			t.Errorf("占位符 href 不该发出请求: %s", u)
+			t.Errorf("a placeholder href should send no request: %s", u)
 		}
 	}
 	for _, p := range c.Points() {
 		if strings.Contains(p.Base.URL, "tpl") || strings.Contains(p.Base.URL, "undefined") {
-			t.Errorf("垃圾路径上不该登记注入点: %s %s:%s", p.Base.URL, p.Location, p.Name)
+			t.Errorf("no injection point should be registered on a junk path: %s %s:%s", p.Base.URL, p.Location, p.Name)
 		}
 	}
 	if !strings.Contains(strings.Join(uris, " "), "/real?x=1") {
-		t.Errorf("真链接 /real?x=1 应当照常请求: %v", uris)
+		t.Errorf("the real link /real?x=1 should be requested as usual: %v", uris)
 	}
 }

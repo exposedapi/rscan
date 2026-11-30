@@ -8,8 +8,8 @@ import (
 	"testing"
 )
 
-// 归档 / 被动情报源被限速 (HTTP 429, 或带 Retry-After 的 503) 时: 行为一点不变 (照旧报 statusError、照旧可重试),
-// 只是数一数。无头的 503、别的状态码、没接计数器的收集器都不计。
+// When the archive / passive intelligence sources are rate limited (HTTP 429, or a 503 with Retry-After): the behaviour does not change one bit (statusError is still reported, it is still retryable),
+// it only counts. A 503 without the header, any other status code, and a collector with no counter attached are all not counted.
 func TestCollectorCountsRateLimitedArchiveReplies(t *testing.T) {
 	var n atomic.Int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -34,14 +34,14 @@ func TestCollectorCountsRateLimitedArchiveReplies(t *testing.T) {
 	c := New()
 	var tally RateTally
 	c.CountRateLimits(&tally)
-	c.CountRateLimits(&tally) // 重复调用不会叠加包装, 不会重复计数
+	c.CountRateLimits(&tally) // calling it again does not stack another wrapper and does not double-count
 	for _, p := range []string{"/429", "/429", "/503ra", "/503", "/200ra", "/404"} {
 		_, err := getText(context.Background(), c.Client(), srv.URL+p)
 		switch p {
 		case "/429":
 			se, ok := err.(statusError)
 			if !ok || se.Code != 429 || !se.Transient() {
-				t.Errorf("%s: 行为应不变 (statusError 429, 可重试): %v", p, err)
+				t.Errorf("%s: the behaviour should not change (statusError 429, retryable): %v", p, err)
 			}
 		case "/200ra":
 			if err != nil {
@@ -50,35 +50,35 @@ func TestCollectorCountsRateLimitedArchiveReplies(t *testing.T) {
 		}
 	}
 	if got := tally.Count(); got != 3 {
-		t.Errorf("计数 = %d, 应为 3 (两个 429 + 一个带 Retry-After 的 503)", got)
+		t.Errorf("count = %d, should be 3 (two 429s + one 503 with Retry-After)", got)
 	}
 	if n.Load() != 6 {
-		t.Errorf("请求数应不变: %d", n.Load())
+		t.Errorf("the request count should not change: %d", n.Load())
 	}
 
-	// 没接计数器的收集器: 什么都不计, 传输层也没被换掉。
+	// A collector with no counter attached: nothing is counted, and the transport layer is not swapped out either.
 	plain := New()
 	before := plain.Client().Transport
 	_, _ = getText(context.Background(), plain.Client(), srv.URL+"/429")
 	if plain.Client().Transport != before {
-		t.Error("没调用 CountRateLimits 时不该动传输层")
+		t.Error("without calling CountRateLimits the transport layer must not be touched")
 	}
 	var nilTally *RateTally
 	if nilTally.Count() != 0 {
-		t.Error("nil 的计数器应读出 0")
+		t.Error("a nil counter should read 0")
 	}
 }
 
-// 包装后的传输层仍把关闭空闲连接转给底层。
+// The wrapped transport layer still forwards closing idle connections to the underlying one.
 func TestCountingTransportForwardsCloseIdle(t *testing.T) {
 	c := New()
 	c.CountRateLimits(&RateTally{})
 	ct, ok := c.Client().Transport.(*rateCountingTransport)
 	if !ok {
-		t.Fatal("传输层应是计数包装")
+		t.Fatal("the transport layer should be the counting wrapper")
 	}
-	c.Client().CloseIdleConnections() // 不崩即可: 转给底层 *http.Transport
+	c.Client().CloseIdleConnections() // just must not crash: it forwards to the underlying *http.Transport
 	if _, ok := ct.base.(*http.Transport); !ok {
-		t.Errorf("底层应仍是 *http.Transport: %T", ct.base)
+		t.Errorf("the underlying one should still be *http.Transport: %T", ct.base)
 	}
 }

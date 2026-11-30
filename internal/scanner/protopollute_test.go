@@ -5,73 +5,76 @@ import (
 	"testing"
 )
 
-// 污染向量绝不能发进查询串。
+// A pollution vector must never be sent into the query string.
 //
-// 这是整条功能上唯一一处能造成真实伤害的地方, 所以单独拎出来测。
-// __proto__[x]=1 发进查询串时, Node 那边凡是把查询参数合并进对象的写法
-// 都可能被污染, 而服务端的 Object.prototype 是全站共用的 ——
-// 那会影响这个站点的其他用户, 属于破坏性操作。
-// 片段则完全在浏览器里, 不随请求发出去。
+// This is the only place in the whole feature that can do real harm, so it is pulled out and tested
+// on its own.
+// When __proto__[x]=1 is sent into the query string, every form on the Node side that merges query
+// parameters into an object can be polluted, and the server's Object.prototype is shared by the
+// whole site -- that would affect the other users of this site, which counts as a destructive
+// action.
+// A fragment, by contrast, stays entirely inside the browser and is not sent out with the request.
 func TestPollutionVectorsStayInFragment(t *testing.T) {
 	for _, v := range ppVectors() {
 		if !ppVectorLooksSafe(v) {
-			t.Errorf("向量 %q 会被当成查询串发给服务端", v)
+			t.Errorf("vector %q would be sent to the server as a query string", v)
 		}
-		// 向量本身不该带上主机或协议 —— 那说明拼错了位置
+		// the vector itself should carry no host or scheme -- that would mean it was assembled in the wrong place
 		if strings.Contains(v, "://") || strings.HasPrefix(v, "/") {
-			t.Errorf("向量 %q 看起来不是片段内容", v)
+			t.Errorf("vector %q does not look like fragment content", v)
 		}
 	}
 	if len(ppVectors()) == 0 {
-		t.Fatal("一条向量都没有, 等于这个功能没开")
+		t.Fatal("not a single vector, which amounts to this feature being off")
 	}
 }
 
-// 几种绕过写法都要覆盖到。
+// Every one of the bypass forms has to be covered.
 //
-// 只挡 __proto__ 这个名字是最常见的半吊子修法, constructor.prototype
-// 那条路照样通。两条都试才谈得上把话说准。
+// Blocking only the name __proto__ is the most common half-hearted fix, the constructor.prototype
+// road goes through all the same. Only trying both can be called getting the statement right.
 func TestPollutionVectorsCoverBypassForms(t *testing.T) {
 	all := strings.Join(ppVectors(), " ")
 	for _, want := range []string{"__proto__[", "__proto__.", "constructor[prototype]", "constructor.prototype"} {
 		if !strings.Contains(all, want) {
-			t.Errorf("缺少写法 %q", want)
+			t.Errorf("missing form %q", want)
 		}
 	}
-	// 每条都要带上标记, 否则检测那头读不到
+	// every one has to carry the mark, otherwise the detection side cannot read it
 	for _, v := range ppVectors() {
 		if !strings.Contains(v, ppMarker) {
-			t.Errorf("向量 %q 没带标记 %s, 浏览器那头读不出结果", v, ppMarker)
+			t.Errorf("vector %q does not carry the mark %s, the browser side cannot read a result out", v, ppMarker)
 		}
 	}
 }
 
-// 标记名必须够怪, 不能和页面自己的属性撞上。
+// The mark name has to be odd enough not to collide with a property of the page's own.
 //
-// 撞上的后果是把页面本来就有的属性当成污染成功, 报一条假的。
+// The consequence of a collision is taking a property the page had all along for successful
+// pollution and reporting a false one.
 func TestPollutionMarkerIsDistinctive(t *testing.T) {
 	if len(ppMarker) < 8 {
-		t.Errorf("标记 %q 太短, 容易和页面属性撞上", ppMarker)
+		t.Errorf("the mark %q is too short, it collides with a page property easily", ppMarker)
 	}
 	for _, common := range []string{"id", "name", "type", "value", "data", "key", "length", "toString"} {
 		if strings.EqualFold(ppMarker, common) {
-			t.Errorf("标记不能用 %q 这种常见属性名", common)
+			t.Errorf("the mark must not use a common property name like %q", common)
 		}
 	}
 }
 
-// 安全判据本身要能分辨对错 —— 否则它等于没写。
+// The safety criterion itself has to tell right from wrong -- otherwise it amounts to not being written at all.
 func TestVectorSafetyCheckActuallyDiscriminates(t *testing.T) {
 	safe := []string{"?__proto__[x]=1", "__proto__[x]=1", "?a.b=1"}
 	unsafe := []string{"a=1&__proto__[x]=1", "x?y&__proto__[z]=1"}
 	for _, v := range safe {
 		if !ppVectorLooksSafe(v) {
-			t.Errorf("%q 应当判成安全", v)
+			t.Errorf("%q should be judged safe", v)
 		}
 	}
 	for _, v := range unsafe {
 		if ppVectorLooksSafe(v) {
-			t.Errorf("%q 不该判成安全", v)
+			t.Errorf("%q should not be judged safe", v)
 		}
 	}
 }

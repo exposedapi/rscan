@@ -14,114 +14,139 @@ import (
 	"strings"
 )
 
-// 直接读 Common Crawl 的索引文件, 不走它那个查询接口。
+// Read Common Crawl's index files directly, instead of going through its query API.
 //
-// 为什么要绕开查询接口: index.commoncrawl.org 长期不可用。
-// 实测连着两天、三次测量、换本机代理再试, 一律连接超时零字节;
-// 而同一个代理下 example.com 秒回 —— 挂的是它自己, 不是这边的网络。
+// Why the query API is bypassed: index.commoncrawl.org has been unavailable for a long
+// time. Measured over two days running, three measurements, and retried after switching
+// the local proxy: connection timeout and zero bytes every time;
+// while example.com answered instantly through the same proxy -- what is down is their
+// own service, not the network on this side.
 //
-// 但索引数据本身好好地放在 data.commoncrawl.org 上, 那是 CDN,
-// 实测七百毫秒就能连上, 最近七期抓取的索引文件全部在线。
+// But the index data itself sits perfectly well on data.commoncrawl.org, which is a CDN;
+// measured, it connects in seven hundred milliseconds, and the index files of the last
+// seven crawl batches are all online.
 //
-// 这件事的份量不止"补回一个源"。实测拿下来一个块 (215 KB、3000 条记录),
-// 里面有 1146 条 blog.example.com/mapview/ForeignSingleMapView.do
-// —— 本项目早先报出过、后来在别处再也扫不到的那个端点。
-// 同一个端点在 Wayback 里要碰 5563 页中的 9 页才抽得中, 概率不到百分之一,
-// 而它在 Common Crawl 的索引里就是明明白白排在那儿的。
+// The weight of this is more than "a source won back". Measured by pulling down one
+// block (215 KB, 3000 records), it contained 1146 entries of
+// blog.example.com/mapview/ForeignSingleMapView.do
+// -- the very endpoint this project reported early on and could then never scan up
+// again anywhere else.
+// To hit that same endpoint in Wayback you have to draw 9 of 5563 pages, a probability
+// of under one percent, while in the Common Crawl index it sits right there in plain sight.
 //
-// 原因在于两家索引的性质不同: Wayback 记的是"任何人存过的任何快照",
-// 于是几百万篇用户博客文章把键空间淹掉; Common Crawl 记的是
-// "我们这一轮真正抓过的页面", 密度高得多, 而且带查询串的地址一条不少。
+// The reason is that the two indexes are different in nature: Wayback records "any
+// snapshot anyone ever saved", so several million user blog articles drown the key
+// space; Common Crawl records
+// "the pages we really did fetch this round", which is far denser, and not one URL with
+// a query string is missing.
 //
-// 索引的组织方式让"只取需要的那部分"成为可能:
+// The way the index is organised is what makes "fetch only the part needed" possible:
 //
-//	cluster.idx   按 SURT 键排序的块索引, 每行指向某个分片里的一段
-//	cdx-000NN.gz  三百个分片, 每段是独立压缩的 gzip 成员, 可以单独解压
+//	cluster.idx   a block index sorted by SURT key, each line pointing at one stretch inside some shard
+//	cdx-000NN.gz  three hundred shards, each stretch an independently compressed gzip member that can be unzipped on its own
 //
-// 所以流程是: 对 cluster.idx 做 Range 二分, 找到目标域名对应的那几段,
-// 再 Range 取回那几段解压。整个过程只下载几 MB, 而不是 114 MB 的全量索引。
+// So the procedure is: do a Range binary search over cluster.idx, find the few stretches
+// that correspond to the target domain, then fetch those stretches by Range and unzip
+// them. The whole process downloads only a few MB, instead of the full 114 MB index.
 
 const (
-	// ccDataBase 是索引数据所在的 CDN。
+	// ccDataBase is the CDN the index data lives on.
 	ccDataBase = "https://data.commoncrawl.org"
 
-	// ccMaxCollections 是查几期抓取。
+	// ccMaxCollections is how many crawl batches are queried.
 	//
-	// 三, 而且不是"最近三期"—— 是在时间轴上铺开取三期。
+	// Three, and not "the three most recent" -- three spread out along the timeline.
 	//
-	// 理由是实测出来的: 同一个域名在各期里的抓取量差一个数量级。
-	// example.com 在 CC-MAIN-2024-33 里占 158 个块, 到 CC-MAIN-2026-39
-	// 只剩 17 个。只查最近几期等于只看到这个站点最近的、也是最小的那一面。
+	// The reason came out of measurement: how much of one domain is crawled differs by
+	// an order of magnitude between batches.
+	// example.com occupies 158 blocks in CC-MAIN-2024-33, and by CC-MAIN-2026-39 only
+	// 17 are left. Querying only the most recent few batches amounts to seeing only the
+	// most recent, and also the smallest, side of this site.
 	//
-	// 而对找漏洞来说老批次反而更值钱: 那里面有已经下线、但服务端
-	// 其实还能访问的老接口。上面说的那个端点
-	// (blog.example.com/mapview/ForeignSingleMapView.do) 就只在
-	// 2024 年那期里找得到, 最近四期一条都没有。
+	// And for finding vulnerabilities the old batches are worth more: they hold the old
+	// endpoints that are already retired but that the server can in fact still reach.
+	// The endpoint named above
+	// (blog.example.com/mapview/ForeignSingleMapView.do) can only be found
+	// in that 2024 batch, and there is not a single entry of it in the last four batches.
 	ccMaxCollections = 3
 
-	// ccYearGap 是往前回溯时每期之间隔几年。
+	// ccYearGap is how many years apart the batches are as it goes back in time.
 	//
-	// 一年。取最新一期、去年最新的一期、前年最新的一期,
-	// 覆盖从当下到两年前的跨度。实测目标端点就在两年前那一期里。
+	// One year. Take the newest batch, last year's newest batch, and the newest batch of
+	// the year before that, covering the stretch from now back to two years ago.
+	// Measured, the target endpoint was in the batch from two years ago.
 	ccYearGap = 1
 
-	// ccMaxBlocks 是单期最多下载几个块。
+	// ccMaxBlocks is how many blocks are downloaded at most for one batch.
 	//
-	// 两百五十 —— 定得足够高, 是为了让常见规模的域名能被**整段取回**
-	// 而不是抽样。这一条是踩出来的:
+	// Two hundred and fifty -- set high enough that domains of the common size can be
+	// **fetched as one whole stretch** rather than sampled. This one was learned the hard way:
 	//
-	// 第一版定六十并且取前六十个块, example.com 拿回六万条地址、看着漂亮,
-	// 但目标端点一条都没有 —— 索引按 SURT 键排序, 从头连着取只覆盖
-	// com,example,blog)/library 那一带, 排在后面的 /mapview 永远轮不到。
-	// 这正是 Wayback 当初 limit= 按字母序截断的同一个毛病。
+	// The first version set it to sixty and took the first sixty blocks; example.com came
+	// back with sixty thousand URLs and looked lovely,
+	// but there was not a single entry of the target endpoint -- the index is sorted by
+	// SURT key, and taking them from the start in sequence covers only the
+	// com,example,blog)/library neighbourhood, so /mapview, which sorts further back,
+	// never gets its turn.
+	// This is exactly the same problem as Wayback's old limit= truncating in alphabetical order.
 	//
-	// 改成均匀抽样之后仍然抓不到: 158 个块里抽 8 个是 5% 的采样率,
-	// 对任何一个具体端点都还是抽奖。
+	// After switching to even sampling it still could not be caught: picking 8 out of
+	// 158 blocks is a 5% sampling rate,
+	// which for any one specific endpoint is still a lottery.
 	//
-	// 全取才行。实测 example.com 在 CC-MAIN-2024-33 的 158 个块全取:
-	// 46.7 万条地址、33 MB、47 秒, 目标端点命中。
-	// 作为对比, Wayback 抽样两分十二秒只换来 5.2 万条。
+	// Only taking all of them works. Measured by taking all 158 blocks of example.com in
+	// CC-MAIN-2024-33: 467 thousand URLs, 33 MB, 47 seconds, target endpoint hit.
+	// For comparison, Wayback's sampling took two minutes twelve seconds and bought only
+	// 52 thousand.
 	ccMaxBlocks = 250
 
-	// ccMaxBlocksTotal 是所有批次加起来最多下载几个块。
+	// ccMaxBlocksTotal is how many blocks are downloaded at most across all batches.
 	//
-	// 单期两百五十只是单期的底, 三期加起来还得有个总闸 ——
-	// 否则遇到超大域名会连着下载一百多 MB。
-	// 四百块约合 85 MB、两分钟, 跟 Wayback 一个量级, 而产出多得多。
+	// Two hundred and fifty per batch is only the floor for one batch; the three batches
+	// added up still need an overall gate --
+	// otherwise a huge domain would mean downloading a hundred-odd MB in a row.
+	// Four hundred blocks is about 85 MB and two minutes, the same order as Wayback,
+	// while the yield is much greater.
 	ccMaxBlocksTotal = 400
 
-	// ccMaxListed 是最多把多少个块登记进候选名单。
+	// ccMaxListed is how many blocks are registered into the candidate list at most.
 	//
-	// 这个数可以比 ccMaxBlocks 大得多, 因为登记只是读 cluster.idx 的几行,
-	// 不下载任何块内容。名单齐全是均匀抽样的前提:
-	// 名单本身就截断的话, 后面怎么抽都只抽得到前面那一段。
+	// This number can be much larger than ccMaxBlocks, because registering is only
+	// reading a few lines of cluster.idx,
+	// and downloads no block content at all. A complete list is the precondition for
+	// even sampling:
+	// if the list itself is truncated, then however you sample afterwards you can only
+	// ever sample the first stretch.
 	ccMaxListed = 4000
 
-	// ccProbeWindow 是二分时每次取多大一窗。
+	// ccProbeWindow is how large a window each probe of the binary search takes.
 	//
-	// cluster.idx 的行长在一百到三百字节之间 (SURT 键可以很长),
-	// 四千字节保证窗内一定能截到完整的行。
+	// The line length in cluster.idx is between one hundred and three hundred bytes (a
+	// SURT key can be very long),
+	// and four thousand bytes guarantees that a complete line can always be cut out of
+	// the window.
 	ccProbeWindow = 4096
 
-	// ccScanWindow 是定位之后向前扫描收集块时每次取多大。
+	// ccScanWindow is how much is taken each time while scanning forward to collect
+	// blocks after the position is found.
 	ccScanWindow = 256 << 10
 )
 
-// ccBlock 是 cluster.idx 里的一条: 某个分片里的一段。
+// ccBlock is one entry in cluster.idx: one stretch inside some shard.
 type ccBlock struct {
 	Shard  string
 	Offset int64
 	Length int64
 }
 
-// ccCollectionRe 从目录页里认出抓取批次的名字。
+// ccCollectionRe recognises the names of the crawl batches in the directory page.
 var ccCollectionRe = regexp.MustCompile(`CC-MAIN-\d{4}-\d{2}`)
 
-// ccCollections 列出可用的抓取批次, 最新的排在前面。
+// ccCollections lists the available crawl batches, newest first.
 func ccCollections(ctx context.Context, c *http.Client) ([]string, error) {
 	body, err := getTextRetry(ctx, c, ccDataBase+"/cc-index/collections/index.html")
 	if err != nil {
-		return nil, fmt.Errorf("取批次列表失败: %w", err)
+		return nil, fmt.Errorf("fetching the batch list failed: %w", err)
 	}
 	seen := map[string]bool{}
 	var out []string
@@ -132,17 +157,18 @@ func ccCollections(ctx context.Context, c *http.Client) ([]string, error) {
 		}
 	}
 	if len(out) == 0 {
-		return nil, fmt.Errorf("批次列表里一个 CC-MAIN 都没认出来")
+		return nil, fmt.Errorf("not one CC-MAIN was recognised in the batch list")
 	}
-	// 名字里带年份和周次, 倒序排就是最新的在前。
+	// The name carries the year and the week number, so sorting in reverse puts the
+	// newest first.
 	sort.Sort(sort.Reverse(sort.StringSlice(out)))
 	return out, nil
 }
 
-// ccRange 取回一段字节。
+// ccRange fetches one stretch of bytes.
 //
-// 单独包一层是因为这里必须用 Range —— 直接 GET 会把 114 MB 的索引
-// 整个拉下来, 那正是要避免的事。
+// It is wrapped separately because Range is mandatory here -- a plain GET would pull
+// the whole 114 MB index down, which is precisely the thing to avoid.
 func ccRange(ctx context.Context, c *http.Client, url string, from, to int64) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -161,7 +187,7 @@ func ccRange(ctx context.Context, c *http.Client, url string, from, to int64) ([
 	return io.ReadAll(io.LimitReader(resp.Body, to-from+2))
 }
 
-// ccFileSize 问出一个文件有多大, 二分要用。
+// ccFileSize asks how large a file is, which the binary search needs.
 func ccFileSize(ctx context.Context, c *http.Client, url string) (int64, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodHead, url, nil)
 	if err != nil {
@@ -177,14 +203,14 @@ func ccFileSize(ctx context.Context, c *http.Client, url string) (int64, error) 
 		return 0, statusError{Code: resp.StatusCode}
 	}
 	if resp.ContentLength <= 0 {
-		return 0, fmt.Errorf("拿不到文件大小")
+		return 0, fmt.Errorf("cannot get the file size")
 	}
 	return resp.ContentLength, nil
 }
 
-// ccKeyOf 取出一行的 SURT 键。
+// ccKeyOf takes the SURT key out of a line.
 //
-// 行的样子: "<SURT键> <时间戳>\t<分片>\t<偏移>\t<长度>\t<块号>"
+// What a line looks like: "<SURT key> <timestamp>\t<shard>\t<offset>\t<length>\t<block number>"
 func ccKeyOf(line string) string {
 	if i := strings.IndexByte(line, ' '); i > 0 {
 		return line[:i]
@@ -192,10 +218,11 @@ func ccKeyOf(line string) string {
 	return line
 }
 
-// ccSeek 在 cluster.idx 上二分, 返回一个不晚于 target 的字节位置。
+// ccSeek binary-searches cluster.idx and returns a byte position no later than target.
 //
-// 返回的是"安全的起点"而不是精确位置: 调用方从这里向前顺序扫,
-// 靠键比较自己找准。二分只负责把 114 MB 缩到几十 KB。
+// What it returns is a "safe starting point" rather than the exact position: the caller
+// scans forward from here in sequence and finds the right spot itself by comparing keys.
+// The binary search is only responsible for shrinking 114 MB down to a few tens of KB.
 func ccSeek(ctx context.Context, c *http.Client, idxURL string, size int64, target string) (int64, error) {
 	lo, hi := int64(0), size
 	for lo+ccProbeWindow < hi {
@@ -207,7 +234,8 @@ func ccSeek(ctx context.Context, c *http.Client, idxURL string, size int64, targ
 		if err != nil {
 			return 0, err
 		}
-		// 跳到窗内第一个完整的行, 半截行的键是不可比的。
+		// Jump to the first complete line in the window; the key of a half line cannot
+		// be compared.
 		nl := bytes.IndexByte(buf, '\n')
 		if nl < 0 {
 			hi = mid
@@ -224,7 +252,7 @@ func ccSeek(ctx context.Context, c *http.Client, idxURL string, size int64, targ
 			hi = mid
 		}
 	}
-	// 往回退一窗, 保证目标那一行的前一行也在视野里。
+	// Step back one window, so that the line before the target line is in view too.
 	if lo > ccProbeWindow {
 		lo -= ccProbeWindow
 	} else {
@@ -233,10 +261,11 @@ func ccSeek(ctx context.Context, c *http.Client, idxURL string, size int64, targ
 	return lo, nil
 }
 
-// ccBlocksFor 找出覆盖某个 SURT 前缀的全部块。
+// ccBlocksFor finds every block that covers a given SURT prefix.
 //
-// 一个域名在索引里是连续的一段 (SURT 把主机名倒过来写, 所以
-// com,example) 和 com,example,blog) 挨在一起), 定位到起点之后顺序扫即可。
+// A domain is one continuous stretch in the index (SURT writes the hostname backwards,
+// so com,example) and com,example,blog) sit next to each other), so once the starting
+// point is found, scanning forward in sequence is enough.
 func ccBlocksFor(ctx context.Context, c *http.Client, coll, prefix string) ([]ccBlock, error) {
 	idxURL := fmt.Sprintf("%s/cc-index/collections/%s/indexes/cluster.idx", ccDataBase, coll)
 	size, err := ccFileSize(ctx, c, idxURL)
@@ -262,13 +291,13 @@ func ccBlocksFor(ctx context.Context, c *http.Client, coll, prefix string) ([]cc
 		buf, err := ccRange(ctx, c, idxURL, pos, end)
 		if err != nil {
 			if len(out) > 0 {
-				break // 取到一部分就先用着
+				break // got part of it, make do with that for now
 			}
 			return nil, err
 		}
 		text := carry + string(buf)
 		lines := strings.Split(text, "\n")
-		// 最后一行可能被窗切断, 留到下一轮拼。
+		// The last line may be cut off by the window; keep it for the next round to join.
 		carry = lines[len(lines)-1]
 		lines = lines[:len(lines)-1]
 
@@ -280,10 +309,10 @@ func ccBlocksFor(ctx context.Context, c *http.Client, coll, prefix string) ([]cc
 			}
 			if !strings.HasPrefix(key, prefix) {
 				if started {
-					done = true // 已经走过这一段了
+					done = true // already walked past this stretch
 					break
 				}
-				continue // 还没到
+				continue // not there yet
 			}
 			started = true
 			if b, ok := parseCCBlock(l); ok {
@@ -302,7 +331,7 @@ func ccBlocksFor(ctx context.Context, c *http.Client, coll, prefix string) ([]cc
 	return out, nil
 }
 
-// parseCCBlock 解析 cluster.idx 的一行。
+// parseCCBlock parses one line of cluster.idx.
 func parseCCBlock(line string) (ccBlock, bool) {
 	parts := strings.Split(line, "\t")
 	if len(parts) < 4 {
@@ -316,10 +345,10 @@ func parseCCBlock(line string) (ccBlock, bool) {
 	return ccBlock{Shard: parts[1], Offset: off, Length: ln}, true
 }
 
-// ccFetchBlock 取回一个块并解压出里面的地址。
+// ccFetchBlock fetches one block back and unzips the URLs inside it.
 //
-// 每一段都是独立压缩的 gzip 成员, 所以 Range 取下来能直接解 ——
-// 这正是这套索引能被随机访问的原因。
+// Every stretch is an independently compressed gzip member, so what Range brings down
+// can be unzipped directly -- that is exactly why this index can be accessed randomly.
 func ccFetchBlock(ctx context.Context, c *http.Client, coll string, b ccBlock, domain string) ([]string, error) {
 	u := fmt.Sprintf("%s/cc-index/collections/%s/indexes/%s", ccDataBase, coll, b.Shard)
 	blob, err := ccRange(ctx, c, u, b.Offset, b.Offset+b.Length-1)
@@ -328,7 +357,7 @@ func ccFetchBlock(ctx context.Context, c *http.Client, coll string, b ccBlock, d
 	}
 	zr, err := gzip.NewReader(bytes.NewReader(blob))
 	if err != nil {
-		return nil, fmt.Errorf("解压失败: %w", err)
+		return nil, fmt.Errorf("unzip failed: %w", err)
 	}
 	defer zr.Close()
 	raw, err := io.ReadAll(io.LimitReader(zr, maxBodyBytes))
@@ -338,7 +367,7 @@ func ccFetchBlock(ctx context.Context, c *http.Client, coll string, b ccBlock, d
 
 	var out []string
 	for _, line := range strings.Split(string(raw), "\n") {
-		// CDXJ 的样子: "<SURT键> <时间戳> {json}"
+		// What CDXJ looks like: "<SURT key> <timestamp> {json}"
 		i := strings.IndexByte(line, '{')
 		if i < 0 {
 			continue
@@ -349,8 +378,9 @@ func ccFetchBlock(ctx context.Context, c *http.Client, coll string, b ccBlock, d
 		if json.Unmarshal([]byte(line[i:]), &rec) != nil || rec.URL == "" {
 			continue
 		}
-		// 再核一遍主机名。索引是按前缀取的, 相邻的域名可能混进来 ——
-		// 比如查 example.com 时 example.com.cn 的记录就排在附近。
+		// Check the hostname once more. The index is taken by prefix, so an adjacent
+		// domain may slip in -- when querying example.com, for instance, the records of
+		// example.com.cn sort nearby.
 		h := hostOf(rec.URL)
 		if h == "" || !sameSite(h, domain) {
 			continue
@@ -360,10 +390,10 @@ func ccFetchBlock(ctx context.Context, c *http.Client, coll string, b ccBlock, d
 	return out, nil
 }
 
-// ccSURTPrefix 把域名转成 SURT 前缀。
+// ccSURTPrefix turns a domain into a SURT prefix.
 //
-// example.com -> "com,example" 这个前缀同时盖住 com,example) 本身
-// 和 com,example,www) 这类子域, 正好是我们要的范围。
+// example.com -> "com,example"; this prefix covers both com,example) itself
+// and subdomains such as com,example,www), which is exactly the scope we want.
 func ccSURTPrefix(domain string) string {
 	parts := strings.Split(strings.ToLower(strings.TrimSpace(domain)), ".")
 	for i, j := 0, len(parts)-1; i < j; i, j = i+1, j-1 {
@@ -372,44 +402,57 @@ func ccSURTPrefix(domain string) string {
 	return strings.Join(parts, ",")
 }
 
-// sampleBlocks 从候选块里均匀抽出最多 want 个。
+// sampleBlocks draws at most want blocks evenly out of the candidates.
 //
-// 这一步不能省, 而且代价是踩出来的。第一版直接取前六十个块,
-// 实测 example.com 拿回六万条地址、看着很漂亮, 但
-// blog.example.com/mapview/ForeignSingleMapView.do 一条都没有 ——
-// 而手工二分到那一段时, 单独一个块里就有一千一百四十六条。
+// This step cannot be left out, and the cost of learning that was paid the hard way.
+// The first version simply took the first sixty blocks;
+// measured, example.com came back with sixty thousand URLs and looked very lovely, but
+// blog.example.com/mapview/ForeignSingleMapView.do was not there at all --
+// while on binary-searching down to that stretch by hand, a single block held one
+// thousand one hundred and forty-six entries of it.
 //
-// 原因是索引按 SURT 键排序, 从头连着取六十个块只覆盖
-// com,example,blog)/library 这一带, 排在后面的 /mapview 永远轮不到。
-// 这正是 Wayback 当初 limit= 按字母序截断的同一个毛病,
-// 换了个地方又犯了一次。
+// The reason is that the index is sorted by SURT key, so taking sixty blocks from the
+// start in sequence covers only the
+// com,example,blog)/library neighbourhood, and /mapview, which sorts further back,
+// never gets its turn.
+// This is exactly the same problem as Wayback's old limit= truncating in alphabetical
+// order, committed once again somewhere else.
 //
-// 均匀铺开抽才能让各个目录都有机会进入视野。
+// Only drawing them spread out evenly gives every directory a chance to come into view.
 func sampleBlocks(blocks []ccBlock, want int) []ccBlock {
 	if want <= 0 || len(blocks) <= want {
 		return blocks
 	}
 	out := make([]ccBlock, 0, want)
 	for i := 0; i < want; i++ {
-		// 乘法在前、除法在后, 保证末尾那几块也能取到,
-		// 并且步长不会因为整数除法退化成 0。
+		// Multiplication first, division second, which guarantees that the last few
+		// blocks can be taken too,
+		// and that the step does not degenerate to 0 because of integer division.
 		out = append(out, blocks[i*len(blocks)/want])
 	}
 	return out
 }
 
-// spreadCollections 在时间轴上铺开挑几期抓取, 而不是只取最近几期。
+// spreadCollections picks a few crawl batches spread out along the timeline, instead of
+// taking only the most recent few.
 //
-// 按年份挑, 不按下标步长挑。Common Crawl 的出版频率这些年变过
-// (早年每年十几期, 近年四到六期), 固定步长回溯多少年是不确定的 ——
-// 实测隔八期只回到一年多以前, 而目标数据在两年前那一期。
+// It picks by year, not by index step. Common Crawl's publication frequency has changed
+// over the years
+// (a dozen-odd batches a year in the early days, four to six in recent years), so how
+// many years a fixed step goes back is uncertain --
+// measured, a gap of eight batches only went back a little over a year, while the target
+// data was in the batch from two years ago.
 //
-// 为什么要回溯: 实测同一个域名在各期里的抓取量差一个数量级,
-// example.com 从 2024 年那期的 158 个块缩到最近一期的 17 个。
-// 只看最近几期就只看到这个站点最近的、也是最小的那一面;
-// 而老批次里那些已经下线、服务端却还能访问的接口, 恰恰是最容易出货的。
+// Why go back at all: measured, how much of one domain is crawled differs by an order of
+// magnitude between batches;
+// example.com shrank from 158 blocks in that 2024 batch to 17 in the most recent one.
+// Looking only at the most recent few batches means seeing only the most recent, and
+// also the smallest, side of this site;
+// while those endpoints in the old batches that are already retired yet still reachable
+// on the server are precisely the ones that most readily deliver.
 //
-// 取法: 最新那一期, 外加往前每隔 yearGap 年各取该年最新的一期。
+// How they are taken: the newest batch, plus the newest batch of each year going back
+// every yearGap years.
 func spreadCollections(all []string, want, yearGap int) []string {
 	if want <= 0 || len(all) == 0 {
 		return nil
@@ -417,7 +460,8 @@ func spreadCollections(all []string, want, yearGap int) []string {
 	if len(all) <= want {
 		return all
 	}
-	// all 已按名字倒序, 所以每一年第一次出现的就是那年最新的一期。
+	// all is already in reverse name order, so the first appearance of each year is that
+	// year's newest batch.
 	newestOfYear := map[int]string{}
 	var years []int
 	for _, c := range all {
@@ -435,12 +479,12 @@ func spreadCollections(all []string, want, yearGap int) []string {
 	}
 	sort.Sort(sort.Reverse(sort.IntSlice(years)))
 
-	out := []string{all[0]} // 最新一期总是要的
+	out := []string{all[0]} // the newest batch is always wanted
 	for i := 1; i < want; i++ {
 		target := years[0] - i*yearGap
 		best := 0
 		for _, y := range years {
-			// 取不晚于目标年份的最近一年
+			// take the closest year no later than the target year
 			if y <= target && y > best {
 				best = y
 			}
@@ -456,7 +500,7 @@ func spreadCollections(all []string, want, yearGap int) []string {
 	return out
 }
 
-// ccYearOf 从批次名里取出年份, 形如 CC-MAIN-2026-39 -> 2026。
+// ccYearOf takes the year out of a batch name, of the form CC-MAIN-2026-39 -> 2026.
 func ccYearOf(coll string) int {
 	parts := strings.Split(coll, "-")
 	if len(parts) < 3 {

@@ -7,11 +7,14 @@ import (
 	"time"
 )
 
-// waitProcessExit 等一个进程退出, 最多等 max。返回它是否已经退出。
+// waitProcessExit waits for a process to exit, for at most max. It returns whether it has
+// already exited.
 //
-// 浏览器进程被取消上下文之后要过一会儿才真的消失; 进程还在时去删它的用户目录,
-// 文件被占用 (Windows) 删不掉。用轮询而不是 os.Process.Wait: 进程对象属于 chromedp,
-// 它自己已经在 Wait 了, 再 Wait 一次是未定义行为。
+// A browser process takes a while to really disappear after its context has been cancelled;
+// deleting its user directory while the process is still there does not work, because the files
+// are held open (Windows). Polling is used rather than os.Process.Wait: the process object
+// belongs to chromedp, which is already waiting on it itself, and waiting on it a second time
+// is undefined behaviour.
 func waitProcessExit(pid int, max time.Duration) bool {
 	if pid <= 0 {
 		return true
@@ -28,8 +31,10 @@ func waitProcessExit(pid int, max time.Duration) bool {
 	}
 }
 
-// removeDirRetry 删一个目录, 删不掉 (文件刚被释放、杀毒软件正在扫) 就隔一会儿再试。
-// 最终删不掉也不报错: 留下的由下一次 SweepStaleProfiles 收拾。
+// removeDirRetry deletes a directory, and when it cannot be deleted (the files have only just
+// been released, antivirus software is scanning them) it tries again a moment later.
+// Not managing to delete it in the end is not reported as an error either: what is left behind
+// is cleared up by the next SweepStaleProfiles.
 func removeDirRetry(dir string) {
 	if dir == "" {
 		return
@@ -42,11 +47,13 @@ func removeDirRetry(dir string) {
 	}
 }
 
-// dirSizeCap 是量目录大小时最多看多少个条目。浏览器缓存里文件很多,
-// 量大小不能变成一次长时间的遍历; 看不完就按已看到的算, 只会偏小 (更晚回收), 不会误回收。
+// dirSizeCap is how many entries are looked at at most when measuring the size of a directory.
+// There are a great many files in a browser cache, and measuring the size must not turn into one
+// long traversal; when it cannot be finished, the figure is taken from what has been seen so far,
+// which can only come out too small (recycling later), never recycling by mistake.
 const dirSizeCap = 60000
 
-// dirSize 估算一个目录占多少字节 (最多遍历 dirSizeCap 个条目)。
+// dirSize estimates how many bytes a directory takes up (traversing at most dirSizeCap entries).
 func dirSize(dir string) int64 {
 	if dir == "" {
 		return 0

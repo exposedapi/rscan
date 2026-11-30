@@ -5,45 +5,48 @@ import (
 	"strings"
 )
 
-// taintPlaceholder 会在运行时被替换成本次扫描的污点前缀。
+// taintPlaceholder is replaced at run time by the taint prefix of this scan.
 const taintPlaceholder = "__RSCAN_TAINT__"
 
-// sourcesPlaceholder 会被替换成"输入源 -> 污点串"的映射。
+// sourcesPlaceholder is replaced by the "input source -> taint string" mapping.
 const sourcesPlaceholder = "__RSCAN_SOURCES__"
 
-// SourceTaints 描述要往各个非 URL 输入源里写入的污点。
+// SourceTaints describes the taints to be written into each of the non-URL input sources.
 //
-// URL 里的污点由访问地址直接带入, 而下面这几个源必须在页面脚本跑起来之前
-// 先布置好, 否则页面读到的是空值, 这条数据流就永远测不出来。
+// The taint in the URL is carried straight in by the address being visited, while the few
+// sources below must be set up before the page's scripts start running, otherwise the page reads
+// an empty value and that data flow can never be detected.
 type SourceTaints struct {
-	// Name 写入 window.name。跨页面保留, 是经典的可控输入。
+	// Name is written into window.name. It is kept across pages, and is a classic controllable input.
 	Name string `json:"name,omitempty"`
-	// Referrer 覆盖 document.referrer 的返回值。
+	// Referrer overrides the value document.referrer returns.
 	Referrer string `json:"referrer,omitempty"`
-	// Message 在页面加载后通过 postMessage 投递。
+	// Message is delivered by postMessage after the page has loaded.
 	Message string `json:"message,omitempty"`
-	// MessageShapes 是照着页面自己的处理器构造出的消息。
+	// MessageShapes are the messages constructed after the page's own handlers.
 	//
-	// 通用探针只发一个字符串和一个固定形状的对象, 而真实处理器普遍先做
-	// 一道结构校验 —— if (e.data.action !== "save") return; ——
-	// 通用探针连那条分支都进不了, 后面的数据流一点都测不出来。
-	// 这里装的是照着脚本里读出的字段名和门槛值拼出来的消息,
-	// 污点放在非门槛字段上, 门槛字段填它要求的值。
+	// The generic probe only sends one string and one object of a fixed shape, whereas real
+	// handlers commonly do a structural check first -- if (e.data.action !== "save") return; --
+	// which the generic probe cannot even get past, so nothing of the data flow behind it can be
+	// detected at all.
+	// What goes in here are messages assembled from the field names and gate values read out of
+	// the script, with the taint placed on a non-gate field and the gate fields filled in with
+	// the value they require.
 	MessageShapes []map[string]string `json:"messageShapes,omitempty"`
-	// Storage 写入 localStorage 与 sessionStorage。
+	// Storage is written into localStorage and sessionStorage.
 	Storage string `json:"storage,omitempty"`
-	// Cookie 写入 document.cookie。
+	// Cookie is written into document.cookie.
 	Cookie string `json:"cookie,omitempty"`
 }
 
-// Empty 判断是否没有任何非 URL 源需要布置。
+// Empty reports whether there is no non-URL source to set up at all.
 func (s SourceTaints) Empty() bool {
 	return s.Name == "" && s.Referrer == "" && s.Message == "" &&
 		s.Storage == "" && s.Cookie == "" && len(s.MessageShapes) == 0
 }
 
-// buildHook 把污点前缀与输入源映射填进钩子脚本。
-// 前缀为空表示只做执行确认, 不追踪数据流。
+// buildHook fills the taint prefix and the input-source mapping into the hook script.
+// An empty prefix means only execution confirmation is done, with no data-flow tracking.
 func buildHook(taint string, src SourceTaints) string {
 	js := strings.ReplaceAll(hookJS, taintPlaceholder, taint)
 	b, err := json.Marshal(src)
@@ -53,17 +56,20 @@ func buildHook(taint string, src SourceTaints) string {
 	return strings.ReplaceAll(js, sourcesPlaceholder, string(b))
 }
 
-// hookJS 在页面任何脚本运行之前注入。
+// hookJS is injected before any script of the page runs.
 //
-// 它做三件事:
+// It does three things:
 //
-//  1. 接管 alert/confirm/prompt。payload 执行时会调用 alert(令牌), 这里把令牌记下来,
-//     同时避免弹出真实对话框把浏览器卡住。
-//  2. 布置非 URL 的输入源。window.name、document.referrer、postMessage、
-//     storage、cookie 都是页面可读的可控数据, 必须在页面脚本跑起来之前先写好。
-//  3. 钩住会把字符串当 HTML 或代码处理的全部 DOM sink。污点流进其中任何一个,
-//     就说明用户可控数据到达了危险位置 —— 这是 DOM 型 XSS 的判定依据。
-//     纯前端的漏洞在服务端响应里完全看不到, 只能在浏览器运行时抓。
+//  1. It takes over alert/confirm/prompt. When the payload executes it calls alert(token), and
+//     the token is recorded here, while a real dialog that would jam the browser is avoided.
+//  2. It sets up the non-URL input sources. window.name, document.referrer, postMessage,
+//     storage and cookie are all controllable data the page can read, and they must be written
+//     before the page's scripts start running.
+//  3. It hooks every DOM sink that treats a string as HTML or as code. The taint flowing into
+//     any one of them means user-controllable data has reached a dangerous position -- that is
+//     the basis for a DOM XSS verdict.
+//     A purely front-end vulnerability cannot be seen at all in the server-side response, it can
+//     only be caught in the browser at run time.
 const hookJS = `
 (function () {
   if (window.__rscanReady) { return; }
@@ -79,11 +85,12 @@ const hookJS = `
       if (s.length > 400) { s = s.slice(0, 400); }
       var item = { kind: kind, value: s };
       window.__rscanHits.push(item);
-      // 同时往顶层窗口记一份。
+      // Record a copy in the top-level window at the same time.
       //
-      // 钩子会被注入到每一个框架, 但结果读的是顶层窗口的数组。
-      // srcdoc 或动态 iframe 里执行的载荷, 记在自己那一份里就丢了 ——
-      // 同源的情况下往上写一份, 跨框架的执行才能被看到。
+      // The hook is injected into every frame, but the result is read from the array of the
+      // top-level window. A payload that executes inside a srcdoc or a dynamic iframe is lost if
+      // it is recorded only in its own copy -- writing a copy upwards when the origin is the
+      // same is what makes cross-frame execution visible.
       if (window.top !== window) {
         try {
           if (!window.top.__rscanHits) { window.top.__rscanHits = []; }
@@ -93,14 +100,16 @@ const hookJS = `
     } catch (e) {}
   }
 
-  // 原型链污染: 不光要知道"被污染了", 还要知道"是谁污染的"。
+  // Prototype-chain pollution: knowing "it was polluted" is not enough, we also have to know "who polluted it".
   //
-  // 只报"Object.prototype 被写入"的价值很有限 —— 使用者拿着这条还得自己
-  // 去翻一兆的打包产物找污染点。而这件事机器做起来比人快得多:
-  // 在标记名上装一个 setter, 写入发生时把调用栈记下来, 污染源就自己跳出来了。
+  // Reporting no more than "Object.prototype was written to" is of very limited value -- the user
+  // holding that line still has to go and dig through a megabyte of bundled output themselves to
+  // find the pollution point. And a machine does that job far faster than a person:
+  // install a setter on the mark name, record the call stack when the write happens, and the
+  // source of the pollution jumps out by itself.
   //
-  // setter 必须把值真的存下来 (定义成自有属性), 否则后面那句
-  // ({})["__rscanPP__"] !== undefined 的判定会永远为假, 污染反而测不出来。
+  // The setter must really store the value (define it as an own property), otherwise the later
+  // test ({})["__rscanPP__"] !== undefined is always false and the pollution cannot be detected at all.
   var PPMARK = "__rscanPP__";
   window.__rscanPPStack = "";
   try {
@@ -123,13 +132,14 @@ const hookJS = `
     });
   } catch (e) {}
 
-  // internalWrite 为真时, 当前这次写入是钩子自己干的, 不是页面干的。
+  // When internalWrite is true, the write happening now is the hook's own doing, not the page's.
   //
-  // 投递 postMessage 用的那个 iframe 要把污点写进 srcdoc, 而 srcdoc 本身就是
-  // 被监控的 sink。不区分的话, 扫描器会把自己的投递动作报成一条 DOM 漏洞 ——
-  // 实测正是如此: /dom/message 上报出 "postMessage -> iframe.srcdoc",
-  // 看着像真阳性, 其实是自证; 更糟的是它把页面真正的 innerHTML 数据流挤掉了,
-  // 那条才是该报的。
+  // The iframe used to deliver the postMessage has to write the taint into srcdoc, and srcdoc is
+  // itself a monitored sink. Without the distinction, the scanner reports its own delivery action
+  // as a DOM vulnerability -- and that is exactly what happened in practice: /dom/message
+  // reported "postMessage -> iframe.srcdoc", which looks like a true positive but is really the
+  // scanner proving itself; worse still, it squeezed out the page's real innerHTML data flow,
+  // and that is the one that should have been reported.
   var internalWrite = false;
 
   function sink(name, value) {
@@ -140,7 +150,7 @@ const hookJS = `
     } catch (e) {}
   }
 
-  // ---- 对话框: payload 执行的信号 ----
+  // ---- Dialogs: the signal that the payload executed ----
   var dialogs = ["alert", "confirm", "prompt"];
   for (var i = 0; i < dialogs.length; i++) {
     (function (n) {
@@ -148,7 +158,7 @@ const hookJS = `
     })(dialogs[i]);
   }
 
-  // ---- 布置非 URL 输入源 ----
+  // ---- Setting up the non-URL input sources ----
   try { if (SRC.name) { window.name = SRC.name; } } catch (e) {}
   try {
     if (SRC.referrer) {
@@ -176,7 +186,7 @@ const hookJS = `
     }
   } catch (e) {}
 
-  // ---- HTML 注入类 sink ----
+  // ---- HTML-injection sinks ----
   function wrapFn(obj, name, label, argIdx) {
     try {
       var orig = obj[name];
@@ -218,8 +228,9 @@ const hookJS = `
   try { wrapFn(Range.prototype, "createContextualFragment", "createContextualFragment", 0); } catch (e) {}
   try { wrapFn(DOMParser.prototype, "parseFromString", "DOMParser.parseFromString", 0); } catch (e) {}
 
-  // setAttribute 是最容易被忽略的一条: 属性名本身决定危险与否,
-  // 把用户数据写进 onerror 或 href 和写进 innerHTML 一样致命。
+  // setAttribute is the one most easily overlooked: the attribute name itself decides whether it
+  // is dangerous, and writing user data into onerror or href is every bit as fatal as writing it
+  // into innerHTML.
   try {
     var origSetAttr = Element.prototype.setAttribute;
     Element.prototype.setAttribute = function (n, v) {
@@ -234,7 +245,7 @@ const hookJS = `
     };
   } catch (e) {}
 
-  // ---- 会被当成 URL 的属性赋值 ----
+  // ---- Assignments to attributes that are treated as a URL ----
   hookProp(HTMLAnchorElement.prototype, "href", "a.href");
   try { hookProp(HTMLScriptElement.prototype, "src", "script.src"); } catch (e) {}
   try { hookProp(HTMLIFrameElement.prototype, "src", "iframe.src"); } catch (e) {}
@@ -242,7 +253,7 @@ const hookJS = `
   try { hookProp(HTMLFormElement.prototype, "action", "form.action"); } catch (e) {}
   try { hookProp(HTMLObjectElement.prototype, "data", "object.data"); } catch (e) {}
 
-  // ---- 代码执行类 sink ----
+  // ---- Code-execution sinks ----
   try {
     var origEval = window.eval;
     window.eval = function (code) { sink("eval", code); return origEval.call(window, code); };
@@ -269,7 +280,7 @@ const hookJS = `
     };
   } catch (e) {}
 
-  // ---- 跳转类 sink: javascript: 伪协议可直接执行 ----
+  // ---- Navigation sinks: the javascript: pseudo-protocol executes directly ----
   try {
     wrapFn(window.location, "assign", "location.assign", 0);
     wrapFn(window.location, "replace", "location.replace", 0);
@@ -277,7 +288,7 @@ const hookJS = `
   } catch (e) {}
   try { hookProp(Location.prototype, "href", "location.href"); } catch (e) {}
 
-  // ---- jQuery: 等它加载好再挂 ----
+  // ---- jQuery: wait until it has loaded before hooking it ----
   try {
     var jqTries = 0;
     var jqTimer = setInterval(function () {
@@ -294,36 +305,43 @@ const hookJS = `
     }, 60);
   } catch (e) {}
 
-  // ---- postMessage 源: 必须从外来源投递 ----
+  // ---- The postMessage source: delivery must come from a foreign origin ----
   //
-  // 这里刻意不用 window.postMessage(...) 直接发给自己。
-  // 自己发给自己时 e.origin 就是页面自身的源, 任何来源白名单都会放行,
-  // 于是凡是"监听 message 再做危险操作"的页面都会被报成漏洞, 不管它校验得多严。
+  // window.postMessage(...) sending straight to ourselves is deliberately not used here.
+  // When we send to ourselves, e.origin is the page's own origin and any origin allow-list lets
+  // it through, so every page that listens for message and then does something dangerous gets
+  // reported as a vulnerability, however strictly it validates.
   //
-  // 实测吃过亏: bns.example.com 上报出 postMessage -> eval 的高危, 而那段代码
-  // (milo.js) 在 eval 之前是查来源的, 白名单只放行 *.example.com, 正则也写对了。
-  // 浏览器里对照过 —— 同源发过去 eval 会执行, 换成外来源就被挡在门外。
-  // 真实攻击者拿不到 example.com 的源, 那条"漏洞"根本打不通。
+  // We paid for this in practice: bns.example.com was reported as a High of postMessage -> eval,
+  // and yet that piece of code (milo.js) did check the origin before the eval, its allow-list let
+  // only *.example.com through, and the regex was written correctly too.
+  // Checked side by side in the browser -- sent from the same origin the eval executes, switched
+  // to a foreign origin it is kept out at the door.
+  // A real attacker cannot get hold of example.com's origin, so that vulnerability does not go
+  // through at all.
   //
-  // 改法是用一个 sandbox 且不带 allow-same-origin 的 iframe 当发送方,
-  // 它的源是 "null", 等同于一个外部站点。这样:
-  //   不校验来源的页面 —— 照样收得下, 真漏洞一条不少;
-  //   校验来源的页面 —— 挡住, 我们也就不会再报。
+  // The fix is to use an iframe that is sandboxed and carries no allow-same-origin as the sender;
+  // its origin is "null", which amounts to an external site. This way:
+  //   a page that does not check the origin -- takes it as before, not one real vulnerability is lost;
+  //   a page that does check the origin -- keeps it out, and we then no longer report it.
   //
-  // 代价要说清楚: 像 indexOf("example.com") 这种弱校验能被 example.com.evil.com 绕过,
-  // 但它会挡住 "null", 于是我们不报 —— 这类漏报换来的是整类误报的消失。
-  // 想覆盖它得有一个真实的攻击者域名, 扫描器造不出来。
+  // The cost has to be stated plainly: a weak check such as indexOf("example.com") can be got
+  // round by example.com.evil.com, but it does keep "null" out, so we do not report it -- and this
+  // class of missed finding buys the disappearance of a whole class of false positives.
+  // Covering it would take a real attacker domain, and a scanner cannot make one up.
   try {
     if (SRC.message) {
       var payloads = [
         SRC.message,
         { data: SRC.message, type: "message", message: SRC.message }
       ];
-      // 照着页面自己的处理器拼出来的消息排在后面一起投。
+      // The messages assembled after the page's own handlers are queued behind them and delivered together.
       //
-      // 上面两条是通用形状, 碰上"先校验结构再干活"的处理器一条都进不去。
-      // 这几条是按脚本里读出的字段名和门槛值拼的, 门槛字段填它要求的值,
-      // 其余字段放污点 —— 这样才谈得上走进那条分支。
+      // The two above are generic shapes, and not one of them gets in against a handler that
+      // checks the structure before doing anything.
+      // These few are assembled from the field names and gate values read out of the script: the
+      // gate fields are filled in with the value they require and the taint goes on the remaining
+      // fields -- only then is there any question of walking into that branch.
       try {
         if (SRC.messageShapes && SRC.messageShapes.length) {
           for (var si = 0; si < SRC.messageShapes.length; si++) {
@@ -336,10 +354,12 @@ const hookJS = `
       frame.setAttribute("aria-hidden", "true");
       frame.style.cssText = "display:none!important;width:0;height:0;border:0";
 
-      // 投递几次。页面的监听器可能在 DOMContentLoaded 之后才装上,
-      // 只投一次容易赶在它前面, 数据流就测不出来。
-      // 污点串里带着 <x> 这类探针字符, 拼进 srcdoc 之前要把尖括号转义掉,
-      // 否则一个 </script 就能把这段投递脚本提前截断。
+      // Deliver it several times. The page's listener may only be installed after
+      // DOMContentLoaded, and delivering just once easily gets in ahead of it, which leaves the
+      // data flow undetectable.
+      // The taint string carries probe characters such as <x>, so the angle brackets have to be
+      // escaped before it is assembled into srcdoc, otherwise a single </script is enough to cut
+      // this delivery script short early.
       var enc = JSON.stringify(payloads).replace(/</g, "\\u003c");
       internalWrite = true;
       frame.srcdoc =
@@ -357,22 +377,26 @@ const hookJS = `
       if (document.body) { attach(); } else {
         try { document.addEventListener("DOMContentLoaded", attach); } catch (e) { attach(); }
       }
-      // 投完就撤, 别把这个 iframe 留在页面上影响后面的取证。
+      // Pull it out as soon as delivery is done, so this iframe is not left on the page to disturb the evidence gathering that follows.
       setTimeout(function () { try { frame.remove(); } catch (e) {} }, 1500);
     }
   } catch (e) {}
 })();
 `
 
-// interactionJS 在页面静置之后执行, 用来触发那些需要用户操作才会跑的处理器。
+// interactionJS runs once the page has settled, to trigger the handlers that only run on a user
+// action.
 //
-// 无头浏览器里窗口没有真实焦点, autofocus 不会自然触发; 鼠标事件更不会。
-// 结果就是 onfocus 和 onmouseover 这类 payload 明明注入成功了, 却确认不了执行,
-// 只能记成 probable。这一步把这些事件主动派发一遍, 把它们提升到 confirmed。
+// In a headless browser the window has no real focus, so autofocus does not fire of its own
+// accord; mouse events fire even less. The result is that payloads such as onfocus and
+// onmouseover are plainly injected successfully and yet their execution cannot be confirmed, so
+// they can only be recorded as probable. This step dispatches those events deliberately, raising
+// them to confirmed.
 //
-// 这里刻意只派发合成事件, 并且只点击 javascript: 伪协议链接。
-// 无差别点击页面上的链接和按钮会触发跳转、表单提交乃至删除操作,
-// 那是扫描器绝对不能做的事。
+// Only synthetic events are dispatched here, and only javascript: pseudo-protocol links are
+// clicked, both of them deliberately. Clicking the links and buttons on a page indiscriminately
+// would trigger navigations, form submissions and even delete operations, and that is something
+// a scanner must absolutely never do.
 const interactionJS = `
 (function () {
   function each(sel, limit, fn) {
@@ -411,8 +435,8 @@ const interactionJS = `
     }
   });
 
-  // javascript: 伪协议链接。点击它只会执行脚本, 不会离开当前页面,
-  // 所以这是唯一安全的"真实点击"。
+  // javascript: pseudo-protocol links. Clicking one only executes a script, it does not leave
+  // the current page, so this is the only safe "real click".
   each("a[href^=\"javascript:\"],a[href^=\"JAVASCRIPT:\"]", 20, function (el) {
     try { el.click(); } catch (e) {}
   });

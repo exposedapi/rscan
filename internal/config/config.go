@@ -1,5 +1,5 @@
-// Package config 负责扫描配置与作用域控制。
-// 作用域是安全工具的第一道闸门: 扫描器绝不应该把流量打到授权范围之外的资产上。
+// Package config is responsible for the scan configuration and scope control.
+// The scope is a security tool's first gate: a scanner must never send traffic to assets outside the authorised range.
 package config
 
 import (
@@ -11,130 +11,144 @@ import (
 	"time"
 )
 
-// Config 是一次扫描任务的完整配置。
+// Config is the complete configuration of one scan job.
 type Config struct {
-	// ---- 目标与作用域 ----
-	Targets      []string // 起始 URL
-	SeedURLs     []string // 额外喂入的已知 URL, 不参与作用域判定但会被直接抓取
-	AllowHosts   []string // 允许触达的主机, 支持 *.example.com 通配
-	ExcludeRe    []string // 命中则跳过的 URL 正则
-	IncludeRe    []string // 非空时, 只有命中的 URL 才扫描
-	AllowSubdoms bool     // 是否自动允许目标域的子域
-	TestPath     bool     // 是否把 URL 路径段也当作注入点
-	TestCombo    bool     // 是否做多参数组合注入检测
+	// ---- targets and scope ----
+	Targets      []string // starting URLs
+	SeedURLs     []string // extra known URLs fed in, they take no part in the scope verdict but are crawled directly
+	AllowHosts   []string // hosts the scan may reach, *.example.com wildcards supported
+	ExcludeRe    []string // URL regexes; a match means skip
+	IncludeRe    []string // when non-empty, only URLs that match are scanned
+	AllowSubdoms bool     // whether to allow subdomains of the target domain automatically
+	TestPath     bool     // whether URL path segments count as injection points too
+	TestCombo    bool     // whether to run multi-parameter combination injection detection
 
-	// ---- 爬虫 ----
-	MaxDepth    int // 从起始 URL 出发的最大跳数
-	MaxPages    int // 最多抓取的页面数
-	MaxRequests int // 全局请求预算, 硬上限
+	// ---- crawler ----
+	MaxDepth    int // max hops from the starting URL
+	MaxPages    int // max pages to crawl
+	MaxRequests int // global request budget, a hard cap
 
-	// ---- 并发与限速 ----
-	Concurrency int           // 并发 worker 数
-	RateLimit   float64       // 每秒请求数上限, 0 表示不限
-	Timeout     time.Duration // 单请求超时
-	Retries     int           // 失败重试次数
+	// ---- concurrency and rate limit ----
+	Concurrency int           // number of concurrent workers
+	RateLimit   float64       // max requests per second, 0 means unlimited
+	Timeout     time.Duration // per-request timeout
+	Retries     int           // number of retries after a failure
 
-	// ---- 认证 ----
-	Headers   map[string]string // 附加请求头, 通常放 Authorization
-	Cookies   string            // 原始 Cookie 头
+	// ---- authentication ----
+	Headers   map[string]string // extra request headers, usually carrying Authorization
+	Cookies   string            // raw Cookie header
 	UserAgent string
 
-	// ---- 检测 ----
-	SkipParams   []string // 不注入的参数名, 如 csrf_token
-	TestHeaders  bool     // 是否把 Referer/UA 等请求头也当注入点
-	EnableDOM    bool     // 是否做 DOM XSS 运行时污点检测
-	EnableStored bool     // 是否做存储型两阶段检测
-	VerifyExec   bool     // 是否用无头浏览器验证实际执行
-	BrowserPath  string   // Chrome/Edge 可执行文件路径, 空则自动探测
-	BrowserPool  int      // 浏览器标签页并发数
+	// ---- detection ----
+	SkipParams   []string // parameter names that are not injected, such as csrf_token
+	TestHeaders  bool     // whether request headers such as Referer/UA count as injection points too
+	EnableDOM    bool     // whether to run DOM XSS runtime taint detection
+	EnableStored bool     // whether to run the Stored two-stage detection
+	VerifyExec   bool     // whether to verify actual execution with a headless browser
+	BrowserPath  string   // path to the Chrome/Edge executable, empty means probe for it automatically
+	BrowserPool  int      // number of concurrent browser tabs
 
-	// ---- 输出 ----
+	// ---- output ----
 	OutJSON string
 	OutHTML string
 	Verbose bool
 
-	// 编译后的内部状态
+	// internal state after compiling
 	allowMatchers []hostMatcher
 	excludeRes    []*regexp.Regexp
 	includeRes    []*regexp.Regexp
 }
 
-// 默认的危险路径关键字。扫描器点到这些链接会把自己登出, 或者删掉业务数据。
+// The default dangerous path keywords. If the scanner clicks these links it logs itself out, or deletes business data.
 var defaultDangerous = []string{
 	"logout", "signout", "sign-out", "log-out", "exit",
 	"delete", "remove", "destroy", "drop", "purge",
 	"reset-password", "deactivate", "unsubscribe",
 }
 
-// defaultSkipParams 是默认不注入的参数名。
+// defaultSkipParams is the set of parameter names that are not injected by default.
 //
-// 两类: 一类是 CSRF 令牌, 改动它会让请求直接被服务端打回, 测了也白测;
-// 另一类是广告平台的点击标识, 它们是不透明的随机串, 服务端只做透传统计,
-// 不会进入页面渲染。归档地址里这类参数占比很高, 不排掉会白白吃掉大量探测额度。
+// Two kinds: one kind is the CSRF token, changing it makes the server reject the request outright,
+// so testing it is wasted effort; the other kind is the click identifiers of the ad platforms,
+// which are opaque random strings that the server merely passes through for statistics and that
+// never enter page rendering. Parameters of this kind make up a high share of the archive URLs,
+// and not excluding them eats up a great deal of probe quota for nothing.
 //
-// utm_* 系列刻意保留: 它们经常被回显进 canonical 链接或统计脚本, 是真实的注入点。
+// The utm_* family is deliberately kept: it is often reflected into the canonical link or into
+// analytics scripts, so it is a real injection point.
 func defaultSkipParams() []string {
 	return []string{
-		// CSRF 令牌
+		// CSRF tokens
 		"csrf_token", "csrfmiddlewaretoken", "_token", "authenticity_token",
 		"__RequestVerificationToken", "_csrf", "csrfToken",
-		// 广告与统计平台的点击标识
+		// click identifiers of the ad and analytics platforms
 		"gclid", "gclsrc", "fbclid", "msclkid", "dclid", "wbraid", "gbraid",
 		"ttclid", "twclid", "yclid", "igshid", "li_fat_id", "s_kwcid",
 		"mc_cid", "mc_eid", "_ga", "_gl", "epik", "rdt_cid",
 	}
 }
 
-// DefaultMaxPages 是默认的页面数上限。
+// DefaultMaxPages is the default cap on the number of pages.
 //
-// 一千五。这个数不是"能扫多少页"的答案, 而是一道防失控的底 ——
-// 真正决定能扫多少页的是 MaxRequests, 而且几乎总是它先卡住。
+// Fifteen hundred. This number is not the answer to "how many pages can be scanned", it is a
+// backstop against running out of control --
+// what really decides how many pages can be scanned is MaxRequests, and it is almost always
+// MaxRequests that binds first.
 //
-// 实测某科研站 (深度 3): 抓 89 个页面用掉 5491 个请求, 约合每页 62 个。
-// 请求绝大多数花在注入点侦察上, 不是花在取页面本身。按这个比例,
-// 两万的请求预算大概在三百二十页上就见底了。也就是说原来那个 500
-// 在这类站点上根本够不着 —— 调它不会改变任何事, 因为卡住的是另一道闸。
+// Measured on a research site (depth 3): fetching 89 pages used up 5491 requests, about 62 per
+// page. The vast majority of the requests go on injection point reconnaissance, not on fetching
+// the pages themselves. At that ratio a request budget of twenty thousand runs out at around three
+// hundred and twenty pages. Which is to say that the old 500 was never even reached
+// on this kind of site -- tuning it changed nothing, because what bound was a different gate.
 //
-// 页面稀疏的站点则相反: 同一个目标深度 2 时每页只要 25 个请求,
-// 预算能撑到七百多页, 这时 500 就成了真闸门, 白白截断。
+// Sites with sparse pages are the opposite: on the same target at depth 2 each page needs only 25
+// requests, so the budget stretches to seven hundred-odd pages, and there 500 became the real gate
+// and truncated for nothing.
 //
-// 所以定成一千五: 让请求预算在所有现实情形下都是唯一的调节阀,
-// 页数上限只负责挡住日历翻页那种无底洞式的抓取。
-// 想扫更全该加的是 --max-requests, 不是这个数。
+// Hence fifteen hundred: let the request budget be the only control valve in every realistic
+// situation, and leave the page cap responsible only for blocking the bottomless-pit kind of crawl
+// such as paging through a calendar.
+// What to raise for fuller coverage is --max-requests, not this number.
 //
-// 代价要说清楚: 页数上多了, DOM 检测要跑的页面也多, 耗时和内存跟着涨。
-// 预算耗尽现在会明确报出来, 不会再悄无声息地停止发现。
+// The cost must be stated plainly: more pages means more pages for DOM detection to run on, so
+// time and memory rise with it. Budget exhaustion is now reported explicitly, it no longer stops
+// discovering things silently.
 const DefaultMaxPages = 5000
 
-// DefaultMaxRequests 是默认的全局请求预算, 也是覆盖面的真正总闸。
+// DefaultMaxRequests is the default global request budget, and the real master gate on coverage.
 //
-// 六万。原来是两万, 实测在中大型目标上会在半途耗尽。
+// Sixty thousand. It used to be twenty thousand, which measurement showed runs out half way
+// through on medium and large targets.
 //
-// 实测 example.com 通配符扫描 (2026-09-26): 抓到 1502 个页面、4355 个端点、
-// 20584 个注入点, 之后还要对 8522 个页面做 DOM 检测。两万的预算在
-// 逐参数侦察跑完之后就见底了, DOM 型那一整轮一个请求都没发出去 ——
-// 也就是说那次扫描的 DOM 结论是空的, 而不是"没问题"。
-// 按各阶段实际用量估, 那个目标至少需要三万, 而预算调大之后
-// 归档配额和脚本配额也跟着涨, 发现的注入点还会更多, 所以取六万。
+// Measured on an example.com wildcard scan (2026-09-26): 1502 pages, 4355 endpoints and
+// 20584 injection points were found, and 8522 pages still had to go through DOM detection
+// afterwards. A budget of twenty thousand ran out once the per-parameter reconnaissance had
+// finished, and the whole DOM round did not send a single request --
+// which is to say the DOM conclusion of that scan was empty, not "no problem".
+// Estimating from the actual usage of each stage, that target needs at least thirty thousand, and
+// once the budget is raised the archive quota and the script quota rise with it, so even more
+// injection points are found; hence sixty thousand.
 //
-// 代价要说清楚:
+// The cost must be stated plainly:
 //
-//	时间。默认限速每秒 20 个请求, 六万个请求光发请求就要五十分钟,
-//	加上渲染和浏览器验证, 大目标一次扫描可能要两三个小时。
-//	小目标不受影响 —— 预算是上限不是配额, 扫完就结束。
+//	Time. The default rate limit is 20 requests per second, so sixty thousand requests take fifty
+//	minutes just to send, and with rendering and browser verification on top, one scan of a large
+//	target may take two or three hours.
+//	Small targets are unaffected -- the budget is a cap, not a quota, and the scan ends when it is done.
 //
-//	内存。页面、注入点、发现都要留在内存里。这台机器上出过
-//	单进程提交 48.92 GB 的事故, 所以 serve 一直带着 --mem-limit。
-//	六万个请求对应的驻留数据是几十 MB 量级, 不是那次事故的量级,
-//	但预算再往上调的话要一起盯着内存。
+//	Memory. Pages, injection points and findings all have to stay in memory. This machine has had
+//	an incident where a single process committed 48.92 GB, which is why serve has always carried
+//	--mem-limit.
+//	The resident data for sixty thousand requests is on the order of tens of MB, not the order of
+//	that incident, but if the budget is raised further memory has to be watched along with it.
 //
-// 由它推算出来的另外两道闸门也跟着放宽:
+// The two other gates derived from it are relaxed along with it:
 //
-//	归档端点配额 3200 -> 9600
-//	站内脚本配额  600 -> 1800
+//	archive endpoint quota 3200 -> 9600
+//	in-site script quota    600 -> 1800
 const DefaultMaxRequests = 60000
 
-// Default 返回一份保守的默认配置。
+// Default returns a conservative default configuration.
 func Default() *Config {
 	return &Config{
 		AllowSubdoms: true,
@@ -159,7 +173,7 @@ func Default() *Config {
 
 type hostMatcher struct {
 	wildcard bool
-	host     string // wildcard 为 true 时存的是 .example.com 后缀
+	host     string // when wildcard is true this holds the .example.com suffix
 }
 
 func (m hostMatcher) match(host string) bool {
@@ -173,12 +187,12 @@ func (m hostMatcher) match(host string) bool {
 	return host == m.host
 }
 
-// Compile 校验配置并编译内部匹配器。必须在扫描开始前调用一次。
+// Compile validates the configuration and compiles the internal matchers. It must be called once before the scan starts.
 func (c *Config) Compile() error {
 	if len(c.Targets) == 0 {
-		return fmt.Errorf("未指定扫描目标")
+		return fmt.Errorf("no scan target specified")
 	}
-	// 目标自身的 host 永远在允许范围内
+	// the target's own host is always within the allowed range
 	seen := map[string]bool{}
 	add := func(h string, wild bool) {
 		h = strings.ToLower(h)
@@ -193,13 +207,13 @@ func (c *Config) Compile() error {
 	for _, t := range c.Targets {
 		u, err := url.Parse(t)
 		if err != nil {
-			return fmt.Errorf("目标 URL 无法解析 %q: %w", t, err)
+			return fmt.Errorf("target URL cannot be parsed %q: %w", t, err)
 		}
 		if u.Scheme != "http" && u.Scheme != "https" {
-			return fmt.Errorf("目标 URL 必须是 http/https: %q", t)
+			return fmt.Errorf("target URL must be http/https: %q", t)
 		}
 		if u.Hostname() == "" {
-			return fmt.Errorf("目标 URL 缺少主机名: %q", t)
+			return fmt.Errorf("target URL has no hostname: %q", t)
 		}
 		add(u.Hostname(), false)
 		if c.AllowSubdoms {
@@ -222,14 +236,14 @@ func (c *Config) Compile() error {
 	for _, re := range c.ExcludeRe {
 		r, err := regexp.Compile(re)
 		if err != nil {
-			return fmt.Errorf("排除正则无效 %q: %w", re, err)
+			return fmt.Errorf("invalid exclude regex %q: %w", re, err)
 		}
 		c.excludeRes = append(c.excludeRes, r)
 	}
 	for _, re := range c.IncludeRe {
 		r, err := regexp.Compile(re)
 		if err != nil {
-			return fmt.Errorf("包含正则无效 %q: %w", re, err)
+			return fmt.Errorf("invalid include regex %q: %w", re, err)
 		}
 		c.includeRes = append(c.includeRes, r)
 	}
@@ -246,8 +260,8 @@ func (c *Config) Compile() error {
 	return nil
 }
 
-// InScope 判断一个 URL 是否在授权扫描范围内。
-// 这是爬虫和扫描器每次发请求前都要过的闸门。
+// InScope decides whether a URL is within the authorised scan range.
+// This is the gate the crawler and the scanner have to pass before every request they send.
 func (c *Config) InScope(rawURL string) bool {
 	u, err := url.Parse(rawURL)
 	if err != nil {
@@ -270,10 +284,13 @@ func (c *Config) InScope(rawURL string) bool {
 	if !ok {
 		return false
 	}
-	// 用户的 --exclude / --include 正则是照"人读得懂的写法"写的 (删除、name='x'), 而爬虫交过来的地址里
-	// 非 ASCII 字节、引号、空格已经按浏览器的规则编码成 %XX 了 (normalizeURL), 正则对着编码形式就匹配不上 ——
-	// 本来被排除的"删除"类链接会被放进来扫。所以两种写法都试: 排除是任一命中就排除, 包含是任一命中就算命中,
-	// 只会比只看原样多排除 / 多包含, 不会放过原来排除掉的地址。没配正则 (默认) 或地址里没有 % 时不多做任何事。
+	// The user's --exclude / --include regexes are written in "a human-readable form" (删除 ("delete"), name='x'), while in the URLs
+	// the crawler hands over, the non-ASCII bytes, the quotes and the spaces have already been encoded into %XX by the
+	// browser's rules (normalizeURL), so a regex matched against the encoded form does not match --
+	// and a link of the "删除" kind that should have been excluded gets let in and scanned. So both forms are tried: for
+	// exclude, any match excludes; for include, any match counts as a match. That can only exclude more / include more
+	// than looking at the raw form alone, it never lets through a URL that was excluded before. When no regex is
+	// configured (the default), or when the URL has no %, nothing extra is done.
 	decoded := ""
 	if (len(c.excludeRes) > 0 || len(c.includeRes) > 0) && strings.IndexByte(rawURL, '%') >= 0 {
 		decoded = percentDecodeLenient(rawURL)
@@ -298,9 +315,10 @@ func (c *Config) InScope(rawURL string) bool {
 	return true
 }
 
-// percentDecodeLenient 把字符串里合法的 %XX 解成字节, 不合法的 (孤立的 %、%zz) 原样留着。
-// 不能用 url.PathUnescape: 它遇到一处坏转义就整个报错, 而 "?q=100%&op=%E5%88%A0" 这种混着裸百分号的地址
-// 正是爬虫常见的输入。结果只给正则匹配用, 不拿去请求。
+// percentDecodeLenient decodes the valid %XX in a string into bytes and leaves the invalid ones (a lone %, %zz) as they are.
+// url.PathUnescape cannot be used: it errors out on the whole string at the first bad escape, and a URL mixing in a bare
+// percent sign such as "?q=100%&op=%E5%88%A0" is exactly the common crawler input. The result is only used for regex
+// matching, it is never taken to a request.
 func percentDecodeLenient(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
@@ -329,15 +347,18 @@ func unhexByte(c byte) byte {
 	return c - 'A' + 10
 }
 
-// IsDangerous 判断 URL 是否指向破坏性操作。爬虫不应主动点击这类链接。
+// IsDangerous decides whether a URL points at a destructive action. The crawler should not click links of this kind on its own.
 //
-// 判定只看 scheme 和主机之后的部分: 路径、查询串、片段。关键字表是拿来认"操作"的,
-// 主机名不是操作 —— 原来对整条 URL 做子串匹配, 目标主机名里只要带 drop / exit /
-// remove / delete / purge (dropzone.example.com、exit.example.org), 这个站上每一条地址都
-// 成了"破坏性链接", 连起始地址自己都被跳过, 整轮扫描一个页面也抓不到。
+// The verdict looks only at the part after the scheme and the host: the path, the query string and
+// the fragment. The keyword table is there to recognise an "action", and a hostname is not an
+// action -- the old code did a substring match against the whole URL, so as soon as the target
+// hostname carried drop / exit / remove / delete / purge (dropzone.example.com, exit.example.org),
+// every single URL on that site became a "destructive link", even the starting URL itself was
+// skipped, and the whole scan could not fetch a single page.
 //
-// 路径和查询串上的每一条关键字判定和原来完全一样严 (?action=delete、
-// ?redirect=/logout、/admin/delete/1 都照旧命中), 唯一放开的是主机名。
+// Every keyword verdict on the path and the query string is exactly as strict as before
+// (?action=delete, ?redirect=/logout, /admin/delete/1 all still match); the only thing relaxed is
+// the hostname.
 func (c *Config) IsDangerous(rawURL string) bool {
 	low := strings.ToLower(withoutHost(rawURL))
 	for _, kw := range defaultDangerous {
@@ -348,11 +369,12 @@ func (c *Config) IsDangerous(rawURL string) bool {
 	return false
 }
 
-// DangerousKeyword 返回让 rawURL 被判为破坏性操作的第一个关键字, 没有命中时返回空串。
+// DangerousKeyword returns the first keyword that made rawURL be judged a destructive action, or an empty string when nothing matched.
 //
-// 它只用来在账目里说明"这条链接为什么被跳过" (覆盖说明里给使用者看), 放行与否仍然只由
-// IsDangerous 决定 —— 两者用同一张表、同样的判定文本, 调用方应当先问 IsDangerous,
-// 命中了再用它取关键字, 不要拿它的结果去做放行判断。
+// It is only used in the ledger to explain "why this link was skipped" (shown to the user in the
+// coverage notice); whether a URL is let through is still decided by IsDangerous alone -- the two
+// use the same table and the same verdict text, and a caller should ask IsDangerous first and only
+// then use this to get the keyword, never take its result to decide whether to let a URL through.
 func (c *Config) DangerousKeyword(rawURL string) string {
 	low := strings.ToLower(withoutHost(rawURL))
 	for _, kw := range defaultDangerous {
@@ -363,10 +385,11 @@ func (c *Config) DangerousKeyword(rawURL string) string {
 	return ""
 }
 
-// HostInScope 只看主机名是否落在允许的范围内, 不看 --exclude / --include 正则。
+// HostInScope looks only at whether the hostname falls within the allowed range, not at the --exclude / --include regexes.
 //
-// 同样只用于账目: 一条链接被 InScope 挡下时, 靠它分清是"主机在授权范围之外"
-// (使用者可能想加 --scope) 还是"主机没问题、被排除规则挡了"。作用域闸门本身仍是 InScope。
+// Also only for the ledger: when a link is turned away by InScope, it tells apart "the host is
+// outside the authorised range" (the user may want to add --scope) from "the host has no problem,
+// an exclude rule blocked it". The scope gate itself is still InScope.
 func (c *Config) HostInScope(host string) bool {
 	for _, m := range c.allowMatchers {
 		if m.match(host) {
@@ -376,19 +399,20 @@ func (c *Config) HostInScope(host string) bool {
 	return false
 }
 
-// withoutHost 去掉 "scheme://主机[:端口]" 前缀, 返回其后的路径、查询串和片段。
+// withoutHost strips the "scheme://host[:port]" prefix and returns the path, query string and fragment after it.
 //
-// 拿不准的一律原样返回整串 (让判定和以前一样严): 没有 scheme://、
-// "://" 出现在路径或查询串里 (/go?u=http://x/logout)、主机部分带有不寻常的字符
-// (用户信息 user:pw@、分号、空白、非数字端口) —— 这些形态下宁可多判几条危险,
-// 也不能因为解析得不像样而放过一个真正的破坏性地址。
+// Anything uncertain returns the whole string unchanged (keeping the verdict as strict as before):
+// no scheme://, a "://" appearing inside the path or the query string (/go?u=http://x/logout), a
+// host part carrying unusual characters (user info user:pw@, a semicolon, whitespace, a non-numeric
+// port) -- in these shapes it is better to judge a few extra URLs dangerous than to let one
+// genuinely destructive URL through because the parse came out misshapen.
 func withoutHost(raw string) string {
 	i := strings.Index(raw, "://")
 	if i <= 0 || !isSchemeToken(raw[:i]) {
 		return raw
 	}
 	rest := raw[i+3:]
-	// 反斜杠也算主机的终点: 浏览器把 http://a.com\logout 当成 /logout 处理。
+	// A backslash also ends the host: a browser treats http://a.com\logout as /logout.
 	end := strings.IndexAny(rest, "/?#\\")
 	if end < 0 {
 		end = len(rest)
@@ -399,7 +423,7 @@ func withoutHost(raw string) string {
 	return rest[end:]
 }
 
-// isSchemeToken 判断 s 是否是合法的 URL scheme (字母开头, 其后字母数字和 +-.)。
+// isSchemeToken decides whether s is a valid URL scheme (starts with a letter, then letters, digits and +-.).
 func isSchemeToken(s string) bool {
 	for i := 0; i < len(s); i++ {
 		c := s[i]
@@ -413,11 +437,11 @@ func isSchemeToken(s string) bool {
 	return len(s) > 0
 }
 
-// isPlainHostPort 判断 s 是不是一个寻常的 "主机[:端口]": 主机由字母数字和 . - _ 构成
-// (含 IPv6 的方括号写法与非 ASCII 的国际化域名), 端口只能是数字。
+// isPlainHostPort decides whether s is an ordinary "host[:port]": the host is made of letters, digits and . - _
+// (including the IPv6 bracket form and non-ASCII internationalised domain names), and the port can only be digits.
 func isPlainHostPort(s string) bool {
 	host, port := s, ""
-	if strings.HasPrefix(s, "[") { // IPv6 字面量, 如 [::1]:8080
+	if strings.HasPrefix(s, "[") { // an IPv6 literal, such as [::1]:8080
 		j := strings.IndexByte(s, ']')
 		if j < 0 {
 			return false
@@ -453,7 +477,7 @@ func isPlainHostPort(s string) bool {
 	return true
 }
 
-// SkipParam 判断某个参数是否应跳过注入。
+// SkipParam decides whether a given parameter should be skipped for injection.
 func (c *Config) SkipParam(name string) bool {
 	low := strings.ToLower(name)
 	for _, s := range c.SkipParams {
@@ -464,10 +488,11 @@ func (c *Config) SkipParam(name string) bool {
 	return false
 }
 
-// ApplyAuth 把配置里的认证信息附加到请求头上。
+// ApplyAuth attaches the authentication information from the configuration to the request headers.
 //
-// 只在请求尚未设置该头时才填入。请求头本身也是注入点之一,
-// 如果这里无条件覆盖, 针对 User-Agent 或 Referer 的注入就会被自己抹掉。
+// It fills one in only when the request has not set that header yet. A request header is itself one
+// of the injection points, and if this overwrote unconditionally, an injection aimed at User-Agent
+// or Referer would be wiped out by us.
 func (c *Config) ApplyAuth(h http.Header) {
 	if h == nil {
 		return

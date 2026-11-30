@@ -1,9 +1,12 @@
 package scanner
 
-// 限速 (HTTP 429, 或带 Retry-After 的 503) 的探测不能被记成「无回显」/「防护有效」(RL1L)。
+// A rate limited probe (HTTP 429, or a 503 carrying Retry-After) must not be recorded as
+// "no reflection" / "protection holds" (RL1L).
 //
-// 这个文件只用基线树里就有的接口 (Progress 事件、Stats 里的老计数、Findings), 所以同一份文件也能放进
-// base_v10a 里跑 —— 在那里「改前失败」是运行期的断言失败 (结论文字还是「无回显」), 不是编译不过。
+// This file uses only interfaces that already exist in the baseline tree (Progress events,
+// the old counters in Stats, Findings), so the very same file can also be dropped into
+// base_v10a and run -- there, "fails before the change" is a run-time assertion failure
+// (the verdict text is still "no reflection"), not a compile error.
 
 import (
 	"context"
@@ -21,8 +24,8 @@ import (
 	"github.com/r1s1226/rscan/internal/model"
 )
 
-// rlLabelOf 是限速探测在进度里应有的结论文字。
-const rlLabelOf = "无法判断 (被限速)"
+// rlLabelOf is the verdict text a rate limited probe should carry in the progress log.
+const rlLabelOf = "inconclusive (rate limited)"
 
 type rlHarness struct {
 	sc      *Scanner
@@ -38,7 +41,8 @@ func (h *rlHarness) Results() []string {
 	return append([]string(nil), h.results...)
 }
 
-// newRLHarness 起一个服务端 (handler 收到的 n 是第几个请求, 从 1 数) 和一个接了进度回调的扫描器。
+// newRLHarness starts a server (the n the handler receives is which request this is,
+// counted from 1) and a scanner with the progress callback wired up.
 func newRLHarness(t *testing.T, handler func(n int, w http.ResponseWriter, r *http.Request)) *rlHarness {
 	t.Helper()
 	h := &rlHarness{}
@@ -79,7 +83,7 @@ func (h *rlHarness) recon(t *testing.T, pts ...*model.InjectionPoint) {
 
 const rlPad = "padding padding padding padding padding padding padding padding padding padding "
 
-// 各种限速响应的写法。
+// The various forms a rate limited response can take.
 func rlResp429Long(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/html")
 	w.WriteHeader(429)
@@ -105,7 +109,9 @@ func rlResp503RA(w http.ResponseWriter, _ *http.Request) {
 	fmt.Fprint(w, "<html><head><title>503</title></head><body>"+strings.Repeat(rlPad, 25)+"</body></html>")
 }
 
-// 429 的错误页把参数 HTML 转义后回显 (例如「请求 /search?q=… 太频繁」): 以前被记成「有回显但已正确转义」。
+// A 429 error page that HTML-encodes the parameter and reflects it (for example
+// "requests to /search?q=... are too frequent"): this used to be recorded as
+// "reflected but encoded".
 func rlResp429Escaped(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html")
 	w.WriteHeader(429)
@@ -113,24 +119,25 @@ func rlResp429Escaped(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprint(w, "<html><head><title>429</title></head><body>too many requests for "+q+strings.Repeat(rlPad, 25)+"</body></html>")
 }
 
-// 正常的 200 页面, 参数不回显。
+// A normal 200 page that does not reflect the parameter.
 func rlResp200NoEcho(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/html")
 	fmt.Fprint(w, "<html><head><title>ok</title></head><body>nothing here</body></html>")
 }
 
-// 限速响应上的探测: 结论是「无法判断 (被限速)」, 不是「无回显」/「有回显但已正确转义」; 恰好一个请求; 没有发现。
+// Probing against a rate limited response: the verdict is "inconclusive (rate limited)",
+// not "no reflection" / "reflected but encoded"; exactly one request; no finding.
 func TestRateLimitedProbeIsLabelledInconclusiveNotNoEcho(t *testing.T) {
 	cases := []struct {
 		name    string
 		resp    func(http.ResponseWriter, *http.Request)
-		blocked int64 // 又短又没标题的 429 同时被判成「被拦」, 止损计数照旧要喂
+		blocked int64 // a short, title-less 429 is judged "blocked" at the same time, and the stop-loss counter still has to be fed
 	}{
-		{"429 带标题的大页面", rlResp429Long, 0},
-		{"429 又短又没标题 (同时是被拦)", rlResp429Short, 1},
+		{"429 large page with a title", rlResp429Long, 0},
+		{"429 short and title-less (also blocked)", rlResp429Short, 1},
 		{"429 JSON", rlResp429JSON, 1},
 		{"503 + Retry-After", rlResp503RA, 0},
-		{"429 错误页里把参数转义后回显", rlResp429Escaped, 0},
+		{"429 error page encodes the parameter and reflects it", rlResp429Escaped, 0},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -138,25 +145,26 @@ func TestRateLimitedProbeIsLabelledInconclusiveNotNoEcho(t *testing.T) {
 			h.recon(t, h.point("/search", "q"))
 			got := h.Results()
 			if len(got) != 1 || got[0] != rlLabelOf {
-				t.Errorf("结论 = %q, 应为 %q", got, rlLabelOf)
+				t.Errorf("verdict = %q, should be %q", got, rlLabelOf)
 			}
 			if h.hits.Load() != 1 {
-				t.Errorf("应恰好一个请求 (不重试、不补发), 实际 %d", h.hits.Load())
+				t.Errorf("should be exactly one request (no retry, no resend), got %d", h.hits.Load())
 			}
 			if n := len(h.sc.Findings()); n != 0 {
-				t.Errorf("限速的探测不该产生发现, 实际 %d", n)
+				t.Errorf("a rate limited probe should produce no finding, got %d", n)
 			}
 			if h.sc.Stats.PointsProtect.Load() != 0 || h.sc.Stats.PointsPartial.Load() != 0 {
-				t.Errorf("限速的探测不该计入「防护有效」(%d) 或「没回全」(%d)", h.sc.Stats.PointsProtect.Load(), h.sc.Stats.PointsPartial.Load())
+				t.Errorf("a rate limited probe should count neither as \"protection holds\" (%d) nor as \"not fully reflected\" (%d)", h.sc.Stats.PointsProtect.Load(), h.sc.Stats.PointsPartial.Load())
 			}
 			if got := h.sc.Stats.Blocked.Load(); got != c.blocked {
-				t.Errorf("被拦计数 = %d, 应为 %d (与基线相同)", got, c.blocked)
+				t.Errorf("blocked count = %d, should be %d (identical to the baseline)", got, c.blocked)
 			}
 		})
 	}
 }
 
-// 对照: 没有限速的同类页面照旧记成「无回显」/「有回显但已正确转义」, 不会被误标成无法判断。
+// control: pages of the same kind without rate limiting are still recorded as
+// "no reflection" / "reflected but encoded", and are not mislabelled inconclusive.
 func TestNonLimitedProbesKeepTheirOldLabels(t *testing.T) {
 	long := strings.Repeat(rlPad, 25)
 	cases := []struct {
@@ -164,28 +172,28 @@ func TestNonLimitedProbesKeepTheirOldLabels(t *testing.T) {
 		resp func(http.ResponseWriter, *http.Request)
 		want string
 	}{
-		{"200 不回显", rlResp200NoEcho, "无回显"},
-		{"200 带 Retry-After 头也不算限速", func(w http.ResponseWriter, r *http.Request) {
+		{"200 no reflection", rlResp200NoEcho, "no reflection"},
+		{"200 with a Retry-After header still does not count as rate limiting", func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Retry-After", "30")
 			rlResp200NoEcho(w, r)
-		}, "无回显"},
-		{"503 没有 Retry-After 是普通故障", func(w http.ResponseWriter, r *http.Request) {
+		}, "no reflection"},
+		{"503 without Retry-After is an ordinary failure", func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/html")
 			w.WriteHeader(503)
 			fmt.Fprint(w, "<html><head><title>503</title></head><body>"+long+"</body></html>")
-		}, "无回显"},
-		{"404 不回显", func(w http.ResponseWriter, r *http.Request) {
+		}, "no reflection"},
+		{"404 no reflection", func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/html")
 			w.WriteHeader(404)
 			fmt.Fprint(w, "<html><head><title>nf</title></head><body>"+long+"</body></html>")
-		}, "无回显"},
-		{"200 转义后回显", func(w http.ResponseWriter, r *http.Request) {
+		}, "no reflection"},
+		{"200 encodes then reflects", func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/html")
 			q := strings.NewReplacer("<", "&lt;", ">", "&gt;", `"`, "&quot;", "'", "&#39;", "`", "&#96;", "(", "&#40;", ")", "&#41;",
 				"{", "&#123;", "}", "&#125;", "/", "&#47;", "\\", "&#92;", "=", "&#61;", ";", "&#59;", ":", "&#58;", "&", "&amp;",
 				"$", "&#36;", "*", "&#42;", "+", "&#43;", "-", "&#45;", ",", "&#44;", " ", "&#32;").Replace(r.URL.Query().Get("q"))
 			fmt.Fprint(w, "<html><head><title>ok</title></head><body><div>"+q+"</div></body></html>")
-		}, "有回显但已正确转义"},
+		}, "reflected but encoded"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -193,20 +201,24 @@ func TestNonLimitedProbesKeepTheirOldLabels(t *testing.T) {
 			h.recon(t, h.point("/search", "q"))
 			got := h.Results()
 			if len(got) != 1 || !strings.HasPrefix(got[0], c.want) {
-				t.Errorf("结论 = %q, 应以 %q 开头", got, c.want)
+				t.Errorf("verdict = %q, should start with %q", got, c.want)
 			}
 		})
 	}
 }
 
-// 本来会成为发现的探测照旧成为发现: 限速的错误页不带回显, 夹在中间的限速响应不改变其余请求的结果。
+// A probe that would have become a finding still becomes one: the rate limit error page
+// carries no reflection, and a rate limited response wedged in between does not change the
+// result of the other requests.
 func TestRateLimitDoesNotChangeFindings(t *testing.T) {
 	vuln := func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
 		fmt.Fprint(w, "<html><head><title>v</title></head><body><div>"+r.URL.Query().Get("q")+"</div></body></html>")
 	}
-	// 路径里的序号是奇数的页面被限速, 偶数的正常 (有漏洞的点除了探针还会补发确认请求, 按序号限速会乱掉):
-	// 被限速的那些点没有结论, 其余照旧报。
+	// Pages whose index in the path is odd are rate limited, the even ones are normal (a
+	// vulnerable point sends confirmation requests on top of the probe, so rate limiting by
+	// request index would get muddled): the rate limited points have no verdict, the rest
+	// are reported as before.
 	h := newRLHarness(t, func(_ int, w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "1") || strings.HasSuffix(r.URL.Path, "3") || strings.HasSuffix(r.URL.Path, "5") {
 			rlResp429Long(w, r)
@@ -223,36 +235,39 @@ func TestRateLimitDoesNotChangeFindings(t *testing.T) {
 	var inj, lim int
 	for _, r := range res {
 		switch {
-		case strings.HasPrefix(r, "可注入"):
+		case strings.HasPrefix(r, "injectable"):
 			inj++
 		case r == rlLabelOf:
 			lim++
 		}
 	}
 	if inj != 3 || lim != 3 {
-		t.Errorf("六个点里三个被限速、三个正常: 应是 3 个可注入 + 3 个无法判断, 实际 %d + %d (%q)", inj, lim, res)
+		t.Errorf("of the six points three are rate limited and three normal: should be 3 injectable + 3 inconclusive, got %d + %d (%q)", inj, lim, res)
 	}
 	if n := len(h.sc.Findings()); n != 3 {
-		t.Errorf("发现数 = %d, 应为 3 (只有没被限速的三个)", n)
+		t.Errorf("finding count = %d, should be 3 (only the three that were not rate limited)", n)
 	}
 
-	// 429 的错误页本身就原样回显了参数 (以前就会出发现): 照旧是发现, 不会被改写成无法判断。
+	// The 429 error page itself reflects the parameter verbatim (it would have produced a
+	// finding before, too): it is still a finding and is not rewritten to inconclusive.
 	h2 := newRLHarness(t, func(n int, w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
 		w.WriteHeader(429)
 		fmt.Fprint(w, "<html><head><title>429</title></head><body><div>"+r.URL.Query().Get("q")+"</div>"+strings.Repeat(rlPad, 25)+"</body></html>")
 	})
 	h2.recon(t, h2.point("/echo429", "q"))
-	if got := h2.Results(); len(got) != 1 || !strings.HasPrefix(got[0], "可注入") {
-		t.Errorf("限速页上已经得出可注入的点照旧报: %q", got)
+	if got := h2.Results(); len(got) != 1 || !strings.HasPrefix(got[0], "injectable") {
+		t.Errorf("a point that already established injectable on a rate limited page is still reported: %q", got)
 	}
 	if n := len(h2.sc.Findings()); n != 1 {
-		t.Errorf("发现数 = %d, 应为 1", n)
+		t.Errorf("finding count = %d, should be 1", n)
 	}
 }
 
-// 止损照旧: 又短又没标题的 429 同时被判成「被拦」, 连续 25 次后放弃这台主机, 请求数与基线相同;
-// 放弃之后的点是「被防护拦截」(与基线相同), 放弃之前收到限速响应的点是无法判断。
+// Stop-loss unchanged: a short, title-less 429 is judged "blocked" at the same time, and
+// after 25 of them in a row this host is given up on, with the same request count as the
+// baseline; points after the give-up are "blocked by the WAF" (identical to the baseline),
+// and points that received a rate limited response before the give-up are inconclusive.
 func TestBlockGuardStillTripsOnShort429(t *testing.T) {
 	h := newRLHarness(t, func(_ int, w http.ResponseWriter, r *http.Request) { rlResp429Short(w, r) })
 	var pts []*model.InjectionPoint
@@ -261,21 +276,21 @@ func TestBlockGuardStillTripsOnShort429(t *testing.T) {
 	}
 	h.recon(t, pts...)
 	if got := h.hits.Load(); got != blockTripThreshold {
-		t.Errorf("止损应在连续 %d 次被拦后触发, 实际发了 %d 个请求", blockTripThreshold, got)
+		t.Errorf("stop-loss should trip after %d blocks in a row, but %d requests were sent", blockTripThreshold, got)
 	}
 	var lim, blocked int
 	for _, r := range h.Results() {
 		switch r {
 		case rlLabelOf:
 			lim++
-		case "被防护拦截":
+		case "blocked by the WAF":
 			blocked++
 		}
 	}
 	if lim != blockTripThreshold || blocked != 60-blockTripThreshold {
-		t.Errorf("前 %d 个点收到限速响应 (无法判断), 其余 %d 个被止损拦下 (被防护拦截); 实际 %d / %d", blockTripThreshold, 60-blockTripThreshold, lim, blocked)
+		t.Errorf("the first %d points received rate limited responses (inconclusive), the other %d were stopped by the stop-loss (blocked by the WAF); got %d / %d", blockTripThreshold, 60-blockTripThreshold, lim, blocked)
 	}
 	if len(h.sc.BlockedHosts()) != 1 {
-		t.Errorf("被放弃的主机应记下来: %v", h.sc.BlockedHosts())
+		t.Errorf("a host that was given up on should be recorded: %v", h.sc.BlockedHosts())
 	}
 }

@@ -25,8 +25,9 @@ func openShared(t *testing.T, p string, flags uint32) syscall.Handle {
 	return h
 }
 
-// Chrome 的缓存文件是以"允许别人删除"的方式打开的 (FILE_SHARE_DELETE)。占用判据对这种打开
-// 方式也必须成立 —— 否则清扫会把正在运行的浏览器的目录改走。
+// Chrome's cache files are opened in a way that "lets others delete them" (FILE_SHARE_DELETE). The
+// occupancy criterion must hold for this way of opening too -- otherwise the sweep would rename away
+// the directory of a running browser.
 func TestSweepNeverTouchesADirWithShareDeleteHandles(t *testing.T) {
 	tmp := t.TempDir()
 	d := mkProfile(t, tmp, "chromedp-runner888", 3*time.Hour)
@@ -34,19 +35,19 @@ func TestSweepNeverTouchesADirWithShareDeleteHandles(t *testing.T) {
 
 	h := openShared(t, file, syscall.FILE_ATTRIBUTE_NORMAL)
 	if n := sweepProfilesIn(tmp, time.Now); n != 0 || !exists(d) {
-		t.Fatalf("目录里有文件被以 SHARE_DELETE 方式打开着, 不能清: removed=%d exists=%v", n, exists(d))
+		t.Fatalf("a file in the directory is open in SHARE_DELETE mode, it must not be cleaned: removed=%d exists=%v", n, exists(d))
 	}
 	syscall.CloseHandle(h)
 
-	// 子目录本身被打开 (比如目录监视) 也算占用。
+	// A subdirectory itself being open (directory watching, say) counts as occupancy too.
 	hd := openShared(t, filepath.Join(d, "Default"), syscall.FILE_FLAG_BACKUP_SEMANTICS)
 	if n := sweepProfilesIn(tmp, time.Now); n != 0 || !exists(d) {
-		t.Fatalf("子目录被打开着, 不能清: removed=%d exists=%v", n, exists(d))
+		t.Fatalf("a subdirectory is open, it must not be cleaned: removed=%d exists=%v", n, exists(d))
 	}
 	syscall.CloseHandle(hd)
 
 	if n := sweepProfilesIn(tmp, time.Now); n != 1 || exists(d) {
-		t.Errorf("句柄都关了之后应当能清: removed=%d exists=%v", n, exists(d))
+		t.Errorf("once all handles are closed it should be cleanable: removed=%d exists=%v", n, exists(d))
 	}
 	_ = os.RemoveAll(tmp)
 }

@@ -19,54 +19,78 @@ import (
 	"github.com/r1s1226/rscan/internal/report"
 )
 
-// 这一层只做"看见"和"说出来": 全是计数和有界的名单, 不发任何请求,
-// 不参与任何抓或不抓的决定 (唯一的例外见 Crawler.SkipOffsiteStubRender, 默认关)。
+// This layer only "sees" and "says it out loud": nothing but counts and bounded lists, it sends no
+// request at all and takes part in no decision about what to crawl or not to crawl (for the one
+// exception see Crawler.SkipOffsiteStubRender, off by default).
 //
-// 它要回答的是使用者最怕的那个问题 —— 结尾那句"未发现漏洞"到底有多可信:
-//   - 入口到底进没进站点 (被 302 到单点登录? 连接被拒? 被防护设备拦?);
-//   - 抓取健康吗 (失败按原因分类、响应状态按桶计数);
-//   - 发现的地址为什么没抓 (同模板折叠、站外、危险跳过、各道上限、被中断时还排着队的);
-//   - 浏览器渲染花了多少、浏览器自己发了多少不计入 --max-requests 的请求。
+// What it has to answer is the question users fear most -- just how trustworthy that
+// closing "no vulnerabilities found" is:
+//   - did the entry get into the site at all (302'd to single sign-on? connection refused?
+//     blocked by the WAF?);
+//   - is the crawl healthy (failures classified by cause, response statuses counted by bucket);
+//   - why discovered URLs were not fetched (folded by template, off-site, skipped as dangerous,
+//     the various caps, the ones still queued when interrupted);
+//   - how much the browser rendered, and how many requests the browser sent itself that are not
+//     counted against --max-requests.
 
 const (
-	// maxEntryOutcomes 是最多记几个入口 (起始目标 + 喂入地址) 的落点。
-	// 入口通常就一两个; 喂入一个几千行的 URL 列表时只看前 16 个已经足以认出"整批都进不去"。
+	// maxEntryOutcomes is how many entry landings (initial targets + fed URLs) are recorded at
+	// most.
+	// There are usually only one or two entries; when a URL list of several thousand lines is fed
+	// in, looking at the first 16 is already enough to recognise "the whole batch cannot get in".
 	maxEntryOutcomes = 16
-	// maxLedgerSigs 是"被折叠的端点形状"表的容量, 满了之后新形状只计总数 (FoldOverflow)。
+	// maxLedgerSigs is the capacity of the "folded endpoint shapes" table; once it is full, new
+	// shapes only count towards the total (FoldOverflow).
 	//
-	// 内存账 (实测堆占用): 形状键和例子取满长度时每项约 320 字节, 4096 项约 1.3 MB;
-	// 典型长度 (各约 100 字节) 约 1.2 MB。原先定的 2 万项实测 5.6 MB, 远超设计时估的 2 MB 总预算 (复审实测)。
-	// 三张表 (形状 + 主机 + 去重集合) 合计: 典型约 1.9 MB, 全部取满的最坏约 2.4 MB。
-	// 真实扫描里出现过折叠的形状数在几十到几百量级 (franceinfo 5002 页只对应 235 个端点),
-	// 4096 对单站点绰绰有余; 通配符扫描几十个主机合起来超过它时, 溢出的只是榜单和"共几类"的精度
-	// (总数 SigFolded 不丢, 报告里会明说形状表已满), 不影响任何抓取决定。
+	// Memory ledger (measured heap usage): with the shape key and the example at full length each
+	// entry is about 320 bytes, so 4096 entries are about 1.3 MB; at typical lengths (about 100
+	// bytes each) about 1.2 MB. The 20 thousand entries originally settled on measured 5.6 MB, far
+	// beyond the 2 MB total budget estimated at design time (measured in review).
+	// The three tables (shapes + hosts + the dedup set) together: about 1.9 MB typically, about
+	// 2.4 MB in the worst case with every one of them full.
+	// In real scans the number of shapes that got folded has been in the tens to hundreds
+	// (franceinfo's 5002 pages correspond to only 235 endpoints), so 4096 is more than enough for a
+	// single site; when several dozen hosts in a wildcard scan together exceed it, all that
+	// overflows is the precision of the ranking and of "how many shapes in all" (the total
+	// SigFolded is not lost, and the report says outright that the shape table is full), which
+	// affects no crawl decision.
 	maxLedgerSigs = 4096
-	// maxLedgerHosts 是"被链接指向的站外主机"表的容量。一个页面链接到的第三方主机很少超过几百个,
-	// 2048 足够; 满了之后新主机只计总数 (HostsOverflow)。每项最多 253 字节主机名 (见 maxHostNameLen),
-	// 最坏约 0.7 MB。
+	// maxLedgerHosts is the capacity of the "off-site hosts pointed at by links" table. The
+	// third-party hosts one page links to rarely exceed a few hundred, so 2048 is enough; once it
+	// is full, new hosts only count towards the total (HostsOverflow). Each entry is a hostname of
+	// at most 253 bytes (see maxHostNameLen), about 0.7 MB in the worst case.
 	maxLedgerHosts = 2048
-	// maxHostNameLen 是主机名的长度上限: DNS 限定完整域名不超过 253 字节。
-	// 更长的"主机名"只会出自目标页面里畸形或恶意的链接 (一个 50 KB 的主机名也能通过 url.Parse),
-	// 不当作主机记 —— 否则 500 条这样的链接就能让账目多占 27 MB, 再原样写进网页版的历史记录。
+	// maxHostNameLen is the length cap for a hostname: DNS limits a fully qualified domain name to
+	// at most 253 bytes.
+	// A longer "hostname" can only come from a malformed or malicious link in a target page (a
+	// 50 KB hostname passes url.Parse too), and is not recorded as a host -- otherwise 500 links
+	// like that would make the ledger take 27 MB more, and then be written verbatim into the web
+	// version's history.
 	maxHostNameLen = 253
-	// maxLedgerSeen 是去重集合的容量 (只存 64 位散列, 不存地址本身, 约 0.4 MB)。
-	// 站外链接、危险链接几乎每个页面上都重复出现, 不去重的话计数会随页数成倍放大;
-	// 集合满了之后新地址不再去重 (计数略偏大), 但内存仍然有界。
+	// maxLedgerSeen is the capacity of the dedup set (it stores only 64-bit hashes, not the URLs
+	// themselves, about 0.4 MB).
+	// Off-site links and dangerous links recur on nearly every page, and without dedup the counts
+	// would be magnified in proportion to the page count; once the set is full, new URLs are no
+	// longer deduplicated (the counts come out slightly high), but the memory is still bounded.
 	maxLedgerSeen = 20000
-	// ledgerTopK 是各类榜单里最多列几项。
+	// ledgerTopK is how many items each kind of ranking lists at most.
 	ledgerTopK = 10
-	// maxDangerSamples 是危险跳过最多留几个样本 (带命中的关键字)。
+	// maxDangerSamples is how many samples a dangerous skip keeps at most (with the keyword that
+	// matched).
 	maxDangerSamples = 20
-	// maxLedgerKeyLen / maxLedgerURLLen / maxErrExampleLen 是账目里各类字符串的长度上限。
-	// 存进来的串都用 strings.Clone 另存一份: 不然截短后的子串会把整条原始地址一直拖在内存里。
+	// maxLedgerKeyLen / maxLedgerURLLen / maxErrExampleLen are the length caps for the various kinds
+	// of string in the ledger.
+	// Every string stored here is copied with strings.Clone: otherwise a truncated substring would
+	// drag the whole original URL along in memory for good.
 	maxLedgerKeyLen  = 120
 	maxLedgerURLLen  = 120
 	maxErrExampleLen = 160
-	// maxRuntimeLeadNames 是运行期发现的非 GET 线索名字表的容量。
+	// maxRuntimeLeadNames is the capacity of the table of names of non-GET leads discovered at
+	// runtime.
 	maxRuntimeLeadNames = 256
 )
 
-// 响应状态桶。
+// Response status buckets.
 const (
 	bucket2xxHTML    = "2xx_html"
 	bucket2xxNonHTML = "2xx_nonhtml"
@@ -81,24 +105,27 @@ const (
 	bucketOther      = "other"
 )
 
-// statusBucketOrder 是报告里状态桶的固定顺序。
+// statusBucketOrder is the fixed order of the status buckets in the report.
 var statusBucketOrder = []string{
 	bucket2xxHTML, bucket2xxNonHTML, bucket3xxIn, bucket3xxOut, bucket401403,
 	bucket404, bucketOther4xx, bucket429, bucket5xx, bucketBlocked, bucketOther,
 }
 
-// RenderStat 是一次浏览器渲染留下的统计。Crawler 在调用 Renderer 之后据它能看到的东西填
-// (成败、超时、捕获到的请求数); 对话框卡住、请求/链接撞顶这几项要渲染器自己报告,
-// 由运行期渲染那一路通过 Ledger.NoteRender 填。
+// RenderStat is the statistics left behind by one browser render. The Crawler fills it after
+// calling the Renderer from what it can see (success or failure, timeout, the number of requests
+// captured); the dialog stall and the request/link cap hits have to be reported by the renderer
+// itself, and are filled in by the runtime-render path through Ledger.NoteRender.
 type RenderStat struct {
 	Failed        bool
 	Timeout       bool
 	DialogStall   bool
 	RequestCapHit bool
 	LinkCapHit    bool
-	// OffsiteStub 为真表示这次渲染的是"跳转到站外的 3xx 存根": 浏览器会一路跟到站外。
+	// OffsiteStub true means this render was of a "3xx stub redirecting off-site": the browser
+	// follows it all the way off-site.
 	OffsiteStub bool
-	// BrowserRequests 是这次渲染捕获到的浏览器请求数 (不经过 HTTP 客户端, 不计入 --max-requests)。
+	// BrowserRequests is the number of browser requests captured by this render (they do not go
+	// through the HTTP client and are not counted against --max-requests).
 	BrowserRequests int
 }
 
@@ -107,24 +134,28 @@ type foldStat struct {
 	ex string
 }
 
-// Ledger 是抓取账目。零值可用; 方法都自带锁, 可以在抓取协程里直接调。
-// 加锁顺序固定为 Crawler.mu -> Ledger.mu, 账目这一层不会反过来去拿 Crawler.mu。
+// Ledger is the crawl ledger. The zero value is usable; every method takes its own lock, so it can
+// be called straight from a crawl goroutine.
+// The lock order is fixed as Crawler.mu -> Ledger.mu; this ledger layer never goes the other way
+// round and takes Crawler.mu.
 type Ledger struct {
 	mu sync.Mutex
 
-	// 入口落点: 按登记顺序排, 抓取返回时原位填写。
+	// entry landing: in registration order, filled in place when the fetch returns.
 	entries []report.EntryOutcome
-	// entryIdx 以完整入口地址的散列为键: 地址本身可能很长, 只有留给报告的展示副本才截短。
-	// 用截短后的地址当键的话, 超过 maxLedgerURLLen 的入口永远查不到自己的抓取结果 (复审实测)。
+	// entryIdx is keyed by the hash of the complete entry URL: the URL itself can be very long, and
+	// only the display copy kept for the report is truncated.
+	// With the truncated URL as the key, an entry longer than maxLedgerURLLen could never find its
+	// own fetch result (measured in review).
 	entryIdx map[uint64]int
 
-	// 抓取健康度。
+	// Crawl health.
 	attempts int
 	failures int
 	errs     map[string]*report.ErrorClass
 	status   map[string]int
 
-	// 发现的地址去了哪里。
+	// Where the discovered URLs went.
 	seen          map[uint64]struct{}
 	sigFolded     int
 	foldOverflow  int
@@ -139,29 +170,36 @@ type Ledger struct {
 	leftover      int
 	leftoverSeeds int
 
-	// 渲染账。
+	// Render ledger.
 	render    report.RenderLedger
 	leadNames map[string]int
 
-	// 被目标限速 (HTTP 429, 或带 Retry-After 的 503) 的页面抓取: 只计数, 不参与任何抓或不抓的决定
-	// (这些页面照旧登记、照旧占页数额度, 与没有这项计数时完全一样)。键是小写主机名, 表有界 (见 maxLedgerRLHosts)。
+	// page fetches rate limited by the target (HTTP 429, or a 503 with Retry-After): counted only,
+	// taking part in no decision about what to crawl or not to crawl (these pages are still
+	// registered and still use up page quota, exactly as if this count did not exist). The key is
+	// the lowercase hostname and the table is bounded (see maxLedgerRLHosts).
 	rlPages int
 	rlHosts map[string]int
 }
 
-// maxLedgerRLHosts 是被限速页面的主机表容量; 满了之后新主机并进 rlOverflowHost。总数不丢。
+// maxLedgerRLHosts is the capacity of the host table for rate-limited pages; once it is full, new
+// hosts are merged into rlOverflowHost. The total is not lost.
 const maxLedgerRLHosts = 1024
 
-// rlOverflowHost 是超出容量的其余主机的桶名 (不是合法主机名)。
+// rlOverflowHost is the bucket name for the other hosts beyond the capacity (it is not a valid
+// hostname).
 const rlOverflowHost = "*"
 
-// Ledger 返回这个爬虫的账目。
+// Ledger returns this crawler's ledger.
 func (c *Crawler) Ledger() *Ledger { return &c.ledger }
 
-// clipClone 取 s 的前 n 个字节 (不切断多字节字符), 另存一份并清掉控制字符和非法 UTF-8。
+// clipClone takes the first n bytes of s (without splitting a multi-byte character), stores a
+// separate copy and strips control characters and invalid UTF-8.
 //
-// 账目里的字符串全部出自目标 (地址、主机名、错误文本), 会原样进报告、日志和网页版历史记录:
-// 控制字符 (例如 ESC) 写到终端会变成终端转义序列, 非法 UTF-8 会让 JSON 里每个字节膨胀成 6 字节。
+// Every string in the ledger comes from the target (URLs, hostnames, error text) and goes verbatim
+// into the report, the log and the web version's history: a control character (ESC, for example)
+// written to a terminal turns into a terminal escape sequence, and invalid UTF-8 makes every byte
+// in the JSON swell to 6 bytes.
 func clipClone(s string, n int) string {
 	if len(s) > n {
 		for n > 0 && !utf8.RuneStart(s[n]) {
@@ -172,7 +210,8 @@ func clipClone(s string, n int) string {
 	return cleanText(s)
 }
 
-// cleanText 返回 s 的一份拷贝: 控制字符换成空格, 非法 UTF-8 字节换成 U+FFFD。
+// cleanText returns a copy of s: control characters replaced with a space, invalid UTF-8 bytes
+// replaced with U+FFFD.
 func cleanText(s string) string {
 	clean := utf8.ValidString(s)
 	for i := 0; clean && i < len(s); i++ {
@@ -191,10 +230,10 @@ func cleanText(s string) string {
 	}, s)
 }
 
-// entryKey 是入口地址在 entryIdx 里的键。
+// entryKey is an entry URL's key in entryIdx.
 func entryKey(u string) uint64 { return fnvSeen('e', u) }
 
-// fnvSeen 是 64 位 FNV-1a, 带一个类别字节, 不分配。
+// fnvSeen is 64-bit FNV-1a with a category byte, and does not allocate.
 func fnvSeen(kind byte, s string) uint64 {
 	h := uint64(14695981039346656037)
 	h ^= uint64(kind)
@@ -206,7 +245,8 @@ func fnvSeen(kind byte, s string) uint64 {
 	return h
 }
 
-// firstSeen 记下 (类别, 地址), 第一次见返回 true。调用方持有 l.mu。
+// firstSeen records (category, URL) and returns true the first time it is seen. The caller holds
+// l.mu.
 func (l *Ledger) firstSeen(kind byte, s string) bool {
 	h := fnvSeen(kind, s)
 	if _, ok := l.seen[h]; ok {
@@ -221,9 +261,10 @@ func (l *Ledger) firstSeen(kind byte, s string) bool {
 	return true
 }
 
-// ---- 入口 ----
+// ---- entries ----
 
-// markEntry 登记一个入口地址, 之后它的抓取结果会进 EntryOutcome。只登记前 maxEntryOutcomes 个。
+// markEntry registers an entry URL; its fetch result then goes into EntryOutcome. Only the first
+// maxEntryOutcomes are registered.
 func (l *Ledger) markEntry(u string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -246,7 +287,8 @@ func (l *Ledger) markEntryLocked(u string) int {
 	return len(l.entries) - 1
 }
 
-// noteEntrySkipped 登记一个压根没被抓取的入口 (被作用域或危险关键字挡在门外)。
+// noteEntrySkipped registers an entry that was never fetched at all (held at the door by the scope
+// or by a dangerous keyword).
 func (l *Ledger) noteEntrySkipped(u, class string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -255,9 +297,10 @@ func (l *Ledger) noteEntrySkipped(u, class string) {
 	}
 }
 
-// ---- 抓取健康度 ----
+// ---- crawl health ----
 
-// noteCanceled 记一次因扫描被停止而中断的抓取: 只算一次尝试, 不算目标的故障。
+// noteCanceled records a fetch interrupted because the scan was stopped: it counts as one attempt,
+// not as a fault of the target.
 func (l *Ledger) noteCanceled() {
 	l.mu.Lock()
 	l.attempts++
@@ -314,7 +357,8 @@ func (l *Ledger) noteResponse(target string, resp *httpx.Response, offsiteHost s
 	}
 }
 
-// limitedHostKey 取被限速页面所属主机的小写名 (取不出时是其余主机桶)。
+// limitedHostKey takes the lowercase name of the host a rate-limited page belongs to (the
+// other-hosts bucket when it cannot be taken).
 func limitedHostKey(target string) string {
 	if u, err := url.Parse(target); err == nil && u.Hostname() != "" {
 		if h := strings.ToLower(u.Hostname()); len(h) <= maxHostNameLen {
@@ -324,7 +368,7 @@ func limitedHostKey(target string) string {
 	return rlOverflowHost
 }
 
-// noteRateLimitedLocked 记一次页面抓取被限速。调用方持有 l.mu。
+// noteRateLimitedLocked records one page fetch being rate limited. The caller holds l.mu.
 func (l *Ledger) noteRateLimitedLocked(host string) {
 	l.rlPages++
 	if _, ok := l.rlHosts[host]; !ok && len(l.rlHosts) >= maxLedgerRLHosts-1 {
@@ -339,8 +383,9 @@ func (l *Ledger) noteRateLimitedLocked(host string) {
 	l.rlHosts[host]++
 }
 
-// RateLimitedPages 返回被目标限速 (HTTP 429, 或带 Retry-After 的 503) 的页面抓取次数和逐主机明细
-// (多的在前, 同数按主机名)。这些页面照旧登记、照旧占页数额度 —— 这里只是数一数。
+// RateLimitedPages returns how many page fetches were rate limited by the target (HTTP 429, or a
+// 503 with Retry-After) and the per-host breakdown (the larger first, ties by hostname). These
+// pages are still registered and still use up page quota -- this only counts them.
 func (c *Crawler) RateLimitedPages() (total int, hosts []report.HostCount) {
 	l := &c.ledger
 	l.mu.Lock()
@@ -357,7 +402,7 @@ func (c *Crawler) RateLimitedPages() (total int, hosts []report.HostCount) {
 	return l.rlPages, hosts
 }
 
-// statusBucket 把一个响应归进状态桶。
+// statusBucket puts a response into a status bucket.
 func statusBucket(resp *httpx.Response, offsiteRedirect bool) string {
 	switch s := resp.Status; {
 	case resp.Blocked:
@@ -386,15 +431,17 @@ func statusBucket(resp *httpx.Response, offsiteRedirect bool) string {
 	return bucketOther
 }
 
-// winErrno 报告 err 链里有没有数值为 code 的系统错误号。
-// Windows 的连接错误是 WSA 系列错误号 (10061 拒绝、10054 重置), 跟 syscall.ECONNREFUSED 这些常量对不上;
-// 直接比数值, 不必为此分平台编译 (其他平台上这两个数值不是连接错误号)。
+// winErrno reports whether the err chain holds a system error number whose value is code.
+// Windows connection errors are WSA-series error numbers (10061 refused, 10054 reset), which do not
+// line up with constants such as syscall.ECONNREFUSED; comparing the numbers directly saves a
+// per-platform build for this (on other platforms these two values are not connection error
+// numbers).
 func winErrno(err error, code uintptr) bool {
 	var en syscall.Errno
 	return errors.As(err, &en) && uintptr(en) == code
 }
 
-// classifyFetchErr 把抓取错误归成 report.ErrClass* 之一。
+// classifyFetchErr classifies a fetch error as one of report.ErrClass*.
 func classifyFetchErr(err error) string {
 	low := strings.ToLower(err.Error())
 	var dnsErr *net.DNSError
@@ -422,10 +469,12 @@ func classifyFetchErr(err error) string {
 	return report.ErrClassOther
 }
 
-// offsiteRedirectHost: resp 是 3xx、且它的 Location 解析后落在授权范围之外时, 返回那个主机。
+// offsiteRedirectHost: when resp is a 3xx and its Location, once resolved, falls outside the
+// authorised range, it returns that host.
 //
-// HTTP 客户端只在重定向目标超出作用域时才会把 3xx 原样交回来, 所以走到这里的 3xx
-// 几乎都是"想把我们带出站"的存根 (单点登录、站外域名)。只读: 不请求、不入队这个 Location。
+// The HTTP client hands a 3xx back verbatim only when the redirect target is out of scope, so
+// almost every 3xx that reaches here is a stub that "wants to take us off the site" (single
+// sign-on, an off-site domain). Read-only: this Location is neither requested nor queued.
 func (c *Crawler) offsiteRedirectHost(resp *httpx.Response) string {
 	if resp.Status < 300 || resp.Status > 399 {
 		return ""
@@ -449,11 +498,13 @@ func (c *Crawler) offsiteRedirectHost(resp *httpx.Response) string {
 	if c.cfg.InScope(abs.String()) {
 		return ""
 	}
-	// 超长的 Location 主机名在 noteResponse 里存入入口落点时截短 (展示用; 是否站外这里已经判定过了)。
+	// An over-long Location hostname is truncated in noteResponse when it is stored into the entry
+	// landing (for display; whether it is off-site has already been decided here).
 	return strings.ToLower(abs.Hostname())
 }
 
-// noteFetch 在每次页面抓取返回后记账, 返回 3xx 存根指向的站外主机 (没有则空)。
+// noteFetch books the ledger after every page fetch returns, and returns the off-site host a 3xx
+// stub points at (empty when there is none).
 func (c *Crawler) noteFetch(ctx context.Context, target string, resp *httpx.Response, err error) string {
 	if err != nil {
 		if ctx.Err() != nil {
@@ -468,12 +519,14 @@ func (c *Crawler) noteFetch(ctx context.Context, target string, resp *httpx.Resp
 	return off
 }
 
-// ---- 发现的地址去了哪里 ----
+// ---- where the discovered URLs went ----
 
-// noteRejected 记一条被作用域闸门挡下的链接: 站外主机 / 被 --exclude --include 挡下 / 不是 http(s)。
+// noteRejected records a link held back by the scope gate: an off-site host / held back by
+// --exclude --include / not http(s).
 //
-// 同一条链接几乎在每个页面上都会重复出现 (导航、页脚), 所以先用散列去重, 重复的直接返回,
-// 不再解析地址 —— 这是整个账目里被调用得最频繁的一条路径。
+// The same link recurs on nearly every page (navigation, footer), so it is first deduplicated by
+// hash and a duplicate returns straight away without parsing the URL again -- this is the most
+// frequently called path in the whole ledger.
 func (l *Ledger) noteRejected(cfg *config.Config, link string) {
 	l.mu.Lock()
 	first := l.firstSeen('r', link)
@@ -484,8 +537,10 @@ func (l *Ledger) noteRejected(cfg *config.Config, link string) {
 	host := ""
 	if u, err := url.Parse(link); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
 		host = strings.ToLower(u.Hostname())
-		// 超长的"主机名"不是主机: 当作无法解析的链接计数 (见 maxHostNameLen)。
-		// 此处 host 已过 ToLower, 非法 UTF-8 字节已被换成 U+FFFD, 存进表里的一定是合法 UTF-8。
+		// An over-long "hostname" is not a host: it is counted as a link that cannot be parsed
+		// (see maxHostNameLen).
+		// host has been through ToLower here and invalid UTF-8 bytes have been replaced with
+		// U+FFFD, so whatever goes into the table is certainly valid UTF-8.
 		if len(host) > maxHostNameLen {
 			host = ""
 		}
@@ -515,7 +570,7 @@ func (l *Ledger) noteRejected(cfg *config.Config, link string) {
 	}
 }
 
-// noteDangerous 记一条因命中破坏性关键字没有访问的链接。
+// noteDangerous records a link that was not visited because it matched a destructive keyword.
 func (l *Ledger) noteDangerous(link, keyword string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -528,10 +583,12 @@ func (l *Ledger) noteDangerous(link, keyword string) {
 	}
 }
 
-// noteSigFold 记一条因"同一端点形状已抓满"被折叠的地址。
+// noteSigFold records a URL that was folded because "the same endpoint shape already had enough
+// instances fetched".
 func (l *Ledger) noteSigFold(sig, example string) {
-	// 键只截短、不复制: 每条被折叠的地址都会走到这里, 绝大多数命中已有的形状, 查表不该分配内存。
-	// 真正要存进表里时才 Clone (见下)。
+	// The key is only truncated, not copied: every folded URL comes through here, the vast majority
+	// match a shape that already exists, and a table lookup should allocate no memory.
+	// It is cloned only when it really is to be stored in the table (see below).
 	key := sig
 	if len(key) > maxLedgerKeyLen {
 		n := maxLedgerKeyLen
@@ -558,7 +615,8 @@ func (l *Ledger) noteSigFold(sig, example string) {
 	f.n++
 }
 
-// addLeftover 记中断时还排在队列里、没轮到抓取的地址数。
+// addLeftover records how many URLs were still queued when interrupted and never got their turn to
+// be fetched.
 func (l *Ledger) addLeftover(n int) {
 	if n <= 0 {
 		return
@@ -574,9 +632,9 @@ func (l *Ledger) setLeftoverSeeds(n int) {
 	l.mu.Unlock()
 }
 
-// ---- 渲染账 (运行期渲染那一路也通过这里填) ----
+// ---- render ledger (the runtime-render path fills it through here too) ----
 
-// NoteRender 记一次浏览器渲染。
+// NoteRender records one browser render.
 func (l *Ledger) NoteRender(st RenderStat) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -605,14 +663,15 @@ func (l *Ledger) NoteRender(st RenderStat) {
 	}
 }
 
-// NoteRenderSkipped 记一个按设置跳过渲染的站外跳转存根。
+// NoteRenderSkipped records an off-site redirect stub whose render was skipped by the settings.
 func (l *Ledger) NoteRenderSkipped() {
 	l.mu.Lock()
 	l.render.StubSkipped++
 	l.mu.Unlock()
 }
 
-// NoteRuntimeLead 记一个页面运行时发现、但没有跟进的非 GET 调用线索 (name 是调用的路径或名字)。
+// NoteRuntimeLead records a lead for a non-GET call that was discovered while the page ran but not
+// followed up (name is the call's path or name).
 func (l *Ledger) NoteRuntimeLead(name string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -629,7 +688,8 @@ func (l *Ledger) NoteRuntimeLead(name string) {
 	l.leadNames[name]++
 }
 
-// NoteExtract 记页面提取阶段的降级与丢弃 (PageInfo.DroppedForms / ParsedFallback / FallbackTruncated)。
+// NoteExtract records the fallbacks and the drops of the page extraction stage
+// (PageInfo.DroppedForms / ParsedFallback / FallbackTruncated).
 func (l *Ledger) NoteExtract(droppedForms int, parsedFallback, fallbackTruncated bool) {
 	if droppedForms <= 0 && !parsedFallback && !fallbackTruncated {
 		return
@@ -647,12 +707,15 @@ func (l *Ledger) NoteExtract(droppedForms int, parsedFallback, fallbackTruncated
 	}
 }
 
-// ---- 快照 ----
+// ---- snapshot ----
 
-// Diagnostics 取一份账目快照。sibling 判断一个站外主机是不是"值得提示 --scope"的兄弟主机
-// (通常是与目标同属一个可注册域), 可以为 nil。
+// Diagnostics takes a snapshot of the ledger. sibling decides whether an off-site host is a sibling
+// host "worth hinting --scope about" (usually one under the same registrable domain as the target),
+// and may be nil.
 //
-// 没有任何内容可报时返回 nil。上限类的数字取自爬虫已有的那几个计数 (与覆盖留档同源), 这里不重复记账。
+// It returns nil when there is nothing at all to report. The cap-related numbers are taken from the
+// counts the crawler already keeps (the same source as the coverage record), so nothing is booked
+// twice here.
 func (c *Crawler) Diagnostics(sibling func(host string) bool) *report.Diagnostics {
 	c.mu.Lock()
 	cl := report.CrawlLedger{
@@ -676,7 +739,7 @@ func (l *Ledger) snapshot(cl report.CrawlLedger, sibling func(host string) bool)
 	d := &report.Diagnostics{}
 	for _, e := range l.entries {
 		if e.Status == 0 && e.Class == "" && !e.Blocked {
-			continue // 登记了但没等到结果 (扫描被停)
+			continue // registered but no result ever arrived (the scan was stopped)
 		}
 		d.Entry = append(d.Entry, e)
 	}
@@ -716,7 +779,8 @@ func (l *Ledger) snapshot(cl report.CrawlLedger, sibling func(host string) bool)
 		cl.TopFolds = cl.TopFolds[:ledgerTopK]
 	}
 	for i := range cl.TopFolds {
-		// 形状键里有目标的路径和参数名: 表里按原样查找, 只在输出时清掉控制字符 (见 cleanText)。
+		// The shape key holds the target's path and parameter names: lookups in the table use it
+		// verbatim, and control characters are stripped only on output (see cleanText).
 		cl.TopFolds[i].Shape = cleanText(cl.TopFolds[i].Shape)
 	}
 
@@ -775,12 +839,14 @@ func (l *Ledger) snapshot(cl report.CrawlLedger, sibling func(host string) bool)
 	return d
 }
 
-// renderLedgerEmpty 判断渲染账是否一项都没有 (RenderLedger 含切片, 不能直接用 == 比较)。
+// renderLedgerEmpty decides whether the render ledger has not a single item (RenderLedger contains
+// slices, so it cannot be compared with == directly).
 func renderLedgerEmpty(r report.RenderLedger) bool {
 	return len(r.RuntimeLeadNames) == 0 && reflect.ValueOf(r).IsZero()
 }
 
-// crawlLedgerEmpty 判断地址账是否一项都没有 (含切片, 不能直接用 == 比较)。
+// crawlLedgerEmpty decides whether the URL ledger has not a single item (it contains slices, so it
+// cannot be compared with == directly).
 func crawlLedgerEmpty(c report.CrawlLedger) bool {
 	return len(c.TopFolds) == 0 && len(c.TopHosts) == 0 && len(c.SiblingHosts) == 0 &&
 		len(c.DangerSamples) == 0 && reflect.ValueOf(c).IsZero()

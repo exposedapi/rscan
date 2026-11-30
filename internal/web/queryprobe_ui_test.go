@@ -9,11 +9,13 @@ import (
 	"testing"
 )
 
-// 覆盖面板要认出"按主机停掉的查询串探测", 两种语言都要有文案, 主机名原样带出 (转义在渲染处做)。
+// The coverage panel has to recognise "the query string probe switched off per host"; the panel
+// must have copy for it, and the host name is carried through verbatim (escaping is done where it
+// is rendered).
 func TestCoveragePanelKnowsQueryProbeOff(t *testing.T) {
 	node, err := exec.LookPath("node")
 	if err != nil {
-		t.Skip("没有 node, 跳过界面测试")
+		t.Skip("no node, skipping the UI test")
 	}
 	dir := t.TempDir()
 	harness := filepath.Join(dir, "h.js")
@@ -25,23 +27,21 @@ func TestCoveragePanelKnowsQueryProbeOff(t *testing.T) {
 	cmd.Env = append(os.Environ(), "UI_DIR="+uiDir)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("node 执行失败: %v\n%s", err, out)
+		t.Fatalf("running node failed: %v\n%s", err, out)
 	}
 	var res map[string]any
 	if err := json.Unmarshal(out, &res); err != nil {
-		t.Fatalf("输出不是 JSON: %v\n%s", err, out)
+		t.Fatalf("the output is not JSON: %v\n%s", err, out)
 	}
 	if res["seen"] != true {
-		t.Error("只有 query_probe_off_count 时 coverageOf 也该返回非空 (否则面板不会出现)")
+		t.Error("coverageOf should return non-empty even when only query_probe_off_count is set (otherwise the panel does not appear)")
 	}
 	if res["none"] != true {
-		t.Error("没有任何截断时 coverageOf 必须仍返回空")
+		t.Error("coverageOf must still return empty when there is no truncation at all")
 	}
-	for _, lang := range []string{"zh", "en"} {
-		s, _ := res["text_"+lang].(string)
-		if !strings.Contains(s, "noisy.example.com") || !strings.Contains(s, "3") || strings.Contains(s, "cv_qp_off") {
-			t.Errorf("%s: 文案应带出主机名和个数, 且不能露出键名: %q", lang, s)
-		}
+	s, _ := res["text_en"].(string)
+	if !strings.Contains(s, "noisy.example.com") || !strings.Contains(s, "3") || strings.Contains(s, "cv_qp_off") {
+		t.Errorf("the copy should carry the host name and the count, and must not leak the key name: %q", s)
 	}
 }
 
@@ -51,16 +51,15 @@ const dir = process.env.UI_DIR;
 const i18n = fs.readFileSync(path.join(dir, 'i18n.js'), 'utf8');
 const app = fs.readFileSync(path.join(dir, 'app.js'), 'utf8');
 const a = app.indexOf('function coverageOf(s, caps) {');
-const b = app.indexOf('// suggest 给出建议调整的参数');
-if (a < 0 || b < a) throw new Error('找不到 coverageOf');
-const ctx = { localStorage: { getItem() { return null; }, setItem() {} }, navigator: { language: 'zh-CN' },
+const b = app.indexOf('// suggest returns the parameters to adjust');
+if (a < 0 || b < a) throw new Error('cannot find coverageOf');
+const ctx = { localStorage: { getItem() { return null; }, setItem() {} }, navigator: { language: 'en' },
   document: { documentElement: {} }, out: {} };
 vm.createContext(ctx);
 vm.runInContext(i18n + '\n' + app.slice(a, b) + '\n' + ` + "`" + `
 out.seen = !!coverageOf({ summary: { coverage: { query_probe_off_count: 3, query_probe_off_hosts: ['noisy.example.com'] } } }, new Set());
 out.none = coverageOf({ summary: { coverage: {} } }, new Set()) === null;
-setLang('zh'); out.text_zh = t('cv_qp_off', 3, 'noisy.example.com');
-setLang('en'); out.text_en = t('cv_qp_off', 3, 'noisy.example.com');
+out.text_en = t('cv_qp_off', 3, 'noisy.example.com');
 ` + "`" + `, ctx);
 process.stdout.write(JSON.stringify(ctx.out));
 `

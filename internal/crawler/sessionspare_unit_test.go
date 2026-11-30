@@ -5,27 +5,31 @@ import (
 	"testing"
 )
 
-// 备用机制的内部状态测试: 占位记录 (variants) 的生命周期、上限与各道闸门。
-// 行为层面的测试 (真实站点、服务端见到的请求) 在 sessionspare_test.go。
+// Internal-state tests for the spare mechanism: the lifetime of the claim record (variants), its
+// cap, and each of the gates.
+// The behaviour-level tests (a real site, the requests the server saw) are in sessionspare_test.go.
 
-// 占位记录的生命周期: 抓完就删, 内存不随抓取量累积。
-// 一次完整抓取 (含成功、失败、备用顶上三种结局) 结束之后, variants 必须是空的。
+// The lifetime of a claim record: deleted as soon as the fetch is done, so memory does not pile up
+// along with the amount crawled.
+// After one complete crawl (covering all three outcomes: a success, a failure, and a spare taking
+// over) variants must be empty.
 func TestVariantRecordsAreFreedOnceFetched(t *testing.T) {
 	srv, _ := spareSite(t, []string{
-		"/app/list;jsessionid=DEAD", "/app/list;jsessionid=VALID", // 失败 -> 备用顶上并成功
-		"/p;jsessionid=AAAA", "/p;jsessionid=BBBB", // 成功, 备用作废
-		"/q;jsessionid=X1", // 只有一个写法
+		"/app/list;jsessionid=DEAD", "/app/list;jsessionid=VALID", // fails -> the spare takes over and succeeds
+		"/p;jsessionid=AAAA", "/p;jsessionid=BBBB", // succeeds, the spare is discarded
+		"/q;jsessionid=X1", // only one variant
 	}, "404")
 	c := rcCrawl(t, []string{srv.URL + "/"}, nil)
 	c.mu.Lock()
 	left := len(c.variants)
 	c.mu.Unlock()
 	if left != 0 {
-		t.Errorf("抓取结束后还留着 %d 条占位记录", left)
+		t.Errorf("%d claim records were still left after the crawl finished", left)
 	}
 }
 
-// 状态机, 逐步走一遍: 占位 -> 备用 -> 占位者失败 (备用转手) -> 转手的也失败 (名额释放)。
+// The state machine, walked through one step at a time: a claim -> a spare -> the claimant fails
+// (the spare is handed the slot) -> the one it was handed to fails too (the slot is released).
 func TestVariantSlotStateMachine(t *testing.T) {
 	c := rcBare(t)
 	const a = "http://a.example.com/list;jsessionid=AAAA"
@@ -33,52 +37,54 @@ func TestVariantSlotStateMachine(t *testing.T) {
 	const d = "http://a.example.com/list;jsessionid=CCCC"
 	key := sessionKey(a)
 
-	next := c.collect([]string{a, a, b, d}) // 同一个写法重复出现不该占掉备用位; 第三个写法进不来
+	next := c.collect([]string{a, a, b, d}) // the same variant turning up twice should not use up the spare position; the third variant does not get in
 	if len(next) != 1 || next[0] != a {
-		t.Fatalf("待抓地址 %v, 想要只有 %s", next, a)
+		t.Fatalf("URLs to fetch %v, want only %s", next, a)
 	}
 	if got := c.variants[key]; got.claimant != a || got.spare != b {
-		t.Fatalf("占位记录 %+v, 想要 占位者 %s 备用 %s (先到的备用留着, 后来的不顶替)", got, a, b)
+		t.Fatalf("claim record %+v, want claimant %s spare %s (the spare that arrived first is kept, a later one does not replace it)", got, a, b)
 	}
 
-	// 占位者失败: 名额转手给备用, 不释放
+	// the claimant fails: the slot is handed over to the spare, not released
 	if sp := c.releaseSessionKey(a); sp != b {
-		t.Fatalf("占位者失败后应返回备用 %s, 实际 %q", b, sp)
+		t.Fatalf("the spare %s should be returned once the claimant has failed, got %q", b, sp)
 	}
 	if !c.seenURL[key] {
-		t.Error("名额转手给备用时不该释放")
+		t.Error("the slot should not be released when it is handed over to the spare")
 	}
 	if !c.deadVariant[a] {
-		t.Error("失败的写法应记进 deadVariant")
+		t.Error("the failing variant should be recorded in deadVariant")
 	}
 	if got := c.variants[key]; got.claimant != b || got.spare != "" {
-		t.Fatalf("转手之后占位记录 %+v, 想要 占位者 %s、没有备用", got, b)
+		t.Fatalf("the claim record after the hand-over is %+v, want claimant %s and no spare", got, b)
 	}
 
-	// 转手的也失败: 没有备用了, 名额释放, 记录删除
+	// the one it was handed to fails too: there is no spare left, the slot is released, the record is deleted
 	if sp := c.releaseSessionKey(b); sp != "" {
-		t.Fatalf("没有备用时不该再返回地址, 实际 %q", sp)
+		t.Fatalf("no URL should be returned any more when there is no spare, got %q", sp)
 	}
 	if c.seenURL[key] {
-		t.Error("备用也失败之后名额应当释放")
+		t.Error("the slot should be released once the spare has failed too")
 	}
 	if _, ok := c.variants[key]; ok {
-		t.Error("名额释放之后占位记录应当删除")
+		t.Error("the claim record should be deleted once the slot has been released")
 	}
 	if !c.deadVariant[b] {
-		t.Error("备用的写法也应记进 deadVariant")
+		t.Error("the spare's variant should be recorded in deadVariant too")
 	}
-	// 之后到的新写法可以进
+	// a new variant arriving afterwards can get in
 	if next := c.collect([]string{d}); len(next) != 1 || next[0] != d {
-		t.Errorf("名额释放之后新写法应当放行, 实际 %v", next)
+		t.Errorf("a new variant should be let through once the slot has been released, got %v", next)
 	}
-	// 而失败过的写法不再放行
+	// while a variant that has failed is no longer let through
 	if next := c.collect([]string{a, b}); len(next) != 0 {
-		t.Errorf("失败过的写法不该再放行, 实际 %v", next)
+		t.Errorf("a variant that has failed should not be let through again, got %v", next)
 	}
 }
 
-// 占位者抓成功之后记录收掉、备用作废; 名额照旧占着 (之后到的别的写法只放行先到的那个)。
+// Once the claimant's fetch has succeeded the record is taken away and the spare is discarded; the
+// slot stays taken as before (of the other variants that arrive afterwards only the earlier
+// arrival is let through).
 func TestSettleDropsTheSpare(t *testing.T) {
 	c := rcBare(t)
 	const a = "http://a.example.com/list;jsessionid=AAAA"
@@ -87,28 +93,30 @@ func TestSettleDropsTheSpare(t *testing.T) {
 	c.collect([]string{a, b})
 	c.settleSessionKey(a)
 	if _, ok := c.variants[key]; ok {
-		t.Error("占位者成功之后记录应当删除")
+		t.Error("the record should be deleted once the claimant has succeeded")
 	}
 	if !c.seenURL[key] {
-		t.Error("占位者成功之后名额仍应占着")
+		t.Error("the slot should still be taken once the claimant has succeeded")
 	}
-	// 迟到的、已经没有记录的写法: 什么都不发生
+	// a variant that arrives late, with no record left: nothing happens
 	if next := c.collect([]string{"http://a.example.com/list;jsessionid=CCCC"}); len(next) != 0 {
-		t.Errorf("名额被成功的占位者占着, 新写法不该放行: %v", next)
+		t.Errorf("the slot is held by a claimant that succeeded, a new variant should not be let through: %v", next)
 	}
 	if len(c.variants) != 0 {
-		t.Errorf("成功之后不该再冒出记录: %v", c.variants)
+		t.Errorf("no record should turn up again after a success: %v", c.variants)
 	}
-	// 不是占位者的地址来收尾, 不动别人的记录
+	// a URL that is not the claimant settling does not touch anyone else's record
 	c.collect([]string{"http://a.example.com/x;jsessionid=AAAA"})
 	c.settleSessionKey("http://a.example.com/x;jsessionid=OTHER")
 	if _, ok := c.variants[sessionKey("http://a.example.com/x;jsessionid=AAAA")]; !ok {
-		t.Error("非占位者的收尾不该删掉占位者的记录")
+		t.Error("settling by a non-claimant should not delete the claimant's record")
 	}
 }
 
-// 占位记录有硬上限: 一层里带令牌的地址再多, variants 也不超过 maxVariantSlots。
-// 超出的键没有备用名额, 行为退回先到先得 (放行照旧, 只是没有备用)。
+// The claim records have a hard cap: however many URLs with a token there are on one level,
+// variants never goes beyond maxVariantSlots.
+// A key beyond that has no spare slot, and the behaviour falls back to first come first served
+// (let through as before, just with no spare).
 func TestVariantSlotsAreBounded(t *testing.T) {
 	c := rcBare(t)
 	c.cfg.MaxPages = 1 << 20
@@ -119,70 +127,73 @@ func TestVariantSlotsAreBounded(t *testing.T) {
 	}
 	next := c.collect(found)
 	if len(next) != n {
-		t.Fatalf("放行 %d 个, 想要 %d 个: 上限只能限制备用, 不能限制放行", len(next), n)
+		t.Fatalf("%d let through, want %d: the cap may limit the spares only, never what is let through", len(next), n)
 	}
 	if len(c.variants) != maxVariantSlots {
-		t.Errorf("占位记录 %d 条, 上限 %d", len(c.variants), maxVariantSlots)
+		t.Errorf("%d claim records, cap %d", len(c.variants), maxVariantSlots)
 	}
-	// 没记上的键: 第二个写法照旧被挡下, 也不会凭空长出记录
+	// a key that was not recorded: the second variant is blocked as before, and no record springs up out of nowhere
 	last := found[n-1]
 	c.collect([]string{last + "x"})
 	if len(c.variants) != maxVariantSlots {
-		t.Errorf("满了之后不该再长记录: %d", len(c.variants))
+		t.Errorf("no record should grow once it is full: %d", len(c.variants))
 	}
-	// 没记上的占位者失败: 和以前一样释放名额, 不返回备用
+	// a claimant that was not recorded fails: the slot is released as it was before, and no spare is returned
 	if sp := c.releaseSessionKey(last); sp != "" {
-		t.Errorf("没有记录的占位者不该有备用: %q", sp)
+		t.Errorf("a claimant with no record should have no spare: %q", sp)
 	}
 	if c.seenURL[sessionKey(last)] {
-		t.Error("没有记录的占位者失败之后仍应释放名额 (改动之前的行为)")
+		t.Error("the slot should still be released once a claimant with no record has failed (the behaviour before the change)")
 	}
 }
 
-// 备用同样要过作用域和破坏性闸门: 令牌里带着危险关键字的写法在 collect 里先被跳过, 根本进不了备用。
-// 破坏性端点的禁令没有因为备用而放松。
+// A spare has to pass the scope and destructive gates just the same: a variant whose token carries
+// a dangerous keyword is skipped in collect first and never gets as far as being a spare.
+// The ban on destructive endpoints has not been loosened because of the spare.
 func TestSpareDoesNotBypassTheDangerGate(t *testing.T) {
 	c := rcBare(t)
 	const a = "http://a.example.com/list;jsessionid=AAAA"
 	const danger = "http://a.example.com/list;jsessionid=logout"
 	const outside = "http://elsewhere.example.org/list;jsessionid=BBBB"
 	if !c.cfg.IsDangerous(danger) {
-		t.Fatal("前提不成立: 令牌里的 logout 应当被当成破坏性关键字")
+		t.Fatal("precondition not met: the logout in the token should be taken for a destructive keyword")
 	}
 	c.collect([]string{a, danger, outside})
 	if got := c.variants[sessionKey(a)]; got.spare != "" {
-		t.Errorf("破坏性写法不该成为备用: %+v", got)
+		t.Errorf("a destructive variant should not become the spare: %+v", got)
 	}
 	if len(c.variants) != 1 {
-		t.Errorf("作用域之外的地址不该有占位记录: %v", c.variants)
+		t.Errorf("a URL outside the scope should have no claim record: %v", c.variants)
 	}
 }
 
-// admitSeeds (后到的种子) 也留备用; 并且失败过的写法不会再作为种子放行 (改动之前同一个地址只抓一次)。
+// admitSeeds (the late seeds) parks a spare as well; and a variant that has failed is no longer
+// let through as a seed either (before the change the same URL was fetched only once).
 func TestAdmitSeedsParksASpareAndRefusesDeadVariants(t *testing.T) {
 	c := rcBare(t)
 	const a = "http://a.example.com/list;jsessionid=AAAA"
 	const b = "http://a.example.com/list;jsessionid=BBBB"
 	got := c.admitSeeds([]string{a, b})
 	if len(got) != 1 || got[0] != a {
-		t.Fatalf("admitSeeds %v, 想要只有 %s", got, a)
+		t.Fatalf("admitSeeds %v, want only %s", got, a)
 	}
 	if sp := c.releaseSessionKey(a); sp != b {
-		t.Fatalf("种子占位者失败后应转手给备用 %s, 实际 %q", b, sp)
+		t.Fatalf("the slot should be handed over to the spare %s once the seed claimant has failed, got %q", b, sp)
 	}
 	if sp := c.releaseSessionKey(b); sp != "" {
-		t.Fatalf("备用也失败之后不该再有备用: %q", sp)
+		t.Fatalf("there should be no spare left once the spare has failed too: %q", sp)
 	}
 	if again := c.admitSeeds([]string{a, b}); len(again) != 0 {
-		t.Errorf("失败过的写法不该再作为种子放行: %v", again)
+		t.Errorf("a variant that has failed should not be let through as a seed again: %v", again)
 	}
 	if again := c.admitSeeds([]string{"http://a.example.com/list;jsessionid=CCCC"}); len(again) != 1 {
-		t.Errorf("新写法应当放行: %v", again)
+		t.Errorf("a new variant should be let through: %v", again)
 	}
 }
 
-// 名额归另一个写法时, 不是占位者的地址失败不动它的名额和记录 (兜底: 正常流程里同一个键
-// 同一时刻只有一个占位者在抓, 走不到这里)。
+// When the slot belongs to another variant, the failure of a URL that is not the claimant touches
+// neither its slot nor its record (a backstop: in the normal flow only one claimant per key is
+// being fetched at any one moment, so this is never reached).
 func TestReleaseByANonClaimantLeavesTheSlotAlone(t *testing.T) {
 	c := rcBare(t)
 	const a = "http://a.example.com/list;jsessionid=AAAA"
@@ -191,18 +202,21 @@ func TestReleaseByANonClaimantLeavesTheSlotAlone(t *testing.T) {
 	key := sessionKey(a)
 	c.collect([]string{a, b})
 	if sp := c.releaseSessionKey(x); sp != "" {
-		t.Errorf("非占位者失败不该转手备用: %q", sp)
+		t.Errorf("a non-claimant failure should not hand the slot over to the spare: %q", sp)
 	}
 	if !c.seenURL[key] {
-		t.Error("非占位者失败不该释放别人占着的名额")
+		t.Error("a non-claimant failure should not release the slot someone else is holding")
 	}
 	if got := c.variants[key]; got.claimant != a || got.spare != b {
-		t.Errorf("非占位者失败不该动占位记录: %+v", got)
+		t.Errorf("a non-claimant failure should not touch the claim record: %+v", got)
 	}
 }
 
-// 占位者抓成功时备用作废、不抓: 成功不是失败, 不能顺手把备用也抓一遍 (那就是每个变体各抓一次的放大)。
-// 这里直接看状态: 成功收尾之后, 即便再有人来"释放", 也不会有备用可转手。
+// When the claimant's fetch succeeds the spare is discarded and not fetched: a success is not a
+// failure, and the spare must not be fetched along with it in passing (that would be the
+// amplification of fetching every variant once).
+// This looks straight at the state: once the success has been settled, there is no spare left to
+// hand the slot to even if somebody comes along to "release" it again.
 func TestSuccessfulClaimantHasNoSpareToPromote(t *testing.T) {
 	c := rcBare(t)
 	const a = "http://a.example.com/list;jsessionid=AAAA"
@@ -210,6 +224,6 @@ func TestSuccessfulClaimantHasNoSpareToPromote(t *testing.T) {
 	c.collect([]string{a, b})
 	c.settleSessionKey(a)
 	if sp := c.releaseSessionKey(a); sp != "" {
-		t.Errorf("占位者已成功收尾, 不该再有备用可转手: %q", sp)
+		t.Errorf("the claimant has already settled successfully, there should be no spare left to hand the slot to: %q", sp)
 	}
 }

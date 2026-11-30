@@ -17,35 +17,37 @@ func newRunningScan(id string) *Scan {
 	}
 }
 
-// 扫描进行中存下的档, 服务进程没了之后重新加载: 记录还在, 状态是"已停止", 已存的发现还在,
-// 并且说明了是服务退出而不是使用者点的停止。
+// A checkpoint saved while the scan was running, reloaded after the service process is gone: the
+// record is still there, the state is "Stopped", the findings already saved are still there, and
+// it says the service exited rather than that the user clicked stop.
 func TestInterruptedScanSurvivesRestart(t *testing.T) {
 	dir := t.TempDir()
 	m := NewManager(dir)
 	s := newRunningScan("aaaa00000001")
 	s.Findings = []*model.Finding{{URL: "https://a.com/x", Param: "q"}}
-	m.persist(s) // 进程在这之后消失, 没有收尾
+	m.persist(s) // the process disappears after this, with no finish
 
 	m2 := NewManager(dir)
 	got, ok := m2.Get("aaaa00000001")
 	if !ok {
-		t.Fatal("扫描中途存的档重启后应当还在历史里")
+		t.Fatal("a checkpoint saved mid-scan should still be in the history after a restart")
 	}
 	if got.State != StateStopped {
-		t.Errorf("没收尾的记录应当是已停止, 实际 %s", got.State)
+		t.Errorf("a record that never finished should be Stopped, got %s", got.State)
 	}
 	if len(got.Findings) != 1 || got.Findings[0].Param != "q" {
-		t.Errorf("已存档的发现不该丢: %+v", got.Findings)
+		t.Errorf("findings already checkpointed must not be lost: %+v", got.Findings)
 	}
 	if got.Error == "" {
-		t.Error("应当说明是服务退出导致中断")
+		t.Error("should say the service exiting caused the interruption")
 	}
 	if got.Finished.IsZero() || got.Finished.Before(got.Started) {
-		t.Errorf("结束时间应取存档时刻, 界面算耗时要用: started=%v finished=%v", got.Started, got.Finished)
+		t.Errorf("the finish time should be the moment of the checkpoint, the UI needs it to work out how long it took: started=%v finished=%v", got.Started, got.Finished)
 	}
 }
 
-// 存档是先写临时文件再改名: 不留 .tmp, 也不能被当成历史读进来。
+// A checkpoint is written to a temporary file and then renamed: no .tmp is left behind, and a .tmp
+// must not be read back in as history either.
 func TestPersistIsAtomicAndLeavesNoTemp(t *testing.T) {
 	dir := t.TempDir()
 	m := NewManager(dir)
@@ -56,20 +58,21 @@ func TestPersistIsAtomicAndLeavesNoTemp(t *testing.T) {
 	ents, _ := os.ReadDir(dir)
 	for _, e := range ents {
 		if strings.HasSuffix(e.Name(), ".tmp") {
-			t.Errorf("不该残留临时文件: %s", e.Name())
+			t.Errorf("no temporary file should be left behind: %s", e.Name())
 		}
 	}
-	// 一个写了一半的临时文件 (进程恰好死在写入中途) 不能影响加载。
+	// A half-written temporary file (the process died exactly mid-write) must not affect loading.
 	if err := os.WriteFile(filepath.Join(dir, "bbbb.json.tmp"), []byte(`{"id":"bbbb","sta`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	m2 := NewManager(dir)
 	if _, ok := m2.Get("aaaa00000002"); !ok || len(m2.List()) != 1 {
-		t.Errorf("应当只读到完整的那一份, 实际 %d 条", len(m2.List()))
+		t.Errorf("only the complete one should be read, got %d records", len(m2.List()))
 	}
 }
 
-// 已经被使用者删掉的扫描, 收尾时不能再把自己写回磁盘 (否则重启后"复活")。
+// A scan the user has already deleted must not write itself back to disk when it finishes
+// (otherwise it "comes back to life" after a restart).
 func TestDeletedScanIsNotResurrectedByLatePersist(t *testing.T) {
 	dir := t.TempDir()
 	m := NewManager(dir)
@@ -81,18 +84,19 @@ func TestDeletedScanIsNotResurrectedByLatePersist(t *testing.T) {
 	m.persist(s)
 
 	if !m.Delete(s.ID) {
-		t.Fatal("删除失败")
+		t.Fatal("delete failed")
 	}
-	m.persist(s) // 模拟被取消的扫描随后走到收尾落盘
+	m.persist(s) // simulates a cancelled scan going on to write itself out at finish
 	if _, err := os.Stat(filepath.Join(dir, s.ID+".json")); err == nil {
-		t.Error("删掉的记录被收尾落盘写回来了")
+		t.Error("the finish write brought the deleted record back")
 	}
 	if m2 := NewManager(dir); len(m2.List()) != 0 {
-		t.Errorf("重启后不该有这条记录, 实际 %d 条", len(m2.List()))
+		t.Errorf("this record should not be there after a restart, got %d records", len(m2.List()))
 	}
 }
 
-// 定期存档: 发现变了就写, 没变就不写; 扫描结束就停。
+// Periodic checkpoints: write when the findings changed, do not write when they did not; stop once
+// the scan is finished.
 func TestCheckpointLoopWritesOnlyOnChange(t *testing.T) {
 	old := checkpointEvery
 	checkpointEvery = 15 * time.Millisecond
@@ -106,16 +110,17 @@ func TestCheckpointLoopWritesOnlyOnChange(t *testing.T) {
 	finished := make(chan struct{})
 	go func() { m.checkpointLoop(s, done); close(finished) }()
 
-	// 第一次看到的 (发现数, 撞顶数) 与初值 (-1,-1) 不同, 会写一次; 之后没变化就不该再写。
+	// The first (finding count, caps-reached count) it sees differs from the initial (-1,-1), so it
+	// writes once; after that, with nothing changed, it should not write again.
 	time.Sleep(80 * time.Millisecond)
 	first, _ := os.Stat(path)
 	time.Sleep(80 * time.Millisecond)
 	second, _ := os.Stat(path)
 	if first != nil && second != nil && !first.ModTime().Equal(second.ModTime()) {
-		t.Error("发现没变化时不该重复写盘")
+		t.Error("it should not write to disk again when the findings have not changed")
 	}
 
-	// 出现新发现: 写进去。
+	// A new finding appears: write it.
 	s.mu.Lock()
 	s.Findings = append(s.Findings, &model.Finding{URL: "https://a.com/y", Param: "zz"})
 	s.mu.Unlock()
@@ -126,7 +131,7 @@ func TestCheckpointLoopWritesOnlyOnChange(t *testing.T) {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("新发现没有被存档")
+			t.Fatal("the new finding was not checkpointed")
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -135,18 +140,20 @@ func TestCheckpointLoopWritesOnlyOnChange(t *testing.T) {
 	select {
 	case <-finished:
 	case <-time.After(time.Second):
-		t.Fatal("扫描结束后存档循环没有退出")
+		t.Fatal("the checkpoint loop did not exit after the scan finished")
 	}
 }
 
-// 存档文件恰好被别的进程打开着 (杀毒软件、索引服务; 这里用一个没放开删除权限的读句柄模拟)
-// 时, 存档不能就此失败: 改名覆盖在 Windows 上会被拒, 要退回到直接覆盖写, 内容照样更新。
+// When the checkpoint file happens to be open in another process (antivirus software, an indexing
+// service; simulated here with a read handle that does not grant delete permission), the checkpoint
+// must not fail because of it: renaming over the top is refused on Windows, so it has to fall back
+// to overwriting in place, and the contents are updated all the same.
 func TestPersistSucceedsWhileFileIsOpenElsewhere(t *testing.T) {
 	dir := t.TempDir()
 	m := NewManager(dir)
 	s := newRunningScan("aaaa00000005")
 	if !m.persist(s) {
-		t.Fatal("首次存档失败")
+		t.Fatal("the first checkpoint failed")
 	}
 	f, err := os.Open(filepath.Join(dir, s.ID+".json"))
 	if err != nil {
@@ -158,13 +165,13 @@ func TestPersistSucceedsWhileFileIsOpenElsewhere(t *testing.T) {
 	s.Findings = append(s.Findings, &model.Finding{URL: "https://a.com/z", Param: "held"})
 	s.mu.Unlock()
 	if !m.persist(s) {
-		t.Fatal("文件被别处打开着时存档应当退回到直接写并成功")
+		t.Fatal("with the file open elsewhere the checkpoint should fall back to writing in place and succeed")
 	}
 	b, _ := os.ReadFile(filepath.Join(dir, s.ID+".json"))
 	if !strings.Contains(string(b), `"held"`) {
-		t.Errorf("内容没有更新: %s", b)
+		t.Errorf("the contents were not updated: %s", b)
 	}
 	if _, err := os.Stat(filepath.Join(dir, s.ID+".json.tmp")); err == nil {
-		t.Error("残留了临时文件")
+		t.Error("a temporary file was left behind")
 	}
 }

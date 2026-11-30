@@ -8,11 +8,12 @@ import (
 	"testing"
 )
 
-// 拿真实页面量一遍新增提取的产出。RSCAN_PAGES 指向抓下来的 html 目录。
+// Measure the output of the newly added extraction once against real pages. RSCAN_PAGES points at
+// the directory of crawled html.
 func TestMeasureRealPages(t *testing.T) {
 	dir := os.Getenv("RSCAN_PAGES")
 	if dir == "" {
-		t.Skip("没给 RSCAN_PAGES")
+		t.Skip("no RSCAN_PAGES given")
 	}
 	origins := map[string]string{
 		"p1.html": "https://www.example.org/",
@@ -38,7 +39,8 @@ func TestMeasureRealPages(t *testing.T) {
 		}
 		info := Extract(base, b)
 
-		// 只保留新增三条通路的产出, 跟旧通路做差。
+		// Keep only the output of the three newly added routes, and take the difference against
+		// the old routes.
 		nEvent, nNoscript, nFormAct := countNew(base, b)
 		newLinks := nEvent + nNoscript
 		old := len(info.Links) - newLinks
@@ -53,10 +55,10 @@ func TestMeasureRealPages(t *testing.T) {
 				hosts[u.Host] = true
 			}
 		}
-		t.Logf("%-10s 链接 %4d (事件处理器 +%d, noscript +%d)  表单 %d (formaction +%d)  主机 %d",
+		t.Logf("%-10s links %4d (event handler +%d, noscript +%d)  forms %d (formaction +%d)  hosts %d",
 			name, len(info.Links), nEvent, nNoscript, len(info.Forms), nFormAct, len(hosts))
 	}
-	t.Logf("合计: 链接 %d -> %d (+%d, %.1f%%)   表单 %d -> %d (+%d)",
+	t.Logf("total: links %d -> %d (+%d, %.1f%%)   forms %d -> %d (+%d)",
 		totOld, totOld+totNew, totNew, float64(totNew)/float64(max1(totOld))*100,
 		totForm, totForm+totFormNew, totFormNew)
 }
@@ -68,11 +70,12 @@ func max1(n int) int {
 	return n
 }
 
-// countNew 数出三条新通路各自贡献了多少条, 用"去掉该通路重跑"的方式算差值。
+// countNew counts how many each of the three new routes contributed, computing the difference the
+// "remove that route and run again" way.
 func countNew(base *url.URL, body []byte) (event, noscript, formAction int) {
 	full := Extract(base, body)
 
-	// 去掉 noscript 内容后重跑
+	// Run again after removing the noscript content
 	noNoscript := stripTag(string(body), "noscript")
 	a := Extract(base, []byte(noNoscript))
 	noscript = len(full.Links) - len(a.Links)
@@ -80,7 +83,7 @@ func countNew(base *url.URL, body []byte) (event, noscript, formAction int) {
 		noscript = 0
 	}
 
-	// 去掉事件处理器后重跑
+	// Run again after removing the event handlers
 	noEvent := stripEventAttrs(noNoscript)
 	b := Extract(base, []byte(noEvent))
 	event = len(a.Links) - len(b.Links)
@@ -131,7 +134,7 @@ func stripEventAttrs(s string) string {
 			break
 		}
 		j += i
-		// 找到 = 后的引号块
+		// Find the quoted block after the =
 		k := j + 3
 		for k < len(s) && ((s[k] >= 'a' && s[k] <= 'z') || (s[k] >= 'A' && s[k] <= 'Z')) {
 			k++

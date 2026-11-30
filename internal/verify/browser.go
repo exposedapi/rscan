@@ -1,8 +1,9 @@
-// Package verify 用无头浏览器确认 payload 是否真的执行。
+// Package verify confirms with a headless browser whether a payload really executes.
 //
-// 响应体里出现 payload 只能算线索, 不等于漏洞: 前端框架可能二次转义,
-// CSP 可能拦截执行, payload 也可能落在实际不会渲染的位置。
-// 真正让一条记录站得住脚的证据, 是浏览器里那段脚本确实跑起来了。
+// A payload appearing in the response body counts only as a clue, not as a vulnerability: the
+// front-end framework may escape it a second time, CSP may block execution, and the payload may
+// also land in a position that is never actually rendered.
+// The evidence that really makes a record stand up is that the script in the browser did run.
 package verify
 
 import (
@@ -27,16 +28,16 @@ import (
 	"github.com/r1s1226/rscan/internal/model"
 )
 
-// Hit 是浏览器中捕获到的一次事件。
+// Hit is one event captured in the browser.
 type Hit struct {
-	Kind  string `json:"kind"`  // exec:alert 或 sink:innerHTML 这类
-	Value string `json:"value"` // 传入的实际内容
+	Kind  string `json:"kind"`  // the likes of exec:alert or sink:innerHTML
+	Value string `json:"value"` // the actual content that came in
 }
 
-// IsExec 表示这是一次脚本执行, 而非仅仅数据流到了危险位置。
+// IsExec means this is a script execution, not merely a data flow reaching a dangerous position.
 func (h Hit) IsExec() bool { return strings.HasPrefix(h.Kind, "exec:") }
 
-// SinkName 返回 sink 名称, 非 sink 事件返回空串。
+// SinkName returns the sink name; for a non-sink event it returns an empty string.
 func (h Hit) SinkName() string {
 	if strings.HasPrefix(h.Kind, "sink:") {
 		return strings.TrimPrefix(h.Kind, "sink:")
@@ -44,39 +45,43 @@ func (h Hit) SinkName() string {
 	return ""
 }
 
-// Browser 是一个受控的无头浏览器实例。
+// Browser is one controlled headless browser instance.
 //
-// 对外是一个浏览器, 里面按"代"管理进程 (见 browsergen.go): 跑得太久会换一个新的,
-// 磁盘缓存和内存因此有封顶, 而不是随扫描时长一直涨。
+// From the outside it is a single browser; inside, the processes are managed by "generation" (see
+// browsergen.go): one that has run too long is replaced by a new one, which puts a ceiling on disk
+// cache and memory instead of letting them grow with the scan duration.
 type Browser struct {
 	cfg  *config.Config
 	pool *genPool
-	sem  chan struct{} // 同时打开的标签页数量上限
+	sem  chan struct{} // cap on the number of tabs open at once
 
-	// lanes 限制带后台标记的访问 (并行 DOM) 同时占用的标签页数, 默认不限制, 见 background.go。
+	// lanes limits how many tabs page loads carrying the background mark (parallel DOM) occupy at
+	// once; unlimited by default, see background.go.
 	lanes laneGate
-	// prio 管并行 DOM 重叠期间的浏览器调度优先级, 见 lowprio_*.go。
+	// prio manages the browser's scheduling priority during parallel DOM's overlap, see lowprio_*.go.
 	prio prioCtl
 
-	// Log 接收浏览器回收这类过程信息, 为空则不输出。
+	// Log receives process information such as browser recycling; when nil nothing is printed.
 	Log func(format string, args ...any)
 
 	mu     sync.Mutex
 	closed bool
 }
 
-// 浏览器缓存上限。
+// Browser cache caps.
 //
-// Chrome 默认的磁盘缓存是动态大小, 实测单个扫描一个小时能涨 0.2 GB。
-// 取 256 MB 与实测的常见用量相当 (两小时后 Default\Cache 约 227 MB), 所以正常规模的扫描
-// 行为不变, 只是长时间运行时不再无限涨。
+// Chrome's default disk cache is dynamically sized; measured, a single scan can grow it by 0.2 GB
+// in an hour. 256 MB is about the same as the measured common usage (after two hours
+// Default\Cache is about 227 MB), so a scan of normal size behaves no differently, it is only on a
+// long run that it no longer grows without bound.
 const (
 	browserDiskCacheBytes  = 256 << 20
 	browserMediaCacheBytes = 64 << 20
 )
 
-// extraBrowserFlags 是在 chromedp 默认选项之上额外给浏览器的参数。
-// 单独成函数是为了能被测试钉住: 用户目录放在我们自己建的目录里, 才量得出它有多大。
+// extraBrowserFlags are the parameters given to the browser on top of chromedp's default options.
+// It is a function of its own so that a test can pin it down: only with the user directory inside a
+// directory we created ourselves can its size be measured.
 func extraBrowserFlags(userDataDir string) map[string]any {
 	return map[string]any{
 		"user-data-dir":    userDataDir,
@@ -85,12 +90,13 @@ func extraBrowserFlags(userDataDir string) map[string]any {
 	}
 }
 
-// startGen 启动一代浏览器。
+// startGen starts one browser generation.
 func startGen(ctx context.Context, cfg *config.Config) (*gen, error) {
-	// 临时用户目录自己建, 名字沿用 chromedp 的前缀, 这样清扫逻辑 (sweep.go) 对新旧目录一视同仁。
+	// The temporary user directory is created by us, keeping chromedp's prefix in the name, so that
+	// the sweep logic (sweep.go) treats old and new directories alike.
 	dir, err := os.MkdirTemp("", profilePrefix)
 	if err != nil {
-		return nil, fmt.Errorf("无头浏览器启动失败: %w", err)
+		return nil, fmt.Errorf("headless browser startup failed: %w", err)
 	}
 
 	opts := append([]chromedp.ExecAllocatorOption{},
@@ -99,7 +105,7 @@ func startGen(ctx context.Context, cfg *config.Config) (*gen, error) {
 		chromedp.Headless,
 		chromedp.DisableGPU,
 		chromedp.NoSandbox,
-		// 扫描目标多为内网自签证书的测试环境
+		// scan targets are mostly test environments on an internal network with a self-signed certificate
 		chromedp.Flag("ignore-certificate-errors", true),
 		chromedp.Flag("disable-background-networking", true),
 		chromedp.Flag("disable-sync", true),
@@ -107,7 +113,7 @@ func startGen(ctx context.Context, cfg *config.Config) (*gen, error) {
 		chromedp.Flag("disable-extensions", true),
 		chromedp.Flag("mute-audio", true),
 		chromedp.Flag("hide-scrollbars", true),
-		// 禁止弹出真实对话框, 钩子脚本已经接管了这些调用
+		// forbid real dialogs from popping up, the hook script has already taken over these calls
 		chromedp.Flag("disable-popup-blocking", false),
 	)
 	for name, value := range extraBrowserFlags(dir) {
@@ -123,28 +129,32 @@ func startGen(ctx context.Context, cfg *config.Config) (*gen, error) {
 	allocCtx, allocCancel := chromedp.NewExecAllocator(ctx, opts...)
 	baseCtx, baseCancel := chromedp.NewContext(allocCtx)
 
-	// 先跑一次空操作, 确认浏览器真的能起来。
-	// 失败要立刻报出来, 不然后面每个验证请求都会超时, 整轮扫描被拖垮。
+	// Run one no-op first to confirm the browser really starts.
+	// A failure must be reported immediately, otherwise every verification request afterwards times
+	// out and the whole scan round is dragged down.
 	//
-	// 这里必须直接用 baseCtx, 不能套一层 WithTimeout。chromedp 会把浏览器进程的
-	// 生命周期绑定到"第一次 Run 所用的那个 context"上, 如果传进去的是个短命的
-	// 超时 context, 探测一结束浏览器进程就被杀掉了, 后续每次验证都会拿到
-	// context canceled。超时改用 select 在外面控制。
+	// baseCtx must be used directly here, with no WithTimeout wrapped around it. chromedp binds the
+	// browser process's lifetime to "the context used by the first Run", and if what is passed in is
+	// a short-lived timeout context, the browser process is killed the moment the probe ends and
+	// every later verification gets context canceled. The timeout is controlled from the outside with
+	// a select instead.
 	startErr := make(chan error, 1)
 	go func() { startErr <- chromedp.Run(baseCtx) }()
 
 	select {
 	case err = <-startErr:
 	case <-time.After(45 * time.Second):
-		err = errors.New("启动超时")
+		err = errors.New("startup timeout")
 	case <-ctx.Done():
 		err = ctx.Err()
 	}
 	if err != nil {
 		baseCancel()
 		allocCancel()
-		removeDirRetry(dir) // 同步删 (最多约 2 秒): 这条路径要保证返回之后不留东西
-		return nil, fmt.Errorf("无头浏览器启动失败: %w", err)
+		// delete synchronously (about 2 seconds at most): this path must guarantee nothing is left
+		// behind after it returns
+		removeDirRetry(dir)
+		return nil, fmt.Errorf("headless browser startup failed: %w", err)
 	}
 
 	pid := 0
@@ -154,7 +164,8 @@ func startGen(ctx context.Context, cfg *config.Config) (*gen, error) {
 		}
 	}
 	if pid > 0 {
-		// 让浏览器进程树随本进程一起死。失败只是少了这层兜底, 不影响扫描。
+		// Make the browser process tree die together with this process. A failure only means this
+		// layer of backstop is missing, and does not affect the scan.
 		_ = bindToKillJob(pid)
 	}
 
@@ -164,19 +175,23 @@ func startGen(ctx context.Context, cfg *config.Config) (*gen, error) {
 		allocCancel()
 	}
 	g.cleanup = func() {
-		// 进程退出之前删用户目录, 文件还被占着 (Windows) 删不掉。g.kill 里取消上下文时
-		// chromedp 已经等过主进程退出了, 这里只是兜底等子进程收尾, 不用等太久。
+		// Deleting the user directory before the process exits does not work, the files are still held
+		// open (Windows). When g.kill cancelled the context chromedp already waited for the main
+		// process to exit, so this is only a backstop wait for the child processes to finish up, and
+		// there is no need to wait long.
 		waitProcessExit(pid, 2*time.Second)
 		removeDirRetry(dir)
 	}
 	return g, nil
 }
 
-// NewBrowser 启动无头浏览器。调用方负责 Close。
+// NewBrowser starts the headless browser. The caller is responsible for Close.
 func NewBrowser(ctx context.Context, cfg *config.Config) (*Browser, error) {
-	// 先把以前被强行结束的扫描留下的临时用户目录清掉 (只清没有浏览器占用的)。
-	// 放在后台: 积压很多时清一轮要十几秒, 不能拦着扫描启动。刚建的目录有两分钟的保护期,
-	// 所以和下面新起的浏览器不会打架。
+	// First clear away the temporary user directories left behind by scans that were forcibly ended
+	// before (only those no browser is holding).
+	// Done in the background: when a lot has piled up one round takes a dozen-odd seconds, and it
+	// must not hold up the scan's startup. A freshly created directory has a two-minute protection
+	// window, so it will not fight with the browser started below.
 	go SweepStaleProfiles()
 
 	first, err := startGen(ctx, cfg)
@@ -203,7 +218,7 @@ func NewBrowser(ctx context.Context, cfg *config.Config) (*Browser, error) {
 	return b, nil
 }
 
-// Close 关闭浏览器。
+// Close closes the browser.
 func (b *Browser) Close() {
 	b.mu.Lock()
 	if b.closed {
@@ -216,84 +231,91 @@ func (b *Browser) Close() {
 	b.prio.close()
 }
 
-// settleDelay 是页面加载后等待异步脚本执行的时间。
+// settleDelay is how long to wait after the page loads for asynchronous scripts to run.
 //
-// 太短会漏掉 setTimeout 里触发的 payload、以及 postMessage 这类
-// 需要等监听器装好再投递的数据流; 太长会拖垮整轮扫描。
+// Too short misses payloads triggered inside setTimeout, and data flows such as postMessage that
+// have to wait for the listener to be installed before being delivered; too long drags the whole
+// scan round down.
 const settleDelay = 900 * time.Millisecond
 
-// pageState 是从页面里一次性读回的状态快照。
+// pageState is the state snapshot read back from the page in one go.
 type pageState struct {
 	Hits  []Hit  `json:"hits"`
 	Title string `json:"title"`
 	Len   int    `json:"len"`
 	Body  string `json:"body"`
 	URL   string `json:"url"`
-	// Framework 是检测到的前端模板框架, 为空表示没有。
+	// Framework is the front-end template framework that was detected; empty means none.
 	Framework string `json:"framework"`
-	// Eval 是页面里出现的模板求值结果, 用于判断客户端模板注入。
+	// Eval is the template evaluation result that appeared in the page, used to judge client-side template injection.
 	Eval bool `json:"eval"`
-	// Polluted 表示 Object.prototype 上出现了我们的标记。
+	// Polluted means our mark appeared on Object.prototype.
 	//
-	// 原型链污染本身不是 XSS, 而是一个原语: 一旦能往 Object.prototype
-	// 上写东西, 后面任何读可选参数的代码都可能被带偏 ——
-	// 库的 option 合并、模板引擎的默认值、脚本 src 的拼接都属于这一类。
-	// 赏金平台对这条单独定级, 值得独立报出来。
+	// Prototype-chain pollution is not XSS in itself, it is a primitive: once something can be
+	// written onto Object.prototype, any later code that reads an optional parameter may be led
+	// astray -- a library's option merging, a template engine's default values and the concatenation
+	// of a script src all belong to this class.
+	// Bounty platforms grade this one separately, so it is worth reporting on its own.
 	Polluted bool `json:"polluted"`
-	// PollutedBy 是实际写入 Object.prototype 的那个脚本地址。
+	// PollutedBy is the address of the script that actually wrote to Object.prototype.
 	//
-	// 光报"被污染了"价值有限, 使用者还得自己去一兆的打包产物里找污染点。
-	// 钩子在标记名上装了 setter, 写入时把调用栈记下来, 这里取的是
-	// 栈里第一个属于页面自己的帧。实测 post.ch 上直接指到
-	// www.post.ch/api/headerjs —— 一个共用脚本, 三百多个页面同一个根因。
+	// Reporting only "it was polluted" is of limited value, the user still has to go and find the
+	// pollution point in a megabyte of bundled output themselves. The hook installs a setter on the
+	// mark name and records the call stack on write, and what is taken here is the first frame in the
+	// stack that belongs to the page itself. Measured on post.ch it points straight at
+	// www.post.ch/api/headerjs -- one shared script, the same root cause for three hundred-odd pages.
 	PollutedBy string `json:"pollutedBy"`
-	// Libs 是页面实际加载的前端库及其版本。
+	// Libs are the front-end libraries the page actually loaded, with their versions.
 	//
-	// 版本必须从运行期取, 不能只看脚本文件名。文件名可以是
-	// jquery.min.js、vendor.bundle.js, 甚至和实际版本对不上;
-	// 而 jQuery.fn.jquery 这类属性是库自己写的, 一定准。
+	// The version must be taken at runtime, not read off the script file name alone. The file name
+	// can be jquery.min.js or vendor.bundle.js, and may not even match the actual version; whereas a
+	// property like jQuery.fn.jquery is written by the library itself and is always right.
 	Libs []LibVersion `json:"libs"`
 }
 
-// LibVersion 是页面上一个前端库的名字与版本。
+// LibVersion is the name and version of one front-end library on the page.
 type LibVersion struct {
 	Name    string `json:"name"`
 	Version string `json:"version"`
 }
 
-// pageStateJS 同时取回捕获到的事件和页面自身状态。
-// 合成一次求值而不是分三次, 省掉两轮往返。
+// pageStateJS fetches back both the captured events and the page's own state.
+// Merged into one evaluation instead of three, which saves two round trips.
 const pageStateJS = `(function () {
   var b = document.body;
   var fw = "";
   try {
-    // 客户端模板框架会把 {{...}} 当成表达式求值。
-    // 认出框架才谈得上测模板注入 —— 没有框架的页面, {{7*7}} 就只是七个字符。
+    // A client-side template framework evaluates {{...}} as an expression.
+    // Only once the framework is recognised is there any point in testing template injection --
+    // on a page with no framework, {{7*7}} is just seven characters.
     if (window.angular) { fw = "AngularJS"; }
     else if (window.Vue || document.querySelector("[v-cloak],[v-if],[v-for],[data-v-app]")) { fw = "Vue"; }
     else if (document.querySelector("[ng-app],[ng-controller],[ng-bind],[data-ng-app]")) { fw = "AngularJS"; }
     else if (window.Alpine || document.querySelector("[x-data]")) { fw = "Alpine"; }
   } catch (e) {}
 
-  // 前端库的版本。
+  // The versions of the front-end libraries.
   //
-  // 认出"用了 jQuery"没什么用, 认出"用的是 3.2.1"才有用 ——
-  // 已知的可利用构造都是绑在具体版本区间上的。这些属性是库自己写的,
-  // 比从脚本文件名猜可靠得多: 文件名可以叫 vendor.bundle.js, 也可以
-  // 和实际版本对不上。
-  // 原型链有没有被污染。
+  // Recognising "jQuery is used" is of no use, recognising "3.2.1 is used" is --
+  // every known exploitable construct is tied to a specific version range. These properties are
+  // written by the library itself, which is far more reliable than guessing from the script file
+  // name: the file name can be called vendor.bundle.js, and it can also fail to match the actual
+  // version.
+  // Whether the prototype chain has been polluted.
   //
-  // 读的是一个普通空对象: 属性不在它自己身上, 能读到就只能是
-  // 从 Object.prototype 继承来的, 那就是污染成立的证据。
+  // What is read is an ordinary empty object: the property is not on it, so if it can be read it
+  // can only have been inherited from Object.prototype, and that is the evidence that the pollution
+  // holds.
   var polluted = false;
   try { polluted = ({})["__rscanPP__"] !== undefined; } catch (e) {}
 
-  // 从调用栈里挑出污染源。
+  // Pick the pollution source out of the call stack.
   //
-  // 栈顶那几帧是钩子自己的 setter, 要跳过; 往下第一个带 http 地址的帧
-  // 才是页面的代码。实测 post.ch 上这一步直接定位到
-  // www.post.ch/api/headerjs 这个共用头部脚本 —— 一个库, 三百多个页面,
-  // 报出根因和只报"被污染了"是两种东西。
+  // The top few frames are the hook's own setter and must be skipped; the first frame below them
+  // with an http address is the page's code. Measured on post.ch this step locates
+  // www.post.ch/api/headerjs, a shared header script, straight away -- one library, three
+  // hundred-odd pages; reporting the root cause and reporting only "it was polluted" are two
+  // different things.
   var pollutedBy = "";
   try {
     var frames = String(window.__rscanPPStack || "").split(String.fromCharCode(10));
@@ -333,12 +355,14 @@ const pageStateJS = `(function () {
   };
 })()`
 
-// visit 在一个新标签页中执行给定的导航动作, 返回页面状态与捕获到的事件。
+// visit performs the given navigation action in a new tab and returns the page state and the
+// captured events.
 func (b *Browser) visit(ctx context.Context, taint, targetURL string, src SourceTaints, nav chromedp.Tasks) (VisitResult, error) {
 	var out VisitResult
 
-	// 后台访问 (并行 DOM) 先过车道闸再抢标签页: 车道限制它们最多占多少份, 抓取渲染的份额因此有保障。
-	// 没带标记的访问不经过这里。
+	// A background page load (parallel DOM) passes the lane gate before grabbing a tab: the lanes
+	// limit how large a share they may take at most, which secures crawl rendering's share.
+	// Page loads without the mark do not come through here.
 	if isBackground(ctx) {
 		releaseLane, err := b.lanes.acquire(ctx)
 		if err != nil {
@@ -354,23 +378,25 @@ func (b *Browser) visit(ctx context.Context, taint, targetURL string, src Source
 	}
 	defer func() { <-b.sem }()
 
-	// 先把标签页真正建出来。ListenTarget 要求 context 上已经挂好了 target,
-	// 在此之前调用会直接 panic。
+	// Really create the tab first. ListenTarget requires that a target is already attached to the
+	// context; calling it before that panics outright.
 	tabCtx, cancelTab, err := b.newTabFor(ctx, targetURL)
 	if err != nil {
 		return out, err
 	}
 	defer cancelTab()
 
-	// 对话框兜底。钩子脚本正常情况下已经接管了 alert, 但页面可能用了
-	// 别的方式弹窗; 不处理的话标签页会一直阻塞到超时。
-	// 回调里必须另起 goroutine, 在监听器内部同步 Run 会死锁。
-	// 原生对话框既要关掉也要记下来。
+	// The dialog backstop. Normally the hook script has already taken over alert, but the page may
+	// pop a dialog some other way; without handling it the tab blocks until the timeout.
+	// The callback must start another goroutine: running Run synchronously inside the listener
+	// deadlocks.
+	// A native dialog must be both dismissed and recorded.
 	//
-	// 钩子脚本只接管了当前文档的 alert。载荷如果在子框架里执行
-	// (srcdoc、动态 iframe 都会走到这一步), 调用的是那个框架自己的 alert,
-	// 父页面的钩子完全抓不到。而对话框事件是浏览器级别的, 不分框架,
-	// 用它兜底才能把跨框架的执行确认下来。
+	// The hook script only takes over the current document's alert. If the payload executes inside a
+	// subframe (srcdoc and dynamic iframes both reach this point), what is called is that frame's own
+	// alert, which the parent page's hook cannot catch at all. Dialog events, on the other hand, are
+	// browser-level and frame-agnostic, and only using them as the backstop can confirm cross-frame
+	// execution.
 	var dialogMu sync.Mutex
 	var dialogMsgs []string
 	chromedp.ListenTarget(tabCtx, func(ev any) {
@@ -404,7 +430,7 @@ func (b *Browser) visit(ctx context.Context, taint, targetURL string, src Source
 	var st pageState
 	tasks := b.authTasks(targetURL)
 	tasks = append(tasks, chromedp.ActionFunc(func(c context.Context) error {
-		// 必须在页面任何脚本之前注入, 否则钩子装不上
+		// must be injected before any script of the page, otherwise the hook cannot be installed
 		_, err := page.AddScriptToEvaluateOnNewDocument(buildHook(taint, src)).Do(c)
 		return err
 	}))
@@ -415,16 +441,19 @@ func (b *Browser) visit(ctx context.Context, taint, targetURL string, src Source
 	)
 
 	if err := chromedp.Run(runCtx, tasks); err != nil {
-		// 超时的情况下也可能已经抓到了事件, 按已有结果返回而不是直接丢弃
+		// even on a timeout events may already have been caught, so return the results on hand rather
+		// than discarding them outright
 		if errors.Is(err, context.DeadlineExceeded) {
 			return fromState(st, takeDialogs()), nil
 		}
 		return fromState(st, takeDialogs()), err
 	}
 
-	// 还没观察到执行时, 主动派发一轮交互事件再看一次。
-	// onfocus 和 onmouseover 这类处理器在无头环境里不会自然触发,
-	// 不补这一步, 明明注入成功的 payload 只能停留在 probable。
+	// When no execution has been observed yet, dispatch one round of interaction events on purpose
+	// and look again.
+	// Handlers such as onfocus and onmouseover are never triggered naturally in a headless
+	// environment; without topping up this step, a payload that plainly injected successfully can
+	// only stay at probable.
 	if !hasAnyExec(st.Hits) && len(takeDialogs()) == 0 {
 		var more pageState
 		err := chromedp.Run(runCtx,
@@ -434,7 +463,7 @@ func (b *Browser) visit(ctx context.Context, taint, targetURL string, src Source
 					return err
 				}
 				if exc != nil {
-					return fmt.Errorf("交互脚本执行失败: %s", exc.Text)
+					return fmt.Errorf("interaction script execution failed: %s", exc.Text)
 				}
 				return nil
 			}),
@@ -448,7 +477,7 @@ func (b *Browser) visit(ctx context.Context, taint, targetURL string, src Source
 	return fromState(st, takeDialogs()), nil
 }
 
-// fromState 合并页面内捕获的事件与浏览器级别的对话框记录。
+// fromState merges the events captured inside the page with the browser-level dialog records.
 func fromState(st pageState, dialogs []string) VisitResult {
 	hits := st.Hits
 	for _, m := range dialogs {
@@ -468,10 +497,11 @@ func fromState(st pageState, dialogs []string) VisitResult {
 	}
 }
 
-// interactDelay 是派发交互事件后等待处理器执行的时间。
+// interactDelay is how long to wait after dispatching the interaction events for the handlers to
+// run.
 const interactDelay = 350 * time.Millisecond
 
-// hasAnyExec 判断是否已经观察到任何脚本执行。
+// hasAnyExec decides whether any script execution has been observed.
 func hasAnyExec(hits []Hit) bool {
 	for _, h := range hits {
 		if h.IsExec() {
@@ -481,21 +511,21 @@ func hasAnyExec(hits []Hit) bool {
 	return false
 }
 
-// Visit 加载一个 URL。taint 非空时同时做 DOM 污点追踪。
+// Visit loads one URL. When taint is non-empty it also does DOM taint tracking.
 func (b *Browser) Visit(ctx context.Context, rawURL, taint string) (VisitResult, error) {
 	return b.visit(ctx, taint, rawURL, SourceTaints{}, chromedp.Tasks{chromedp.Navigate(rawURL)})
 }
 
-// VisitWithSources 在访问页面的同时布置非 URL 的输入源。
+// VisitWithSources lays out the non-URL input sources while loading the page.
 //
-// window.name、document.referrer、postMessage、storage、cookie 都是页面可读的
-// 可控数据, 但它们不在 URL 里, 必须在页面脚本跑起来之前先写好,
-// 否则页面读到的是空值, 这几条数据流就永远测不出来。
+// window.name, document.referrer, postMessage, storage and cookie are all controllable data the
+// page can read, but they are not in the URL and must be written before the page scripts run,
+// otherwise the page reads empty values and these data flows can never be found.
 func (b *Browser) VisitWithSources(ctx context.Context, rawURL, taint string, src SourceTaints) (VisitResult, error) {
 	return b.visit(ctx, taint, rawURL, src, chromedp.Tasks{chromedp.Navigate(rawURL)})
 }
 
-// ConfirmURL 加载 URL 并判断令牌是否真的被执行。
+// ConfirmURL loads the URL and decides whether the token really executed.
 func (b *Browser) ConfirmURL(ctx context.Context, rawURL, token string) (bool, error) {
 	res, err := b.Visit(ctx, rawURL, "")
 	if err != nil {
@@ -504,7 +534,7 @@ func (b *Browser) ConfirmURL(ctx context.Context, rawURL, token string) (bool, e
 	return hasExec(res.Hits, token), nil
 }
 
-// ConfirmRequest 在浏览器里重放一个请求, 判断令牌是否真的被执行。
+// ConfirmRequest replays a request in the browser and decides whether the token really executed.
 func (b *Browser) ConfirmRequest(ctx context.Context, r *model.Request, token string) (bool, error) {
 	nav, err := navigationFor(r)
 	if err != nil {
@@ -517,8 +547,9 @@ func (b *Browser) ConfirmRequest(ctx context.Context, r *model.Request, token st
 	return hasExec(res.Hits, token), nil
 }
 
-// hasExec 判断事件里是否包含目标令牌的执行记录。
-// 必须比对令牌, 否则页面自己弹的对话框会被误认成 payload 生效。
+// hasExec decides whether the events contain an execution record for the target token.
+// The token must be compared, otherwise a dialog the page popped itself is mistaken for the payload
+// taking effect.
 func hasExec(hits []Hit, token string) bool {
 	for _, h := range hits {
 		if h.IsExec() && strings.Contains(h.Value, token) {
@@ -528,7 +559,7 @@ func hasExec(hits []Hit, token string) bool {
 	return false
 }
 
-// Sinks 从事件里挑出污点到达的 sink。
+// Sinks picks the sinks the taint reached out of the events.
 func Sinks(hits []Hit) []Hit {
 	var out []Hit
 	for _, h := range hits {
@@ -539,14 +570,14 @@ func Sinks(hits []Hit) []Hit {
 	return out
 }
 
-// ErrNavigationUnsupported 表示该请求无法在浏览器里重放。
-var ErrNavigationUnsupported = errors.New("该请求体类型无法在浏览器中重放")
+// ErrNavigationUnsupported means this request cannot be replayed in the browser.
+var ErrNavigationUnsupported = errors.New("this body kind cannot be replayed in the browser")
 
-// authTasks 把配置里的 Cookie 和请求头同步给浏览器。
+// authTasks synchronises the Cookie and the request headers from the configuration to the browser.
 //
-// 无头浏览器用的是全新的配置目录, 不带任何登录态。
-// 不做这一步, 所有需要登录才能访问的页面都会被重定向到登录页,
-// 验证阶段会全军覆没, 表现为"扫描器什么都确认不了"。
+// The headless browser uses a brand-new profile directory and carries no login state at all.
+// Without this step every page that requires a login to reach is redirected to the login page, the
+// verification stage is wiped out, and it shows up as "the scanner cannot confirm anything".
 func (b *Browser) authTasks(targetURL string) chromedp.Tasks {
 	tasks := chromedp.Tasks{network.Enable()}
 
@@ -577,7 +608,7 @@ func (b *Browser) authTasks(targetURL string) chromedp.Tasks {
 	return tasks
 }
 
-// parseCookiePairs 把 Cookie 头拆成名值对。
+// parseCookiePairs splits a Cookie header into name-value pairs.
 func parseCookiePairs(raw string) [][2]string {
 	var out [][2]string
 	for _, part := range strings.Split(raw, ";") {
@@ -598,7 +629,7 @@ func parseCookiePairs(raw string) [][2]string {
 	return out
 }
 
-// navigationFor 把一个请求翻译成浏览器里的导航动作。
+// navigationFor translates a request into a navigation action in the browser.
 func navigationFor(r *model.Request) (chromedp.Tasks, error) {
 	switch r.BodyKind {
 	case model.BodyNone:
@@ -613,9 +644,10 @@ func navigationFor(r *model.Request) (chromedp.Tasks, error) {
 		return chromedp.Tasks{chromedp.Navigate(target)}, nil
 
 	case model.BodyForm, model.BodyMultipart:
-		// 带请求体的请求不能直接导航。这里先落到同源的根页面, 再用一个
-		// 自动提交的表单把请求发出去。这样 Cookie、Referer 和同源策略
-		// 都与真实浏览行为一致, 响应也会真正渲染成页面。
+		// A request with a body cannot be navigated to directly. Land on the same-origin root page
+		// first, then send the request with a self-submitting form. That way the Cookie, the Referer
+		// and the same-origin policy are all identical to real browsing behaviour, and the response is
+		// really rendered as a page.
 		origin, err := originOf(r.URL)
 		if err != nil {
 			return nil, err
@@ -632,34 +664,35 @@ func navigationFor(r *model.Request) (chromedp.Tasks, error) {
 					return err
 				}
 				if exc != nil {
-					return fmt.Errorf("表单提交脚本执行失败: %s", exc.Text)
+					return fmt.Errorf("form submission script execution failed: %s", exc.Text)
 				}
 				return nil
 			}),
-			// 等待提交引发的导航完成
+			// wait for the navigation triggered by the submission to finish
 			chromedp.Sleep(500 * time.Millisecond),
 		}, nil
 	}
 
-	// JSON 与裸请求体没有对应的浏览器导航方式。
-	// 这类接口的响应通常也不是 text/html, 反射本身难以构成可利用的 XSS,
-	// 保持诚实: 不做确认, 结果停留在 probable。
+	// JSON and raw request bodies have no corresponding browser navigation.
+	// The response of such an endpoint is usually not text/html either, so a reflection on its own
+	// hardly amounts to exploitable XSS; stay honest: no confirmation is done and the result stays at
+	// probable.
 	return nil, ErrNavigationUnsupported
 }
 
-// originOf 返回 URL 的同源根地址。
+// originOf returns the URL's same-origin root address.
 func originOf(raw string) (string, error) {
 	u, err := url.Parse(raw)
 	if err != nil {
 		return "", err
 	}
 	if u.Scheme == "" || u.Host == "" {
-		return "", fmt.Errorf("URL 缺少协议或主机: %s", raw)
+		return "", fmt.Errorf("the URL has no scheme or host: %s", raw)
 	}
 	return u.Scheme + "://" + u.Host + "/", nil
 }
 
-// autoSubmitFormJS 生成一段构造并自动提交表单的脚本。
+// autoSubmitFormJS generates a script that builds a form and submits it automatically.
 func autoSubmitFormJS(r *model.Request) (string, error) {
 	params, err := json.Marshal(r.Params)
 	if err != nil {
@@ -693,25 +726,29 @@ func autoSubmitFormJS(r *model.Request) (string, error) {
 	return fmt.Sprintf(tmpl, params, method, action, enc), nil
 }
 
-// tabInitTimeout 是建标签页的超时。
+// tabInitTimeout is the timeout for creating a tab.
 //
-// 没有这个超时会真的卡死: 浏览器偶尔会进入无响应状态, 这时 chromedp.Run
-// 会一直等下去, 而 tabCtx 又是从整轮扫描的 baseCtx 派生的, 没有任何期限。
-// 用户看到的就是进度停在某一行再也不动。
+// Without this timeout it really does hang: the browser occasionally enters an unresponsive state,
+// and chromedp.Run then waits forever, while tabCtx is derived from the whole scan round's baseCtx
+// and has no deadline at all. What the user sees is the progress stopping on one line and never
+// moving again.
 const tabInitTimeout = 25 * time.Second
 
-// newTab 建一个新标签页, 带超时。
+// newTab creates a new tab, with a timeout.
 //
-// 超时用 goroutine 加计时器实现, 而不是把 tabCtx 套一层 WithTimeout。
-// chromedp 会把资源的生命周期绑到"第一次 Run 所用的那个 context"上,
-// 套超时 context 的话, 超时一到标签页就被回收, 后面的操作全部失败。
+// The timeout is implemented with a goroutine plus a timer rather than by wrapping tabCtx in a
+// WithTimeout. chromedp binds a resource's lifetime to "the context used by the first Run", and
+// with a timeout context wrapped around it the tab is reclaimed the moment the timeout fires and
+// every later operation fails.
 func (b *Browser) newTab(ctx context.Context) (context.Context, context.CancelFunc, error) {
 	return b.newTabFor(ctx, "")
 }
 
-// newTabFor 同 newTab; pageURL 是将要访问的地址, 后台访问用它判断同步进独立上下文的 cookie 里哪些对它可见。
+// newTabFor is the same as newTab; pageURL is the address about to be loaded, which a background
+// page load uses to decide which of the cookies synced into the separate context are visible to it.
 func (b *Browser) newTabFor(ctx context.Context, pageURL string) (context.Context, context.CancelFunc, error) {
-	// 从"当前这一代"浏览器开标签页; 用完要归还, 旧一代靠这个知道什么时候可以关。
+	// Open the tab from the "current generation" browser; it must be returned when done, which is
+	// how an old generation knows when it may be closed.
 	g, release, err := b.pool.acquire()
 	if err != nil {
 		return nil, nil, err
@@ -719,18 +756,21 @@ func (b *Browser) newTabFor(ctx context.Context, pageURL string) (context.Contex
 	var tabCtx context.Context
 	var cancelTab context.CancelFunc
 	if isBackground(ctx) {
-		// 后台访问开在独立的浏览器上下文里, 不和抓取渲染共用 cookie / 存储 (见 bgcontext.go)。
+		// A background page load is opened in a separate browser context and shares no cookies /
+		// storage with crawl rendering (see bgcontext.go).
 		id, err := g.backgroundContextID()
 		if err != nil {
 			release()
 			return nil, nil, err
 		}
-		// 把抓取渲染积攒的 cookie 复制进来 (单向增量, 节流), 并把后台上下文里这个地址可见的 cookie 名报给观察者。
-		// 复制出错就让这次访问失败: 调用方 (提前阶段) 不会把这一步记成做完。
+		// Copy in the cookies crawl rendering piled up (one way, incrementally, throttled), and report
+		// to the observer the cookie names visible to this address in the background context.
+		// An error in the copy makes this page load fail: the caller (the early stage) does not record
+		// this step as done.
 		names, err := g.syncCookiesToBackground(ctx, id, pageURL)
 		if err != nil {
 			release()
-			return nil, nil, fmt.Errorf("同步 cookie 到独立上下文失败: %w", err)
+			return nil, nil, fmt.Errorf("syncing the cookies to the separate context failed: %w", err)
 		}
 		NoteBGCookies(ctx, names)
 		tabCtx, cancelTab = chromedp.NewContext(g.baseCtx, chromedp.WithExistingBrowserContext(id))
@@ -746,7 +786,7 @@ func (b *Browser) newTabFor(ctx context.Context, pageURL string) (context.Contex
 		if err != nil {
 			cancelTab()
 			release()
-			return nil, nil, fmt.Errorf("标签页创建失败: %w", err)
+			return nil, nil, fmt.Errorf("tab creation failed: %w", err)
 		}
 		var once sync.Once
 		return tabCtx, func() {
@@ -758,7 +798,7 @@ func (b *Browser) newTabFor(ctx context.Context, pageURL string) (context.Contex
 	case <-time.After(tabInitTimeout):
 		cancelTab()
 		release()
-		return nil, nil, errors.New("标签页创建超时, 浏览器可能已无响应")
+		return nil, nil, errors.New("tab creation timeout, the browser may be unresponsive")
 	case <-ctx.Done():
 		cancelTab()
 		release()

@@ -8,15 +8,15 @@ import (
 	"testing"
 )
 
-// 分包挖掘的卫生用例: 深挖预算按"发出的请求数"扣, 一个必然 404 的假地址
-// 和一个真分包花的是同一个名额。这里锁住的是"别把名额花在假地址上",
-// 同时保证真分包一个都没少。
+// Hygiene cases for chunk mining: the deep-mining budget is charged by "the number of requests sent", so a
+// fake URL that is certain to 404 and a real chunk spend the same slot. What is pinned here is "do not
+// spend slots on fake URLs", while at the same time making sure not a single real chunk is missing.
 
 func readCrawlerTestdata(t *testing.T, name string) string {
 	t.Helper()
 	b, err := os.ReadFile(filepath.Join("testdata", name))
 	if err != nil {
-		t.Fatalf("读不到样本 %s: %v", name, err)
+		t.Fatalf("the sample %s could not be read: %v", name, err)
 	}
 	return string(b)
 }
@@ -34,12 +34,12 @@ func mineChunkSet(t *testing.T, js, script string) map[string]bool {
 	return set
 }
 
-// 真实的 Next.js 运行时 (testdata/next_runtime.js, 取自线上站点)。
+// A real Next.js runtime (testdata/next_runtime.js, taken from a live site).
 //
-// 它把 "static/chunks/2974-xxxx.js" 这类字面量写在 f.u 里, 相对的是 f.p="/_next/"
-// (publicPath), 而不是运行时脚本自己所在的目录。原来按脚本目录解析, 结果是
-// /_next/static/chunks/static/chunks/2974-xxxx.js —— 目录叠了一层, 四个分包全 404,
-// 白白占掉四个深挖名额。
+// It writes literals such as "static/chunks/2974-xxxx.js" into f.u, and they are relative to f.p="/_next/"
+// (publicPath), not to the directory the runtime script itself sits in. Resolving against the script
+// directory, as it used to, gives /_next/static/chunks/static/chunks/2974-xxxx.js -- the directory is
+// stacked one level deeper, all four chunks 404, and four deep-mining slots are taken up for nothing.
 func TestChunkURLsNextRuntimeResolvesAgainstPublicPath(t *testing.T) {
 	js := readCrawlerTestdata(t, "next_runtime.js")
 	got := mineChunkSet(t, js, "https://ex.com/_next/static/chunks/webpack-ce617353cdbb9374.js")
@@ -51,56 +51,60 @@ func TestChunkURLsNextRuntimeResolvesAgainstPublicPath(t *testing.T) {
 		"https://ex.com/_next/static/chunks/5846-2fef0fa7aeca77cb.js",
 	} {
 		if !got[want] {
-			t.Errorf("真分包 %s 没挖出来, 实际 %v", want, got)
+			t.Errorf("the real chunk %s was not mined out, got %v", want, got)
 		}
 	}
 	for u := range got {
 		if strings.Contains(u, "/static/chunks/static/chunks/") {
-			t.Errorf("出现目录叠层的假地址 %s", u)
+			t.Errorf("a fake URL with a stacked directory appeared: %s", u)
 		}
 	}
 	if len(got) != 4 {
-		t.Errorf("这份运行时里只有 4 个完整写出的分包名, 实际 %d 个: %v", len(got), got)
+		t.Errorf("this runtime has only 4 chunk names fully written out, got %d: %v", len(got), got)
 	}
 }
 
-// publicPath 只在"确实是 webpack 运行时"时才采信: 普通脚本里恰好有个 x.p="/" 的赋值,
-// 不能把它当成分包的根。没有 webpack 痕迹就还是按脚本所在目录解析 (原有行为)。
+// publicPath is only believed when it "really is a webpack runtime": an ordinary script that happens to
+// have an x.p="/" assignment must not have it taken as the root of the chunks. With no trace of webpack it
+// is still resolved against the directory the script sits in (the original behaviour).
 func TestChunkURLsIgnoresPublicPathOutsideWebpack(t *testing.T) {
 	js := `var s={};s.p="/other/";load("static/chunks/a-1.js")`
 	got := mineChunkSet(t, js, "https://ex.com/_next/static/chunks/x.js")
 	want := "https://ex.com/_next/static/chunks/static/chunks/a-1.js"
 	if !got[want] || len(got) != 1 {
-		t.Errorf("没有 webpack 痕迹时应保持按脚本目录解析, 期望 %s, 实际 %v", want, got)
+		t.Errorf("with no trace of webpack it should keep resolving against the script directory, want %s, got %v", want, got)
 	}
 }
 
-// publicPath 必须是绝对形态且以 / 结尾。webpack 是把它和文件名直接拼起来的,
-// 缺了结尾斜杠拼出来的是另一个名字; 相对形态则是相对页面而不是相对脚本,
-// 这里没法确定, 宁可退回原有行为。
+// publicPath must be in absolute form and end in /. webpack concatenates it with the file name directly, so
+// without the trailing slash the concatenation produces a different name; a relative form, in turn, is
+// relative to the page and not to the script, which cannot be determined here, so it is better to fall back
+// to the original behaviour.
 func TestChunkURLsRejectsUnusablePublicPath(t *testing.T) {
 	for _, pp := range []string{`"/_next"`, `"_next/"`, `""`, `"static/"`} {
 		js := `/*webpackChunk*/ f.p=` + pp + `;f.u=e=>"static/chunks/"+e+".js";load("static/chunks/a-1.js")`
 		got := mineChunkSet(t, js, "https://ex.com/_next/static/chunks/x.js")
 		want := "https://ex.com/_next/static/chunks/static/chunks/a-1.js"
 		if !got[want] {
-			t.Errorf("publicPath=%s 不可用, 应退回按脚本目录解析, 实际 %v", pp, got)
+			t.Errorf("publicPath=%s is unusable, it should fall back to resolving against the script directory, got %v", pp, got)
 		}
 	}
 }
 
-// publicPath 写成绝对地址时 (CDN 部署), 分包在那个地址下; 是否在授权范围内
-// 由调用方的 InScope 再判断, 这里只负责算对。
+// When publicPath is written as an absolute URL (a CDN deployment) the chunks live under that URL; whether
+// they are within the authorised scope is judged afterwards by the caller's InScope, and the only job here
+// is to compute it correctly.
 func TestChunkURLsAbsolutePublicPath(t *testing.T) {
 	js := `/*webpackChunk*/ f.p="https://cdn.ex.com/app/";f.u=e=>"static/chunks/x-1.js"`
 	got := mineChunkSet(t, js, "https://ex.com/_next/static/chunks/w.js")
 	if !got["https://cdn.ex.com/app/static/chunks/x-1.js"] || len(got) != 1 {
-		t.Errorf("绝对 publicPath 没生效, 实际 %v", got)
+		t.Errorf("the absolute publicPath did not take effect, got %v", got)
 	}
 }
 
-// 以 ./ ../ / 开头的写法本来就不相对 publicPath: ./ 和 ../ 相对的是引用它的脚本
-// (Vite / rollup 的写法), / 是站点根。有 publicPath 也不能改变它们。
+// Forms beginning with ./ ../ / are not relative to publicPath in the first place: ./ and ../ are relative
+// to the script that references them (the Vite / rollup form), and / is the site root. Even with a
+// publicPath they must not be changed.
 func TestChunkURLsPublicPathDoesNotTouchExplicitRelative(t *testing.T) {
 	js := `/*webpackChunk*/ f.p="/_next/";import("./a-1.js");import("../b-2.js");load("/abs/c-3.js")`
 	got := mineChunkSet(t, js, "https://ex.com/_next/static/chunks/w.js")
@@ -110,34 +114,35 @@ func TestChunkURLsPublicPathDoesNotTouchExplicitRelative(t *testing.T) {
 		"https://ex.com/abs/c-3.js",
 	} {
 		if !got[want] {
-			t.Errorf("缺 %s, 实际 %v", want, got)
+			t.Errorf("missing %s, got %v", want, got)
 		}
 	}
 }
 
-// CRA (webpack 4) 的运行时把文件名拼成 "static/js/" + id + "." + hash + ".chunk.js",
-// 其中 ".chunk.js" 单独是个字面量。它不是文件名, 原来会被解析成 /static/js/.chunk.js。
+// The CRA (webpack 4) runtime concatenates the file name as "static/js/" + id + "." + hash + ".chunk.js",
+// in which ".chunk.js" is a literal on its own. It is not a file name, and it used to be resolved into
+// /static/js/.chunk.js.
 func TestChunkURLsRejectsDotFileNames(t *testing.T) {
 	cra := `function s(e){return c.p+"static/js/"+({}[e]||e)+"."+{3:"1a2b3c4d",4:"deadbeef"}[e]+".chunk.js"}`
 	got := mineChunkSet(t, cra, "https://a.com/static/js/main.8f3a1c2d.js")
 	if len(got) != 0 {
-		t.Errorf("CRA 运行时里没有完整的分包名, 却挖出了 %v", got)
+		t.Errorf("the CRA runtime has no complete chunk name, yet %v was mined out", got)
 	}
 
 	for _, js := range []string{
 		`x=".chunk.js"`, `x="a/.js"`, `x="./.js"`, `x="../.hidden.js"`, `x="static/js/.min.js"`,
 	} {
 		if got := mineChunkSet(t, js, "https://a.com/static/js/m.js"); len(got) != 0 {
-			t.Errorf("%s: 文件名以点开头, 不该当分包, 得到 %v", js, got)
+			t.Errorf("%s: the file name begins with a dot, it should not count as a chunk, got %v", js, got)
 		}
 	}
-	// 目录名以点开头是正常的 (.well-known), 只有文件名才算数
+	// a directory name beginning with a dot is normal (.well-known), only the file name counts
 	if got := mineChunkSet(t, `x=".well-known/app.js"`, "https://a.com/m.js"); !got["https://a.com/.well-known/app.js"] {
-		t.Errorf("目录以点开头不该被误杀, 实际 %v", got)
+		t.Errorf("a directory beginning with a dot should not be killed off by mistake, got %v", got)
 	}
 }
 
-// 控制用例: Vite / rollup 的字面量写法不受影响。
+// control case: the Vite / rollup literal form is unaffected.
 func TestChunkURLsViteLiteralsUnchanged(t *testing.T) {
 	got := mineChunkSet(t, `import("./Users-4f5a6b7c.js");import("./Orders-8d9e0a1b.js")`,
 		"https://a.com/assets/index-abc123.js")
@@ -146,28 +151,30 @@ func TestChunkURLsViteLiteralsUnchanged(t *testing.T) {
 		"https://a.com/assets/Orders-8d9e0a1b.js",
 	} {
 		if !got[want] || len(got) != 2 {
-			t.Errorf("缺 %s, 实际 %v", want, got)
+			t.Errorf("missing %s, got %v", want, got)
 		}
 	}
 
-	// 真实 Vite 入口开头的 __vite__mapDeps 表 (取自线上站点): 15 个 .js 分包 (另有 7 个 .css) 一个不能少。
+	// The __vite__mapDeps table at the start of a real Vite entry (taken from a live site): 15 .js chunks (plus 7 .css ones), not one may be missing.
 	deps := mineChunkSet(t, readCrawlerTestdata(t, "vite_mapdeps.js"), "https://ex.com/assets/index-Bx1.js")
 	if len(deps) != 15 {
-		t.Errorf("mapDeps 表里有 15 个 .js 分包, 实际 %d 个: %v", len(deps), deps)
+		t.Errorf("the mapDeps table has 15 .js chunks, got %d: %v", len(deps), deps)
 	}
 	for _, name := range []string{"D9KLKe-a.js", "BwfGgbMa.js", "Cxk9vRgq.js", "_fA6U3tx.js", "Bt-_Z4XB.js"} {
 		if !deps["https://ex.com/assets/"+name] {
-			t.Errorf("mapDeps 里的 %s 丢了: %v", name, deps)
+			t.Errorf("%s from mapDeps was lost: %v", name, deps)
 		}
 	}
 }
 
-// 整份真实的 Vite 主包 (872KB, 跑不到文件就跳过): 原来能挖出 18 个候选, 必须原样保留。
-// 其中 gtm.js / matomo.js 是代码里的字符串常量, 属于既有的宽松行为, 这里不改它。
+// A whole real Vite main bundle (872KB, skipped when the file cannot be reached): 18 candidates could be
+// mined out before, and that must be preserved exactly as it was.
+// Among them gtm.js / matomo.js are string constants in the code, which is existing lenient behaviour and
+// is not changed here.
 func TestChunkURLsRealViteBundleKeepsAllCandidates(t *testing.T) {
 	dir := os.Getenv("RSCAN_REAL_DATA")
 	if dir == "" {
-		t.Skip("没给 RSCAN_REAL_DATA (真实样本目录), 跳过")
+		t.Skip("RSCAN_REAL_DATA (the real sample directory) was not given, skipping")
 	}
 	b, err := os.ReadFile(filepath.Join(dir, "bundle.js"))
 	if err != nil {
@@ -175,51 +182,55 @@ func TestChunkURLsRealViteBundleKeepsAllCandidates(t *testing.T) {
 	}
 	got := mineChunkSet(t, string(b), "https://ex.com/assets/index-abc.js")
 	if len(got) != 18 {
-		t.Errorf("真实主包应挖出 18 个候选, 实际 %d 个: %v", len(got), got)
+		t.Errorf("the real main bundle should mine out 18 candidates, got %d: %v", len(got), got)
 	}
 	for _, name := range []string{"D9KLKe-a.js", "CgEnuWJb.js", "gtm.js", "matomo.js"} {
 		if !got["https://ex.com/assets/"+name] {
-			t.Errorf("候选 %s 丢了", name)
+			t.Errorf("the candidate %s was lost", name)
 		}
 	}
 }
 
-// publicPath 赋值的几种写法都要认 (压缩与未压缩的间距、单双引号),
-// 不是属性赋值的不认, 而且按出现先后。
+// Several forms of publicPath assignment must all be recognised (minified and un-minified spacing, single
+// and double quotes), anything that is not a property assignment is not recognised, and they go in order of
+// appearance.
 func TestPublicPathLiteralsForms(t *testing.T) {
 	js := `a.p="/one/";__webpack_require__.p = "/two/";b.p='/three/';c.p = '/four/';` +
 		`"x".p="/not-ident/";` + `d.p=/regex/;` + `e.p="has space/";` + `f.p="";` + `g.p=x+"/y/";`
 	got := publicPathLiterals(js)
 	want := []string{"/one/", "/two/", "/three/", "/four/"}
 	if strings.Join(got, "|") != strings.Join(want, "|") {
-		t.Errorf("期望 %v, 实际 %v", want, got)
+		t.Errorf("want %v, got %v", want, got)
 	}
 	if got := publicPathLiterals(`.p="/leading/"`); len(got) != 0 {
-		t.Errorf("行首的 .p= 前面没有标识符, 不该认: %v", got)
+		t.Errorf("a .p= at the start of a line has no identifier in front of it and should not be recognised: %v", got)
 	}
 	long := strings.Repeat("a", maxPublicPathLen+1)
 	if got := publicPathLiterals(`x.p="/` + long + `/"`); len(got) != 0 {
-		t.Errorf("超长的不是路径: %v", got)
+		t.Errorf("an over-long one is not a path: %v", got)
 	}
 }
 
-// 候选个数有上界: 一个包里塞满 .p= 赋值也不会无限扫。
+// The number of candidates has an upper bound: even a bundle stuffed full of .p= assignments is not scanned
+// without limit.
 func TestPublicPathLiteralsBounded(t *testing.T) {
 	js := strings.Repeat(`x.p="/a/";`, 100)
 	if got := publicPathLiterals(js); len(got) != maxPublicPathCandidates {
-		t.Errorf("候选应有上界 %d, 实际 %d", maxPublicPathCandidates, len(got))
+		t.Errorf("candidates should have the upper bound %d, got %d", maxPublicPathCandidates, len(got))
 	}
 }
 
-// 第一个可用的 publicPath 生效; 不可用的 (相对形态、缺结尾斜杠) 跳过去看下一个。
-// (标识用 webpackChunk 而不是光一个 webpack 字样: 采信要求 .p= 挨着运行时标识, 见 publicpath_marker_test.go)
+// The first usable publicPath takes effect; an unusable one (relative form, missing trailing slash) is
+// skipped and the next one is looked at.
+// (the marker used is webpackChunk rather than the bare word webpack: being believed requires .p= to sit
+// next to the runtime marker, see publicpath_marker_test.go)
 func TestWebpackPublicPathSkipsUnusableCandidates(t *testing.T) {
 	u, _ := url.Parse("https://ex.com/_next/static/chunks/w.js")
 	got := webpackPublicPath(`/*webpackChunk*/ a.p="_next/";b.p="/x";c.p="/good/";d.p="/later/"`, u)
 	if got == nil || got.String() != "https://ex.com/good/" {
-		t.Errorf("应取第一个可用的 /good/, 实际 %v", got)
+		t.Errorf("the first usable /good/ should be taken, got %v", got)
 	}
 	if webpackPublicPath(`a.p="/good/"`, u) != nil {
-		t.Error("没有 webpack 痕迹不该采信")
+		t.Error("with no trace of webpack it should not be believed")
 	}
 }

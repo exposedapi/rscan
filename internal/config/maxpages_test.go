@@ -2,83 +2,87 @@ package config
 
 import "testing"
 
-// 页数上限不该比请求预算还先卡住。
+// The page cap should not bind before the request budget does.
 //
-// 实测某科研站深度 3: 89 个页面用掉 5491 个请求, 约合每页 62 个,
-// 请求绝大多数花在注入点侦察上。按这个比例, 两万的预算在三百二十页左右见底。
-// 页面稀疏的站点每页只要 25 个请求, 能撑到七百多页。
+// Measured on a research site at depth 3: 89 pages used up 5491 requests, about 62 per page, and
+// the vast majority of the requests go on injection point reconnaissance. At that ratio a budget of
+// twenty thousand runs out at around three hundred and twenty pages.
+// A site with sparse pages needs only 25 requests per page and stretches to seven hundred-odd pages.
 //
-// 所以页数上限必须高于"预算能支撑的最大页数"这个上沿, 否则在稀疏站点上
-// 它会抢先截断, 而使用者调大 --max-requests 却看不到任何变化。
+// So the page cap must sit above the upper edge of "the largest number of pages the budget can
+// support", otherwise on a sparse site it truncates first, and the user who raises --max-requests
+// sees no change at all.
 func TestMaxPagesDoesNotBindBeforeRequestBudget(t *testing.T) {
-	const sparseRequestsPerPage = 25 // 实测下沿: 页面越稀疏, 预算能撑的页数越多
+	const sparseRequestsPerPage = 25 // the measured lower edge: the sparser the pages, the more pages the budget stretches to
 	cfg := Default()
 	reachable := cfg.MaxRequests / sparseRequestsPerPage
 	if cfg.MaxPages < reachable {
-		t.Errorf("页数上限 %d 低于预算能撑到的 %d 页 (预算 %d / 每页 %d 个请求): "+
-			"这会让 --max-requests 调了没用",
+		t.Errorf("the page cap %d is below the %d pages the budget stretches to (budget %d / %d requests per page): "+
+			"this makes raising --max-requests useless",
 			cfg.MaxPages, reachable, cfg.MaxRequests, sparseRequestsPerPage)
 	}
 }
 
-// 但也不能高到没有底。页数上限存在的意义是挡住日历翻页那种无底洞,
-// 取消它等于把这道保险拆了。
+// But it must not be so high that there is no floor either. The reason the page cap exists is to
+// block the bottomless pit of paging through a calendar, and taking it away is the same as tearing
+// out that safeguard.
 func TestMaxPagesStillHasACeiling(t *testing.T) {
 	cfg := Default()
 	if cfg.MaxPages <= 0 {
-		t.Fatalf("页数上限成了 %d, 等于没有上限", cfg.MaxPages)
+		t.Fatalf("the page cap became %d, the same as having no cap at all", cfg.MaxPages)
 	}
 	if cfg.MaxPages > 100000 {
-		t.Errorf("页数上限 %d 大到失去了防失控的意义", cfg.MaxPages)
+		t.Errorf("the page cap %d is so large that it loses its point as a runaway guard", cfg.MaxPages)
 	}
 }
 
-// 只该放宽, 不该收紧。这条是防负优化的底线:
-// 哪天有人调参把它调回 500 以下, 当初要解决的问题就又回来了。
+// It should only be relaxed, never tightened. This one is the line against a negative optimisation:
+// the day someone tunes it back below 500, the problem it set out to solve is back again.
 func TestMaxPagesNeverTighterThanBefore(t *testing.T) {
 	const previousDefault = 500
 	if Default().MaxPages < previousDefault {
-		t.Errorf("页数上限 %d 低于改动前的 %d —— 这是负优化",
+		t.Errorf("the page cap %d is below the %d from before the change -- this is a negative optimisation",
 			Default().MaxPages, previousDefault)
 	}
 }
 
-// 常量和实际默认值必须一致, 免得改了一处忘了另一处。
+// The constant and the actual default value must be identical, so that changing one place does not leave the other forgotten.
 func TestDefaultUsesTheNamedConstant(t *testing.T) {
 	if Default().MaxPages != DefaultMaxPages {
-		t.Errorf("Default().MaxPages = %d, 常量是 %d, 两处不一致",
+		t.Errorf("Default().MaxPages = %d, the constant is %d, the two places disagree",
 			Default().MaxPages, DefaultMaxPages)
 	}
 }
 
-// 请求预算只该放宽, 不该收紧。防负优化的底线。
+// The request budget should only be relaxed, never tightened. The line against a negative optimisation.
 func TestRequestBudgetNeverTighterThanBefore(t *testing.T) {
 	const previousDefault = 20000
 	if Default().MaxRequests < previousDefault {
-		t.Errorf("请求预算 %d 低于改动前的 %d —— 这是负优化",
+		t.Errorf("the request budget %d is below the %d from before the change -- this is a negative optimisation",
 			Default().MaxRequests, previousDefault)
 	}
 	if Default().MaxRequests != DefaultMaxRequests {
-		t.Errorf("Default().MaxRequests = %d, 常量是 %d, 两处不一致",
+		t.Errorf("Default().MaxRequests = %d, the constant is %d, the two places disagree",
 			Default().MaxRequests, DefaultMaxRequests)
 	}
 }
 
-// 预算要够跑完实测里最大的那次扫描。
+// The budget must be enough to run the largest measured scan to the end.
 //
-// 实测 example.com: 1502 个页面 + 20584 个注入点的逐参数侦察 +
-// 8522 个页面的 DOM 检测。两万的预算在侦察跑完就见底, DOM 那一轮
-// 一个请求都没发出去 —— 报告里的 DOM 结论是空的, 而不是"没问题"。
+// Measured on example.com: 1502 pages + per-parameter reconnaissance of 20584 injection points +
+// DOM detection of 8522 pages. A budget of twenty thousand ran out as soon as the reconnaissance
+// had finished, and the DOM round did not send a single request -- the DOM conclusion in the report
+// was empty, not "no problem".
 func TestBudgetCoversMeasuredLargestScan(t *testing.T) {
 	const (
-		measuredPages  = 1502  // 抓取
-		measuredPoints = 20584 // 逐参数侦察
-		measuredDOM    = 8522  // DOM 检测
+		measuredPages  = 1502  // crawl
+		measuredPoints = 20584 // per-parameter reconnaissance
+		measuredDOM    = 8522  // DOM detection
 	)
 	need := measuredPages + measuredPoints + measuredDOM
 	if Default().MaxRequests < need {
-		t.Errorf("预算 %d 不足以跑完实测最大的一次扫描 (需要约 %d: "+
-			"抓取 %d + 侦察 %d + DOM %d)",
+		t.Errorf("the budget %d is not enough to run the largest measured scan to the end (about %d needed: "+
+			"crawl %d + reconnaissance %d + DOM %d)",
 			Default().MaxRequests, need, measuredPages, measuredPoints, measuredDOM)
 	}
 }

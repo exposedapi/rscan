@@ -13,7 +13,16 @@ XSS 扫描器，覆盖反射型、存储型和 DOM 型三类漏洞。
 > payloads; actually sending them is left to you, because bypasses are
 > context-specific and a human beats brute-forcing variants. Pass `--confirm` to
 > have it send payloads and confirm execution in a headless browser — meant for
-> environments you own. The rest of this document is in Chinese.
+> environments you own.
+>
+> It also covers the half that decides a scanner's ceiling — finding the inputs:
+> subdomains from certificate transparency and passive DNS, endpoints and
+> real parameter names from web archives (Wayback, Common Crawl, OTX, URLScan)
+> without touching the target, runtime network capture in a headless browser,
+> and endpoints mined out of bundled JavaScript. `rscan serve` opens a local
+> web UI for running scans and reading results.
+>
+> The rest of this document is in Chinese.
 
 ---
 
@@ -91,6 +100,49 @@ jQuery: html append prepend before after replaceWith wrap parseHTML globalEval
 **跨框架执行也能抓到。** 载荷在 `srcdoc` 或动态 iframe 里执行时，调用的是那个框架自己的
 `alert`，父页面的钩子看不到。解决办法有两条：钩子记录事件时同时往顶层窗口写一份，
 再加上监听浏览器级别的原生对话框事件兜底。
+
+---
+
+## 资产收集：从一个域名到注入点
+
+一个扫描器能报出多少漏洞，上限不在判定逻辑，而在**它到底看见了多少入口**。
+参数没被发现，后面再准的上下文分析也无处可用。所以只给一个裸域名时，
+真正的工作量在前半程：
+
+```
+一个域名 / 通配符
+   │
+   ├─ ① 子域发现     证书透明度、被动 DNS（crt.sh、CertSpotter、HackerTarget）
+   │
+   ├─ ② 主机筛选     存活探测 · 内网地址过滤 · 按响应指纹归并重复站点
+   │
+   ├─ ③ 地址收集     历史归档：Wayback、Common Crawl、OTX、URLScan（不碰目标）
+   │                 页面渲染 · 运行期网络抓取 · 打包脚本里的端点与参数
+   │                 robots / sitemap · 表单与链接 · 技术指纹的已知入口
+   │
+   ├─ ④ 端点归并     按签名去重，按"带参数优先"排序分配预算
+   │
+   └─ ⑤ 注入点       同一路径上的同一参数只测一次
+```
+
+每一步都在做减法，不是因为"少即是好"，而是预算有限：几万条归档地址直接扔进队列，
+请求会被同一批参数的重复组合吃光。实测一个真实域名，93 个子域筛到 24 个值得扫的主机
+只花了 16 秒；另一个站点的归档地址按端点签名归并后，5199 个"注入点"里九成以上
+是重复。
+
+两条路子值得单独一提，因为它们拿到的东西别处拿不到：
+
+**历史归档全程不向目标发请求**，目标侧完全无感，却能查到已经下线、服务端其实还能
+访问的老接口，以及每条地址真实用过的参数名 —— 参数名恰恰是主动爬虫最难拿全的东西。
+
+**运行期网络抓取**是最可靠的一类发现：页面自己会把真实接口连同真实参数原样发出去，
+监听记录即可，不存在猜错的问题。
+
+这一整段只读公开记录和应用自己暴露的东西，不猜、不爆破目录。需要对已知端点批量
+试探候选参数名时，用 `--param-fuzz` 显式开启 —— 它请求量大也容易触发防护，默认关闭。
+
+下面两节是这条链路的展开：[通配符扫描](#通配符扫描)讲 ①②，
+[侦察能力](#侦察能力)讲 ③④，连同每处取舍是怎么踩出来的。
 
 ---
 
@@ -314,6 +366,50 @@ go build -o rscan-testapp ./cmd/rscan-testapp && ./rscan-testapp -addr 127.0.0.1
 ```bash
 ./rscan https://app.example.com/ --cookie "session=abc123" -H "X-Tenant-Id: 88"
 ```
+
+---
+
+## Web 界面
+
+命令行之外还有一个本地图形界面，适合盯着扫描跑，或者回头翻历史：
+
+![rscan 的本地 Web 界面：实时统计、逐行进度、发现一条列一条](docs/ui.png)
+
+```bash
+./rscan serve
+```
+
+它会打印一个带凭据的地址，并自动用默认浏览器打开：
+
+```
+rscan 界面已启动
+
+  http://127.0.0.1:7317/?token=ccc48ecde71da9487dc4425f739894e1
+
+数据目录: /home/you/.config/rscan
+内存上限: 8 GiB (--mem-limit 可调)
+按 Ctrl+C 结束。
+```
+
+三个页面：
+
+| 页面 | 内容 |
+| --- | --- |
+| 新建扫描 | 目标、七个开关、高级参数；默认值与命令行是同一份 |
+| 进行中 | 实时统计、逐行进度、发现一条弹一条，可随时停止 |
+| 历史 | 全部扫描记录，存在本机，可展开看每条发现的完整证据 |
+
+界面跟随系统深浅色，中英双语。扫描始终在这台机器上跑，请求从你自己的 IP 发出 ——
+赏金项目常要求登记扫描来源 IP，托管式扫描做不到这一点。
+
+**地址里那串 `token=` 必须带上。** 它不是授权码，是一道防跨站的本机凭据：
+服务只监听回环地址，但本机浏览器里任何一个页面都能往回环发请求 —— 没有这道凭据，
+你随手打开的某个网站就能在后台驱动这台扫描器去扫它指定的目标，用的还是你自己的 IP。
+手敲 `127.0.0.1:7317` 进去只会看到一个说明页，因为页面骨架是静态文件、不走凭据，
+而所有接口都要。凭据每次启动都会换新。
+
+要在别的机器上用，自己套一层 SSH 隧道，不要把端口直接敞开：扫描器能对任意目标
+发请求，暴露出去等于开了个代理。
 
 ---
 
@@ -656,8 +752,6 @@ depth 设 2 和设 3 抓到的页数一样多，因为两次都是先撞上页�
 ```
 cmd/rscan/            命令行入口
 cmd/rscan-testapp/    内置靶场服务
-cmd/r1scan/           二开版入口, 见 r1scan/README.md
-cmd/r1scan-fixture/   二开版靶场
 internal/
   config/    扫描配置、作用域闸门、浏览器请求头指纹
   model/     各层之间流转的公共数据结构
@@ -672,7 +766,7 @@ internal/
   verify/    无头浏览器: 渲染取链、运行期网络抓取、执行确认、DOM 污点追踪
   scanner/   侦察与验证两种模式的编排
   report/    JSON / HTML / 终端报告
-  web/        本地 Web 界面 (rscan serve) 的服务端与前端
+  web/       本地 Web 界面 (rscan serve) 的服务端与前端
   testapp/   内置靶场，含已知漏洞与防护正确的端点
 ```
 

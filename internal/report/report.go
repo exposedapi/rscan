@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"time"
@@ -15,11 +16,34 @@ import (
 	"github.com/r1s1226/rscan/internal/model"
 )
 
-// Version 是工具版本号, 发布时由构建脚本注入 (-ldflags -X)。
+// Version 是工具版本号。
 //
-// 默认值带 -dev 后缀而不是某个具体版本号: 自己 go build 出来的二进制
-// 就该明说自己不是发布版, 否则排查问题时拿到的版本号是假的。
+// 三条来源, 按优先级:
+//
+//  1. 发布流水线用 -ldflags -X 注入的版本号;
+//  2. 构建信息 (见 init): go install module@version 装的会拿到那个版本号;
+//     在 git 工作树里 go build 的, Go 自己会按最近的 tag 推一个出来,
+//     有未提交改动时还会缀上 +dirty;
+//  3. 两样都没有 (比如从 tar 包解开的源码, 没有 VCS 信息) 就是 0.0.0-dev。
+//
+// 第 2 条是必要的而不是锦上添花: go install 不经过发布流水线, 拿不到
+// -ldflags 注入的值。没有它, 照着 README 装的人跑 rscan version 会看到
+// 0.0.0-dev, 而他装的明明是 v1.0.0。
 var Version = "0.0.0-dev"
+
+func init() {
+	if Version != "0.0.0-dev" {
+		return // 已经注入过, 不覆盖
+	}
+	bi, ok := debug.ReadBuildInfo()
+	if !ok {
+		return
+	}
+	// 没有 VCS 信息时 Go 给的是 "(devel)", 那种情况保持 0.0.0-dev。
+	if v := bi.Main.Version; v != "" && v != "(devel)" {
+		Version = strings.TrimPrefix(v, "v")
+	}
+}
 
 // Summary 是一次扫描的汇总数据。
 type Summary struct {

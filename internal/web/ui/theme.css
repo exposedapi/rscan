@@ -1,0 +1,404 @@
+/* rscan 界面样式
+ *
+ * 取向: 墨与纸。底是偏暖的纸白, 字是近黑的墨色, 界面本身不带颜色 ——
+ * 颜色只留给有含义的地方: 严重度和运行状态。
+ *
+ * 这不是风格偏好, 是可读性。一屏几十条发现时, 红橙黄如果是整个界面里
+ * 唯一的彩色, 眼睛会自己找过去; 可要是导航、按钮、链接也各带一种蓝,
+ * 严重度就被稀释成了装饰, 得逐行去读才知道哪条要紧。
+ *
+ * 层级靠"纸面 + 一道极淡的描边 + 一层偏暖的柔影"拉开, 不靠粗边框和强对比,
+ * 后者在浅底上显得廉价。深色模式跟随系统, 只换同一套变量的取值 ——
+ * 下面所有组件规则一行都不用改。
+ */
+:root{
+  color-scheme:light dark;
+
+  /* 纸: 从页面底色到最深的正文。带一点暖, 纯灰在大面积上会发青。 */
+  --bg:#f7f6f2;
+  --surface:#ffffff;
+  --surface-2:#faf9f5;
+  --surface-3:#f0eee7;
+  --line:#e8e5dc;
+  --line-2:#d9d5c9;
+
+  /* 墨 */
+  --fg:#1a1a17;
+  --fg-2:#57544b;
+  --fg-3:#8b877a;
+
+  /* 主色就是墨色本身。按钮用实心黑, 选中态用墨字配暖底。 */
+  --brand:#1a1a17;
+  --brand-600:#000000;
+  --brand-50:#f0eee7;
+  --brand-100:#dfdbcd;
+  --on-brand:#fbfaf7;   /* 实心墨色上的字 */
+  --on-fg:#fbfaf7;      /* 提示条上的字 */
+
+  /* 严重度: 浅底上用深文字 + 浅色底片, 直接上荧光色会刺眼。
+     色相往暖里挪了一点, 跟纸白底是一套的。 */
+  --crit:#b01942;  --crit-bg:#fdf2f4;  --crit-line:#f4cfd8;
+  --high:#b4480f;  --high-bg:#fdf4ec;  --high-line:#f3d7bc;
+  --med:#92670a;   --med-bg:#fdf8e9;   --med-line:#eee0ae;
+  --low:#1f5fa8;   --low-bg:#eff5fb;   --low-line:#cadeef;
+  --ok:#17695a;    --ok-bg:#eef7f3;    --ok-line:#bfe0d4;
+
+  --mono:ui-monospace,"SF Mono",Menlo,Consolas,"Liberation Mono",monospace;
+  --sans:-apple-system,BlinkMacSystemFont,"Segoe UI Variable Text","Segoe UI",
+         "PingFang SC","Hiragino Sans GB","Microsoft YaHei",system-ui,sans-serif;
+
+  --r:14px; --r-sm:9px; --r-xs:6px;
+  /* 阴影两层: 一道贴边定形, 一层散开给纵深。
+     全部带暖色调 —— 纯黑阴影落在暖纸上会灰得发脏。 */
+  --sh:0 1px 1.5px rgba(40,34,20,.04), 0 1px 3px rgba(40,34,20,.03);
+  --sh-md:0 1px 2px rgba(40,34,20,.05), 0 8px 22px -8px rgba(40,34,20,.13);
+  --sh-lg:0 2px 6px rgba(40,34,20,.06), 0 24px 48px -16px rgba(40,34,20,.22);
+  --ring:0 0 0 3px rgba(26,26,23,.13);
+  --grain:.035;
+}
+
+@media (prefers-color-scheme:dark){
+  :root{
+    --bg:#121211;
+    --surface:#1a1a18;
+    --surface-2:#201f1d;
+    --surface-3:#2a2926;
+    --line:#2d2c28;
+    --line-2:#3e3c36;
+
+    --fg:#f3f1eb;
+    --fg-2:#b4b0a5;
+    --fg-3:#827e72;
+
+    --brand:#f3f1eb;
+    --brand-600:#ffffff;
+    --brand-50:#262521;
+    --brand-100:#34332e;
+    --on-brand:#151513;
+    --on-fg:#151513;
+
+    --crit:#f4879f;  --crit-bg:#2b1a1f;  --crit-line:#4a2630;
+    --high:#f0a265;  --high-bg:#2a1e14;  --high-line:#4a3220;
+    --med:#e3c268;   --med-bg:#272015;   --med-line:#453921;
+    --low:#8ab9e8;   --low-bg:#17212b;   --low-line:#27384a;
+    --ok:#73cfb4;    --ok-bg:#15241f;    --ok-line:#244037;
+
+    --sh:0 1px 1.5px rgba(0,0,0,.4), 0 1px 3px rgba(0,0,0,.3);
+    --sh-md:0 1px 2px rgba(0,0,0,.4), 0 8px 22px -8px rgba(0,0,0,.6);
+    --sh-lg:0 2px 6px rgba(0,0,0,.5), 0 24px 48px -16px rgba(0,0,0,.75);
+    --ring:0 0 0 3px rgba(243,241,235,.16);
+    --grain:.02;
+  }
+}
+
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%}
+body{background:var(--bg);color:var(--fg);font:14px/1.6 var(--sans);
+  -webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility;overflow:hidden}
+
+/* 一层几乎看不见的颗粒。单独说一句是因为它容易被当成多余:
+   大面积纯色在高分屏上会显得像没渲染完的占位块, 加一点点噪点之后
+   底色才有"纸"的实感。固定在视口上不跟着滚, 也不吃指针事件。 */
+body:before{content:"";position:fixed;inset:0;z-index:0;pointer-events:none;
+  opacity:var(--grain);
+  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='3'/%3E%3C/filter%3E%3Crect width='140' height='140' filter='url(%23n)'/%3E%3C/svg%3E")}
+
+button,input,select,textarea{font:inherit;color:inherit}
+a{color:var(--fg);text-decoration:underline;text-decoration-color:var(--line-2);
+  text-underline-offset:3px;text-decoration-thickness:1px;transition:text-decoration-color .14s}
+a:hover{color:var(--fg);text-decoration-color:currentColor}
+::selection{background:var(--brand-100);color:var(--fg)}
+::-webkit-scrollbar{width:11px;height:11px}
+::-webkit-scrollbar-thumb{background:var(--line-2);border-radius:6px;border:3px solid transparent;background-clip:padding-box}
+::-webkit-scrollbar-thumb:hover{background:var(--fg-3);background-clip:padding-box}
+::-webkit-scrollbar-track{background:transparent}
+
+/* ---------- 骨架 ---------- */
+#app{position:relative;z-index:1;display:grid;grid-template-columns:236px 1fr;height:100vh}
+aside{background:var(--surface);border-right:1px solid var(--line);
+  display:flex;flex-direction:column;padding:22px 14px}
+.brand{display:flex;align-items:center;gap:10px;padding:2px 8px 24px;
+  font-weight:600;letter-spacing:-.4px;font-size:16px}
+/* 标记用遮罩贴, 不用 <img>: 这样它跟着 currentColor 走,
+   深色模式下自己翻成浅色, 不需要准备第二份文件。 */
+.brand .mark{width:26px;height:26px;flex:none;background:currentColor;
+  -webkit-mask:url(logo.svg) center/contain no-repeat;
+  mask:url(logo.svg) center/contain no-repeat}
+.brand .wm{letter-spacing:-.5px}
+.brand small{color:var(--fg-3);font-weight:450;font-size:10.5px;font-family:var(--mono);
+  letter-spacing:0;align-self:flex-start;margin-top:3px}
+nav{display:flex;flex-direction:column;gap:1px}
+/* 选中项左边那道墨色短条是位置指示, 比整块染底安静。 */
+nav button{position:relative;display:flex;align-items:center;gap:10px;padding:9px 11px;border:0;
+  border-radius:var(--r-sm);background:transparent;color:var(--fg-2);cursor:pointer;
+  text-align:left;font-weight:500;transition:background .14s,color .14s}
+nav button:before{content:"";position:absolute;left:0;top:50%;width:2px;height:0;
+  background:var(--fg);border-radius:0 2px 2px 0;transform:translateY(-50%);
+  transition:height .18s cubic-bezier(.2,.8,.2,1)}
+nav button:hover{background:var(--surface-3);color:var(--fg)}
+nav button.on{background:var(--brand-50);color:var(--fg);font-weight:560}
+nav button.on:before{height:16px}
+nav button svg{width:17px;height:17px;flex:none;opacity:.75}
+nav button.on svg{opacity:1}
+.spacer{flex:1}
+/* 语言切换: 两个小按钮, 不抢视线 */
+.langsw{display:flex;gap:2px;padding:3px;margin-bottom:4px;
+  background:var(--surface-3);border-radius:var(--r-sm)}
+.langsw button{flex:1;border:0;background:transparent;color:var(--fg-3);
+  padding:5px 0;border-radius:var(--r-xs);font-size:12px;font-weight:520;
+  cursor:pointer;transition:all .14s}
+.langsw button:hover{color:var(--fg-2)}
+.langsw button.on{background:var(--surface);color:var(--fg);box-shadow:var(--sh)}
+
+main{overflow:auto;padding:34px 38px 56px;animation:rise .24s cubic-bezier(.2,.8,.2,1)}
+@keyframes rise{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:none}}
+main>*{max-width:1120px}
+.head{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;margin-bottom:24px}
+h1{font-size:22px;font-weight:620;letter-spacing:-.6px;line-height:1.28}
+.sub{color:var(--fg-3);font-size:13px;margin-top:5px}
+.muted{color:var(--fg-3);font-size:12.5px}
+.hr{height:1px;background:var(--line);margin:22px 0}
+
+/* ---------- 控件 ---------- */
+.card{background:var(--surface);border:1px solid var(--line);border-radius:var(--r);
+  padding:24px;box-shadow:var(--sh)}
+label{display:block;font-size:12px;color:var(--fg-2);margin-bottom:7px;font-weight:540}
+input[type=text],input[type=number],textarea,select{
+  width:100%;background:var(--surface);border:1px solid var(--line-2);border-radius:var(--r-sm);
+  padding:9px 12px;outline:0;color:var(--fg);
+  transition:border-color .14s,box-shadow .14s}
+input:hover,textarea:hover{border-color:var(--fg-3)}
+input:focus,textarea:focus,select:focus{border-color:var(--fg);box-shadow:var(--ring)}
+input::placeholder{color:var(--fg-3);opacity:.7}
+.target-row{display:flex;gap:10px}
+.target-row input{flex:1;font-family:var(--mono);font-size:14px;padding:14px 16px}
+
+/* 主按钮是实心墨色。整个界面只有它这一块是满的, 所以不用再加颜色去强调。 */
+.btn{background:var(--brand);border:1px solid var(--brand);border-radius:var(--r-sm);
+  padding:14px 26px;font-weight:560;cursor:pointer;color:var(--on-brand);white-space:nowrap;
+  letter-spacing:.1px;
+  box-shadow:0 1px 2px rgba(40,34,20,.12),inset 0 1px 0 rgba(255,255,255,.1);
+  transition:background .14s,box-shadow .14s,transform .08s,opacity .14s}
+.btn:hover{background:var(--brand-600);box-shadow:var(--sh-md)}
+.btn:active{transform:translateY(1px)}
+.btn:disabled{opacity:.4;cursor:not-allowed;box-shadow:none;transform:none}
+.btn.ghost{background:var(--surface);border-color:var(--line-2);color:var(--fg-2);
+  padding:9px 15px;font-weight:520;box-shadow:var(--sh)}
+.btn.ghost:hover{background:var(--surface-3);border-color:var(--fg-3);color:var(--fg);box-shadow:var(--sh)}
+.btn.danger{background:var(--surface);border-color:var(--crit-line);color:var(--crit);
+  padding:9px 15px;font-weight:520;box-shadow:none}
+.btn.danger:hover{background:var(--crit-bg)}
+
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(152px,1fr));gap:14px;margin-top:18px}
+.checks{display:flex;flex-wrap:wrap;gap:8px;margin-top:22px}
+.chk{display:flex;align-items:center;gap:8px;padding:7px 14px;border:1px solid var(--line-2);
+  border-radius:99px;cursor:pointer;font-size:12.5px;color:var(--fg-2);
+  background:var(--surface);user-select:none;transition:all .14s}
+.chk:hover{border-color:var(--fg-3);background:var(--surface-2)}
+.chk input{accent-color:var(--fg);margin:0;width:13px;height:13px}
+.chk.on{border-color:var(--fg);background:var(--brand-50);color:var(--fg);font-weight:540}
+details.adv{margin-top:20px;border-top:1px solid var(--line);padding-top:16px}
+details.adv summary{cursor:pointer;color:var(--fg-3);font-size:12.5px;list-style:none;
+  user-select:none;font-weight:520;transition:color .14s}
+details.adv summary:hover{color:var(--fg-2)}
+details.adv summary::-webkit-details-marker{display:none}
+details.adv summary:before{content:"▸ ";transition:.2s}
+details.adv[open] summary:before{content:"▾ "}
+/* 标题区左侧塞了参数标签之后会变宽, 不让它把右边的状态标签挤成三行 */
+.head>div:first-child{min-width:0}
+.pill{white-space:nowrap}
+/* 高级参数六个字段: 固定三列, 窄屏两列 —— auto-fit 会排成 5+1 落单 */
+details.adv .grid{grid-template-columns:repeat(3,minmax(0,1fr))}
+@media (max-width:900px){details.adv .grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.advbar{display:flex;justify-content:space-between;align-items:baseline;gap:16px;margin-top:10px}
+.advbar a{font-size:12px;white-space:nowrap}
+.hint{color:var(--fg-3);font-size:11.5px;margin-top:5px}
+/* 改过默认值的参数描一道琥珀色边, 一眼看出哪些不是默认 */
+input[type=number].mod{border-color:var(--med);background:var(--med-bg)}
+
+/* ---------- 这次扫描用的参数 ---------- */
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+.chip{font-size:11.5px;color:var(--fg-2);background:var(--surface-3);border:1px solid var(--line);
+  border-radius:99px;padding:2px 10px;white-space:nowrap}
+.chip i{font-style:normal;color:var(--fg-3);margin-right:6px}
+
+/* ---------- 覆盖面提示 ---------- */
+.cover{background:var(--med-bg);border:1px solid var(--med-line);border-left:3px solid var(--med);
+  border-radius:var(--r-sm);padding:15px 17px;margin-bottom:18px;font-size:13px;color:var(--fg)}
+.cover .ct{font-weight:620;color:var(--med);font-size:13.5px}
+.cover .cs{color:var(--fg-2);font-size:12.5px;margin-top:4px}
+.cover ul{margin:10px 0 0 18px;display:grid;gap:6px}
+.cover li{line-height:1.6}
+.cover .sug{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;margin-top:14px;
+  padding-top:12px;border-top:1px solid var(--med-line)}
+.cover .sug .btn{padding:8px 16px;font-size:13px}
+
+/* ---------- 抓取账目 (没有上限撞顶时也显示) ---------- */
+.diagbox{margin-bottom:18px;display:grid;gap:10px}
+.diagbox .dg-warn{background:var(--high-bg);border:1px solid var(--high-line);border-left:3px solid var(--high);
+  border-radius:var(--r-sm);padding:13px 17px;font-size:13px;line-height:1.6;overflow-wrap:anywhere}
+.diagbox .dg-warn b{display:block;color:var(--high);font-size:13.5px;margin-bottom:3px}
+details.dg{background:var(--surface-2);border:1px solid var(--line);border-radius:var(--r-sm);
+  padding:9px 14px;font-size:12.5px;color:var(--fg-2)}
+details.dg summary{cursor:pointer;color:var(--fg-2);font-weight:560;list-style:none}
+details.dg summary::-webkit-details-marker{display:none}
+details.dg summary:before{content:"▸ ";color:var(--fg-3)}
+details.dg[open] summary:before{content:"▾ "}
+details.dg ul{margin:9px 0 2px 18px;display:grid;gap:6px}
+details.dg li{line-height:1.6;overflow-wrap:anywhere}
+
+/* ---------- 统计 ---------- */
+/* 统计卡片固定六个, 所以列数写死。用 auto-fit 会在某些宽度下排成 5+1,
+   末尾孤零零掉一个下来, 看着像没收拾干净。 */
+.stats{display:grid;grid-template-columns:repeat(6,1fr);gap:12px;margin-bottom:24px}
+@media (max-width:1180px){.stats{grid-template-columns:repeat(3,1fr)}}
+.stat{background:var(--surface);border:1px solid var(--line);border-radius:var(--r);
+  padding:15px 17px;box-shadow:var(--sh)}
+.stat .k{font-size:11px;color:var(--fg-3);margin-bottom:6px;font-weight:540;
+  letter-spacing:.3px;text-transform:uppercase}
+/* 等宽数字: 数字在跑的时候位宽不变, 否则整块会跟着跳。 */
+.stat .v{font-size:25px;font-weight:620;font-family:var(--mono);letter-spacing:-1.2px;
+  line-height:1.15;font-variant-numeric:tabular-nums;font-feature-settings:"tnum"}
+.stat.crit .v{color:var(--crit)} .stat.high .v{color:var(--high)} .stat.med .v{color:var(--med)}
+
+.pill{display:inline-flex;align-items:center;gap:6px;padding:4px 11px;border-radius:99px;
+  font-size:11.5px;font-weight:600;border:1px solid transparent}
+.pill.running{background:var(--low-bg);color:var(--low);border-color:var(--low-line)}
+.pill.done{background:var(--ok-bg);color:var(--ok);border-color:var(--ok-line)}
+.pill.stopped,.pill.failed{background:var(--crit-bg);color:var(--crit);border-color:var(--crit-line)}
+.pill .dot{width:6px;height:6px;border-radius:50%;background:currentColor}
+.pill.running .dot{animation:pulse 1.5s ease-in-out infinite}
+@keyframes pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.35;transform:scale(.8)}}
+
+/* ---------- 实时控制台 ---------- */
+/* 控制台高度跟着视口走。写死 248px 的话, 大屏上上半截挤成一条缝、
+   下半截空着一大片 —— 这正是"下面面积过大"的来源。 */
+.console{background:var(--surface-2);border:1px solid var(--line);border-radius:var(--r);
+  height:clamp(200px,46vh,560px);overflow:auto;padding:10px 4px;box-shadow:var(--sh);
+  font-family:var(--mono);font-size:12px;line-height:1.7}
+.console.settled{height:auto}
+/* 控制台的行同理: 六百行里只有二三十行在视口内。
+   悬停高亮去掉了 —— 它让浏览器必须对每一行做命中测试, 而这些行是只读的日志,
+   高亮也没什么用。 */
+.console .ln{display:flex;gap:10px;white-space:pre;color:var(--fg-2);padding:1px 14px;
+  content-visibility:auto;contain-intrinsic-size:auto 20px}
+.console .ln.log{color:var(--fg);font-weight:520}
+/* 引擎的上限提醒 (提示/警告/注意) 在满屏进度里要一眼能看到 */
+.console .ln.warn{background:var(--med-bg);color:var(--med);font-weight:600}
+.console .ln.warn .u{color:var(--med)}
+.console .tag{color:var(--fg-3);flex:none;width:44px;text-align:right;opacity:.75}
+.console .u{color:var(--fg-2);overflow:hidden;text-overflow:ellipsis}
+.console .r{color:var(--fg-3);margin-left:auto;flex:none;padding-left:16px}
+.console .r.hit{color:var(--high);font-weight:620}
+
+/* ---------- 发现 ---------- */
+/* 发现卡片。
+ *
+ * content-visibility 让浏览器跳过屏幕外卡片的渲染工作。几百条发现时,
+ * 可见的只有十来张, 其余全部参与布局和绘制纯属浪费 —— 这是列表变长之后
+ * 滚动和鼠标移动发卡的主因。contain-intrinsic-size 给一个高度估值,
+ * 免得滚动条长度来回跳。
+ *
+ * 悬停只改边框色, 不动 box-shadow。阴影过渡要重绘卡片周围一大片,
+ * 鼠标划过一串卡片时会叠出一连串重绘, 表现就是"鼠标很黏"。 */
+.finding{background:var(--surface);border:1px solid var(--line);border-radius:var(--r);
+  margin-bottom:10px;overflow:hidden;box-shadow:var(--sh);transition:border-color .14s;
+  content-visibility:auto;contain-intrinsic-size:auto 54px}
+.finding:hover{border-color:var(--line-2)}
+.finding>.top{display:flex;align-items:center;gap:12px;padding:15px 17px;cursor:pointer;
+  user-select:none;position:relative}
+/* 左侧那道色条用伪元素画, 这样圆角不会被直边切掉 */
+.finding>.top:before{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--line-2)}
+.finding.critical>.top:before{background:var(--crit)}
+.finding.high>.top:before{background:var(--high)}
+.finding.medium>.top:before{background:var(--med)}
+.finding.low>.top:before{background:var(--low)}
+.finding>.top:hover{background:var(--surface-2)}
+.finding .sev{font-size:10.5px;font-weight:650;padding:3px 9px;border-radius:var(--r-xs);
+  flex:none;letter-spacing:.3px;border:1px solid transparent}
+.sev.critical{background:var(--crit-bg);color:var(--crit);border-color:var(--crit-line)}
+.sev.high{background:var(--high-bg);color:var(--high);border-color:var(--high-line)}
+.sev.medium{background:var(--med-bg);color:var(--med);border-color:var(--med-line)}
+.sev.low{background:var(--low-bg);color:var(--low);border-color:var(--low-line)}
+.finding .t{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  font-family:var(--mono);font-size:12.5px;color:var(--fg)}
+.finding .meta{color:var(--fg-3);font-size:12px;flex:none}
+.finding .body{border-top:1px solid var(--line);padding:19px;display:none;background:var(--surface-2)}
+.finding.open .body{display:block}
+.finding.open>.top{background:var(--surface-2)}
+
+.kv{display:grid;grid-template-columns:78px 1fr;gap:8px 16px;font-size:12.5px;margin-bottom:6px}
+.kv dt{color:var(--fg-3);font-weight:520}
+.kv dd{font-family:var(--mono);word-break:break-all;color:var(--fg-2)}
+.sect{margin-top:17px}
+.sect h4{font-size:10.5px;color:var(--fg-3);font-weight:620;margin-bottom:8px;
+  letter-spacing:.6px;text-transform:uppercase}
+.code{background:var(--surface);border:1px solid var(--line);border-radius:var(--r-sm);
+  padding:11px 13px;font-family:var(--mono);font-size:12px;word-break:break-all;color:var(--fg-2)}
+.pay{display:flex;align-items:stretch;gap:8px;margin-bottom:7px}
+.pay code{flex:1;background:var(--surface);border:1px solid var(--line);border-radius:var(--r-sm);
+  padding:9px 12px;font-family:var(--mono);font-size:12px;word-break:break-all;
+  color:var(--high);display:flex;align-items:center}
+.cp{background:var(--surface);border:1px solid var(--line-2);border-radius:var(--r-sm);
+  color:var(--fg-3);padding:0 13px;font-size:11.5px;font-weight:520;cursor:pointer;
+  flex:none;transition:all .14s;white-space:nowrap}
+.cp:hover{border-color:var(--fg);color:var(--fg);background:var(--surface-3)}
+.cp.ok{color:var(--ok);border-color:var(--ok-line);background:var(--ok-bg)}
+.note{background:var(--surface-2);border:1px solid var(--line);border-left:3px solid var(--fg-3);
+  border-radius:var(--r-sm);padding:13px 15px;font-size:12.5px;color:var(--fg-2);
+  margin-top:14px;line-height:1.65}
+.note b{font-weight:620;color:var(--fg)}
+
+/* ---------- 表格 / 空态 ---------- */
+table{width:100%;border-collapse:separate;border-spacing:0;font-size:13px;
+  background:var(--surface);border:1px solid var(--line);border-radius:var(--r);
+  overflow:hidden;box-shadow:var(--sh)}
+th{text-align:left;color:var(--fg-3);font-weight:560;font-size:10.5px;letter-spacing:.5px;
+  text-transform:uppercase;padding:12px 15px;background:var(--surface-2);
+  border-bottom:1px solid var(--line)}
+td{padding:14px 15px;border-bottom:1px solid var(--line);color:var(--fg-2)}
+tr:last-child td{border-bottom:0}
+tr.click{cursor:pointer;transition:background .12s}
+tr.click:hover td{background:var(--surface-2)}
+.empty{text-align:center;padding:68px 20px;color:var(--fg-3);
+  background:var(--surface);border:1px dashed var(--line-2);border-radius:var(--r)}
+/* 扫描刚开始、还一条发现都没有时的占位。没有它的话, "发现"这个标题下面
+   就是一整片空白, 看着像是界面没渲染出来。 */
+.waiting{display:flex;align-items:center;justify-content:center;gap:10px;
+  padding:34px 20px;color:var(--fg-3);font-size:13px;
+  background:var(--surface);border:1px dashed var(--line-2);border-radius:var(--r)}
+.waiting .spin{width:14px;height:14px;border-radius:50%;flex:none;
+  border:2px solid var(--line-2);border-top-color:var(--fg);
+  animation:spin .8s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+.empty .big{font-size:28px;opacity:.25;margin-bottom:12px}
+
+.toast{position:fixed;bottom:26px;left:50%;transform:translateX(-50%) translateY(90px);
+  background:var(--fg);color:var(--on-fg);border-radius:11px;padding:12px 20px;font-size:13px;
+  font-weight:500;opacity:0;transition:.28s cubic-bezier(.2,.8,.2,1);pointer-events:none;
+  z-index:9;box-shadow:var(--sh-lg)}
+.toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+.toast.err{background:var(--crit);color:#fff}
+
+/* ---------- 窄屏 ---------- */
+@media (max-width:900px){
+  #app{grid-template-columns:1fr;grid-template-rows:auto 1fr}
+  aside{flex-direction:row;align-items:center;gap:8px;padding:10px 14px;
+    border-right:0;border-bottom:1px solid var(--line);overflow-x:auto}
+  .brand{padding:0 10px 0 4px}
+  nav{flex-direction:row;gap:4px}
+  nav button span{display:none}
+  nav button:before{display:none}
+  .spacer,.langsw{display:none}
+  .stats{grid-template-columns:repeat(2,1fr)}
+  main{padding:20px 16px 60px}
+  .target-row{flex-direction:column}
+  .btn{width:100%}
+  .kv{grid-template-columns:1fr}
+  .finding .meta{display:none}
+}
+
+/* 系统里关了动效就别动。进场的位移对前庭敏感的人是实打实的不适。 */
+@media (prefers-reduced-motion:reduce){
+  *,*:before,*:after{animation-duration:.01ms !important;transition-duration:.01ms !important}
+}

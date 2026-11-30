@@ -1,0 +1,7 @@
+# 全仓库统一 LF: 测试里有逐字节比对的 golden 文件,
+# 换行符跟着平台变的话, 同一份测试在 Windows 上就会假失败。
+* text=auto eol=lf
+
+# 这两类脚本由 Windows 自己执行, 必须 CRLF。
+*.bat text eol=crlf
+*.ps1 text eol=crlf

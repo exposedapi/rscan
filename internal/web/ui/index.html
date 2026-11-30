@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>rscan</title>
+<link rel="icon" href="favicon.svg">
+<link rel="stylesheet" href="theme.css">
+</head>
+<body>
+<div id="app">
+  <aside>
+    <div class="brand"><span class="mark" aria-hidden="true"></span><span class="wm">rscan</span><small id="ver"></small></div>
+    <nav>
+      <button data-v="new" class="on"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg><span class="lbl"></span></button>
+      <button data-v="live"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l3 8 4-16 3 8h4"/></svg><span class="lbl"></span></button>
+      <button data-v="history"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span class="lbl"></span></button>
+    </nav>
+    <div class="spacer"></div>
+    <div id="langSwitch" class="langsw">
+      <button data-lang="zh">中文</button><button data-lang="en">EN</button>
+    </div>
+  </aside>
+  <main id="main"></main>
+</div>
+<div class="toast" id="toast"></div>
+<script src="i18n.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

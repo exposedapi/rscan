@@ -1,0 +1,48 @@
+# ---- 编译产物 ----
+# 二进制一律不进仓库; 带路径前缀的几个是 Linux 下 go build -o 的默认落点。
+*.exe
+*.exe.*
+*.bak
+/rscan
+/rscan-testapp
+/r1report
+/r1scan-fixture
+/tmpcheck
+
+# ---- 扫描输出 ----
+# 扫描结果是目标站点的信息, 不属于这个仓库。
+rscan-*.jsonl
+rscan-*.txt
+rscan-*.html
+rscan-current.url
+/results/
+/reports/
+/engout/
+/out/
+
+# ---- 运行日志与本机状态 ----
+serve*.log
+serve*.err.log
+supervisor.log
+**/logs/
+current-url.txt
+last-start.txt
+license.json
+
+# ---- 签发私钥, 绝不能提交 ----
+.rscan-signing/
+*.key
+*.pem
+
+# ---- 本机工作目录, 不公开 ----
+/backup/
+/pro-license-transaction/
+/bounty-wildcards/
+/service/
+
+# ---- 编辑器与系统 ----
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db

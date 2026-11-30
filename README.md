@@ -331,15 +331,24 @@ robots 的 `Disallow` 条目尤其有价值：站点主动写出来不让爬的�
 
 ## 快速开始
 
-```bash
-go build -o rscan ./cmd/rscan
-```
+不想装 Go 的话，[Releases](https://github.com/r1s1226/rscan/releases) 里有各平台的预编译包
+（Windows / Linux / macOS，x86-64 与 arm64），解开就能跑，同时附了 `SHA256SUMS.txt` 供校验。
 
-或者直接装:
+装了 Go 的话：
 
 ```bash
 go install github.com/r1s1226/rscan/cmd/rscan@latest
 ```
+
+或者从源码编译：
+
+```bash
+go build -o rscan ./cmd/rscan
+```
+
+另外需要本机装有 Chrome 或 Edge。没有也能跑，但会自动降级：
+DOM 型检测不可用，置信度最高只到 probable，前端渲染的站点也爬不动。
+浏览器装在非常规位置时用 `--browser-path` 指出来。
 
 先拿内置靶场验证工具本身：
 

@@ -15,8 +15,11 @@ import (
 	"github.com/r1s1226/rscan/internal/model"
 )
 
-// Version 是工具版本号。
-const Version = "1.0.0"
+// Version 是工具版本号, 发布时由构建脚本注入 (-ldflags -X)。
+//
+// 默认值带 -dev 后缀而不是某个具体版本号: 自己 go build 出来的二进制
+// 就该明说自己不是发布版, 否则排查问题时拿到的版本号是假的。
+var Version = "0.0.0-dev"
 
 // Summary 是一次扫描的汇总数据。
 type Summary struct {

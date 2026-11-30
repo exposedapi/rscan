@@ -70,13 +70,23 @@ jobs:
           echo "版本输出: ${got}"
           test "${got}" = "rscan v${ver}"
 
-      # 用 runner 自带的 gh 建 Release, 不引第三方 action。
-      # 安全工具的发布流程多挂一个外部依赖, 就多一条供应链。
-      - name: 建 Release
+      # 同一个 tag 可能被重打: 想换掉首发版本, 或者重写过历史之后 tag 要重新指向。
+      # 那时 gh release create 会以 "a release with the same tag name already
+      # exists" 失败, 而这种情况下该做的是把产物换成新的, 不是让流水线红一条。
+      #
+      # 用 runner 自带的 gh, 不引第三方 action: 安全工具的发布流程多挂一个
+      # 外部依赖, 就多一条供应链。
+      - name: 建 Release (已存在就只换产物)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/* \
-            --verify-tag \
-            --generate-notes \
-            --title "$GITHUB_REF_NAME"
+          set -euo pipefail
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "Release $GITHUB_REF_NAME 已存在, 覆盖产物"
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* \
+              --verify-tag \
+              --generate-notes \
+              --title "$GITHUB_REF_NAME"
+          fi

@@ -1,11 +1,16 @@
 # rscan
 
-XSS 扫描器，覆盖反射型、存储型和 DOM 型三类漏洞。
+XSS 扫描器，覆盖反射型和 DOM 型。
 
-只用于扫描你自己拥有、或已取得书面授权的系统。
+这个扫描器帮作者在微软漏洞赏金项目（MSRC）和 YesWeHack 上，靠 XSS 拿到了数万美元赏金。
 
-> **English summary** — rscan is an XSS scanner covering reflected, stored and
-> DOM-based vulnerabilities. Unlike most scanners it sends **no attack payloads by
+只扫你自己的资产，或赏金项目 scope 内的资产。
+
+> **English summary** — rscan is an XSS scanner covering reflected and DOM-based
+> vulnerabilities. It has earned its author tens of thousands of dollars in XSS
+> bounties, on Microsoft's MSRC program and on YesWeHack.
+>
+> Unlike most scanners it sends **no attack payloads by
 > default**: one harmless probe per parameter reveals both the HTML syntax context
 > the value lands in and which special characters survive filtering — enough to
 > answer "is this injectable?" without tripping a WAF and burning the source IP.
@@ -54,10 +59,8 @@ rscan 默认只发无害探针。探针由随机字母和一组特殊字符拼�
 | 类型 | 说明 |
 | --- | --- |
 | 反射型 | 查询参数、表单字段、JSON 字段、Cookie、请求头 |
-| 存储型 | 两阶段检测，写入点和触发点自动关联 |
 | DOM 型 | 运行时污点追踪，6 类输入源 × 24 个 sink |
 | 客户端模板注入 | AngularJS、Vue 的 `{{}}` 表达式求值 |
-| 盲打 | 带唯一 ID 的外带载荷，配 `--blind-url` |
 
 **输入源**不只是 URL。除了片段（整段、`#?a=b`、`#a=b` 三种读法）和查询串，
 还覆盖 `window.name`、`document.referrer`、`postMessage`、`localStorage`、`document.cookie`。
@@ -888,9 +891,8 @@ go test ./... -short
 
 ## 授权范围
 
-这是一款安全测试工具。默认模式只发无害探针，但存储型检测会向目标写入数据，
-`--confirm` 模式会发送真实攻击载荷。使用前请确认你对目标资产拥有所有权，
-或已取得书面授权。
+这是一款安全测试工具。默认模式只发无害探针，但 `--stored` 会向目标写入数据，
+`--confirm` 会发送真实攻击载荷。只扫你自己的资产，或赏金项目 scope 内的资产。
 
 ---
 

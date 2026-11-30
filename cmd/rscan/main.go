@@ -1,6 +1,6 @@
 // 命令 rscan 是一个默认不打攻击载荷的 XSS 扫描器。
 //
-// 它只应当被用于扫描你自己拥有或已获得书面授权的系统。
+// 只扫你自己的资产, 或赏金项目 scope 内的资产。
 package main
 
 import (
@@ -102,14 +102,14 @@ func newRootCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "rscan [flags] <目标 URL 或 *.域名>...",
 		Short: "XSS 扫描器, 默认只发无害探针",
-		Long: "rscan 是一个 XSS 扫描器, 覆盖反射型、存储型和 DOM 型三类漏洞。\n" +
+		Long: "rscan 是一个 XSS 扫描器, 覆盖反射型和 DOM 型。\n" +
 			"默认只发无害探针: 一个请求就能问清参数回显在什么语法位置、哪些特殊字符活着,\n" +
 			"据此判定能否注入并给出建议载荷, 但不发送它们。攻击载荷留给人打,\n" +
 			"这样不会把扫描特征暴露给防护设备, 也不浪费手工调绕过的机会。\n" +
 			"需要自动验证执行时加 --confirm。\n\n" +
 			"目标可以是具体 URL, 也可以是 *.example.com 这样的通配符。后者会先从证书透明度\n" +
 			"和被动 DNS 把子域找齐, 探测存活并按内容归并, 再逐个扫描。\n\n" +
-			"请仅用于扫描你自己拥有或已取得书面授权的系统。",
+			"只扫你自己的资产, 或赏金项目 scope 内的资产。",
 		// 给了地址清单就不必再重复写一遍目标: 清单本身已经说清了要扫什么。
 		Args: func(cmd *cobra.Command, args []string) error {
 			if len(args) == 0 && f.urlFile == "" {

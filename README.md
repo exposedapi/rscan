@@ -4,6 +4,10 @@ XSS 扫描器，覆盖反射型和 DOM 型。
 
 这个扫描器帮作者在微软漏洞赏金项目（MSRC）和 YesWeHack 上，靠 XSS 拿到了数万美元赏金。
 
+![MSRC 的部分赏金支付记录](docs/bounty-msrc.png)
+
+![YesWeHack 上提交的 XSS 报告](docs/bounty-ywh.png)
+
 > **English summary** — rscan is an XSS scanner covering reflected and DOM-based
 > vulnerabilities. It has earned its author tens of thousands of dollars in XSS
 > bounties, on Microsoft's MSRC program and on YesWeHack.

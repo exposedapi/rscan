@@ -79,7 +79,7 @@ type Survival struct {
 	// SeqRaw 记录每个被问过的序列实际回显成了什么。
 	//
 	// 只记"活没活"是不够的。同一个 </script, 实测三家给出三种写法:
-	// cafe.do 转成 &lt;/script, search.do 的 sm 参数转成 </script,
+	// 某门户的社区站转成 &lt;/script, 它搜索站的 sm 参数转成 </script,
 	// 同站的 dtm_source 转成 <\/script。这三者背后是三套不同的处理逻辑,
 	// 对着手工找绕过的人来说, 知道"被改成什么"比知道"没打通"有用得多。
 	SeqRaw map[string]string

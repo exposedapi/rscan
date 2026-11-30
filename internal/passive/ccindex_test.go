@@ -10,8 +10,8 @@ func TestCCSURTPrefix(t *testing.T) {
 	cases := map[string]string{
 		"example.com":      "com,example",
 		"blog.example.com": "com,example,blog",
-		"example.co.uk":  "uk,co,example",
-		"  ITER.ORG  ":   "org,iter",
+		"example.co.uk":    "uk,co,example",
+		"  ITER.ORG  ":     "org,iter",
 	}
 	for in, want := range cases {
 		if got := ccSURTPrefix(in); got != want {

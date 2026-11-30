@@ -49,8 +49,8 @@ func cdxStub(t *testing.T, pages map[string]int, fail map[string]bool) *httptest
 
 // 小主机要一条不漏地全部取回 —— 这是整个改动的目的。
 //
-// 实测 门户 的 sh.game / gf.game / isale.land 都只有 1 页, 而本项目
-// 在 门户 上拿到过的反射型漏洞全部出自这种量级的主机。
+// 实测 sh.game / gf.game / isale.land 都只有 1 页, 而本项目
+// 拿到过的反射型漏洞全部出自这种量级的主机。
 func TestSmallHostIsFetchedCompletely(t *testing.T) {
 	srv := cdxStub(t, map[string]int{"sh.game.example.com": 1, "admin.pay.example.com": 4}, nil)
 	_ = srv

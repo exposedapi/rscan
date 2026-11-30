@@ -17,7 +17,7 @@ import (
 	"github.com/r1s1226/rscan/internal/model"
 )
 
-// 重放测试: 把真实站点 (门户 的两次扫描) 和生成站点的"抓取事件流"喂给真实的并行 DOM 代码
+// 重放测试: 把真实站点 (某门户的两次扫描) 和生成站点的"抓取事件流"喂给真实的并行 DOM 代码
 // (索引、闸门、悔恨闸、提前检测、续测、收尾阶段补缺), 数浏览器访问次数, 对比默认流程。
 //
 // 浏览器是假的 (只数访问), 调度被同步地一步步驱动 (放行 -> 马上做完), 相当于"DOM 一侧算力无限":
@@ -213,7 +213,7 @@ func replay(t *testing.T, evs []rEv, gate GateParams, tune func(*DOMStreamOption
 	return res
 }
 
-// 真实站点 (门户) 的两份事件流: 提前检测覆盖一半左右的页面, 而总访问次数几乎不变。
+// 真实站点 (某门户) 的两份事件流: 提前检测覆盖一半左右的页面, 而总访问次数几乎不变。
 func TestReplayRealStreams(t *testing.T) {
 	bundles := loadBundles(t)
 	for _, c := range []struct {

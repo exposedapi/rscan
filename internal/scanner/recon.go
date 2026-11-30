@@ -242,8 +242,8 @@ func (s *Scanner) probePointCore(ctx context.Context, p *model.InjectionPoint, r
 		// 但服务端专门拦 </script, 一出现就把 < 转成 &lt;。那时唯一的出路正是
 		// </script>, 所以那条"高危"其实打不通。
 		//
-		// 各家的中和写法还完全不同: 同一个 </script, cafe.do 转成 &lt;/script,
-		// search.do 的 sm 参数转成 </script, 同站的 dtm_source 转成 <\/script。
+		// 各家的中和写法还完全不同: 同一个 </script, 某门户的社区站转成 &lt;/script,
+		// 它搜索站的 sm 参数转成 </script, 同站的 dtm_source 转成 <\/script。
 		// 最后那种尤其阴 —— < 和 / 单独探测都活着, 连起来才被插了反斜杠。
 		// 标签名同理: 同一个站点拦 <img 却放行 <svg。所以只能一条条问。
 		if seqs := needsSeqChecks(best); len(seqs) > 0 {

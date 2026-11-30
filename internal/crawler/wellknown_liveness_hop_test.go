@@ -81,6 +81,19 @@ func TestLiveHostRedirectingToADeadHostIsStillRead(t *testing.T) {
 // 三个种子主机混在一起: 真死的一个 (两个种子地址)、首页跳去死主机的存活主机、普通存活主机。
 func TestDeadSeedHostsAreStillDroppedNextToARedirectingLiveHost(t *testing.T) {
 	dns := wkStartFakeDNS(t)
+
+	// 先量出一次失败解析要发几个 DNS 查询。这个数随本机配置变:
+	// Linux 上 /etc/resolv.conf 的 search 域会让解析器把名字拼上每个后缀各试一遍,
+	// 而 NXDOMAIN 不像成功解析那样能提前收手, 整张搜索表都得走完 ——
+	// 于是一次解析远不止 A / AAAA 两个查询 (CI 的 ubuntu runner 上实测是本机的两倍)。
+	// 写死 2 的话, 这条断言量的就不是被测行为, 而是跑它的那台机器。
+	if _, err := net.DefaultResolver.LookupHost(t.Context(), "deadprobe.test"); err == nil {
+		t.Fatal("deadprobe.test 应解析失败")
+	}
+	perLookup := dns.queries("deadprobe.test")
+	if perLookup < 1 {
+		t.Fatal("假 DNS 一个查询都没收到, 夹具没有生效")
+	}
 	apex := newWktSite(t, func(w http.ResponseWriter, r *http.Request, o string) { wklHTML(w, "apex") })
 	a := newWktSite(t, func(w http.ResponseWriter, r *http.Request, o string) {
 		switch r.URL.Path {
@@ -112,9 +125,10 @@ func TestDeadSeedHostsAreStillDroppedNextToARedirectingLiveHost(t *testing.T) {
 		t.Errorf("存活主机的入口都该被抓: a=%v live=%v", a.requests(), live.requests())
 	}
 	// dead1 上只该有种子地址自己的尝试 (每个 Do 至多三次), 没有多读的 robots.txt / sitemap.xml:
-	// 查询数按名字数, 两个种子共至多 2*3 次尝试、每次 A 与 AAAA 各一个查询。
-	if got, max := dns.queries("dead1"), 2*2*3; got > max {
-		t.Errorf("dead1 的 DNS 查询 %d 次, 不该超过只抓种子地址时的 %d 次", got, max)
+	// 两个种子共至多 2*3 次尝试, 每次尝试按上面标定出来的查询数算。
+	if got, max := dns.queries("dead1"), perLookup*2*3; got > max {
+		t.Errorf("dead1 的 DNS 查询 %d 次, 不该超过只抓种子地址时的 %d 次 (每次解析 %d 个查询)",
+			got, max, perLookup)
 	}
 }
 

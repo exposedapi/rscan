@@ -27,14 +27,20 @@ func classOfPID(t *testing.T, pid uint32) uint32 {
 
 func setClassPID(t *testing.T, pid, cls uint32) {
 	t.Helper()
-	h, err := windows.OpenProcess(windows.PROCESS_SET_INFORMATION|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
-	if err != nil {
-		t.Fatalf("打不开进程 %d: %v", pid, err)
-	}
-	defer windows.CloseHandle(h)
-	if err := windows.SetPriorityClass(h, cls); err != nil {
+	if err := trySetClassPID(pid, cls); err != nil {
 		t.Fatalf("设优先级失败: %v", err)
 	}
+}
+
+// trySetClassPID 设优先级, 设不上就把错误还回去, 不直接判测试失败。
+// 起子进程时要用它探环境: 那个时候"设不上"说明的是环境, 不是被测代码。
+func trySetClassPID(pid, cls uint32) error {
+	h, err := windows.OpenProcess(windows.PROCESS_SET_INFORMATION|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(h)
+	return windows.SetPriorityClass(h, cls)
 }
 
 func startPing(t *testing.T) uint32 {
@@ -44,7 +50,25 @@ func startPing(t *testing.T) uint32 {
 		t.Skipf("起不来测试用的子进程: %v", err)
 	}
 	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
-	return uint32(cmd.Process.Pid)
+	pid := uint32(cmd.Process.Pid)
+
+	// 这一组测试全靠"没被动过的进程应当还是 NORMAL"来区分"降过"和"没碰"。
+	// 有的环境会让整棵进程树继承一个非 NORMAL 的优先级类 —— GitHub 的 Windows
+	// runner 就是这样, 子进程一出生就是 BELOW_NORMAL。那样"降下来了"和"根本没碰"
+	// 看起来一模一样, 断言就不成立了 (实测表现为第一个断言当场挂掉, 0.07 秒)。
+	//
+	// 所以先把起点校准回 NORMAL, 校准不动才跳过。直接跳过也能让 CI 变绿,
+	// 但那是把覆盖白扔了: 这几条路径恰恰只有真起进程、真改优先级才测得到。
+	if classOfPID(t, pid) != windows.NORMAL_PRIORITY_CLASS {
+		if err := trySetClassPID(pid, windows.NORMAL_PRIORITY_CLASS); err != nil {
+			t.Skipf("子进程起始优先级不是 NORMAL 且校准不回去 (%v): 这个环境区分不出降级与未降级", err)
+		}
+		// 作业对象可以钉死优先级: 那时 SetPriorityClass 不报错, 但也没生效。
+		if c := classOfPID(t, pid); c != windows.NORMAL_PRIORITY_CLASS {
+			t.Skipf("子进程起始优先级 0x%x, 校准后仍不是 NORMAL: 这个环境区分不出降级与未降级", c)
+		}
+	}
+	return pid
 }
 
 // fakeTree 让 prioCtl 把一组真实存在的进程当成 root 的后代 (不依赖浏览器, 也不依赖子进程的起止时机)。
@@ -101,9 +125,6 @@ func TestOverlapLowPriorityIsPureLoweringAndRestoresExactly(t *testing.T) {
 	idleKid := startPing(t)
 	aboveKid := startPing(t)
 	stranger := startPing(t) // 不属于这棵树
-	if classOfPID(t, root) != windows.NORMAL_PRIORITY_CLASS {
-		t.Skip("测试进程起始优先级不是 NORMAL")
-	}
 	setClassPID(t, idleKid, windows.IDLE_PRIORITY_CLASS)
 	setClassPID(t, aboveKid, windows.ABOVE_NORMAL_PRIORITY_CLASS)
 

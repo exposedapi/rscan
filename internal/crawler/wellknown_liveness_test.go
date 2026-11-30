@@ -3,6 +3,7 @@ package crawler
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -76,6 +77,19 @@ func TestDeadSeedHostsCostNothingExtraAndDoNotDelayTheFirstRequest(t *testing.T)
 	for _, urlsPerHost := range []int{1, 2} {
 		t.Run(fmt.Sprintf("每个死主机%d个种子", urlsPerHost), func(t *testing.T) {
 			dns := wkStartFakeDNS(t)
+
+			// 先量出一次失败解析要发几个 DNS 查询。这个数随本机配置变:
+			// Linux 上 /etc/resolv.conf 的 search 域会让解析器把名字拼上每个后缀各试一遍,
+			// 而 NXDOMAIN 不像成功解析那样能提前收手, 整张搜索表都得走完 ——
+			// 于是一次解析远不止 A / AAAA 两个查询 (CI 的 ubuntu runner 上实测是本机的两倍)。
+			// 写死 2 的话, 这条断言量的就不是被测行为, 而是跑它的那台机器。
+			if _, err := net.DefaultResolver.LookupHost(t.Context(), "deadprobe.test"); err == nil {
+				t.Fatal("deadprobe.test 应解析失败")
+			}
+			perLookup := dns.queries("deadprobe.test")
+			if perLookup < 1 {
+				t.Fatal("假 DNS 一个查询都没收到, 夹具没有生效")
+			}
 			var first wklFirstHit
 			apex := newWktSite(t, func(w http.ResponseWriter, r *http.Request, o string) {
 				first.note(r.URL.Path)
@@ -116,9 +130,11 @@ func TestDeadSeedHostsCostNothingExtraAndDoNotDelayTheFirstRequest(t *testing.T)
 				t.Errorf("死主机上的请求数应恰为 %d (%d 个种子 x 3 次尝试, 不多读 robots.txt / sitemap), 实际 %d",
 					want, deadURLs, deadAttempts)
 			}
-			// DNS 查询: 每次尝试解析一次 (A 与 AAAA 各一个查询), 不该比 "种子数 x 三次尝试" 更多。
-			if got, max := dns.queries("dead"), 2*deadURLs*3; got > max {
-				t.Errorf("死主机的 DNS 查询 %d 次, 不该超过没有读取阶段时的 %d 次", got, max)
+			// DNS 查询: 每个种子每次尝试解析一次, 不该比 "种子数 x 三次尝试" 更多。
+			// 减掉标定那次 —— deadprobe.test 也是 "dead" 开头, 会被算进来。
+			if got, max := dns.queries("dead")-perLookup, perLookup*deadURLs*3; got > max {
+				t.Errorf("死主机的 DNS 查询 %d 次, 不该超过没有读取阶段时的 %d 次 (每次解析 %d 个查询)",
+					got, max, perLookup)
 			} else if got < deadURLs*3 {
 				t.Errorf("测试前提不成立: 死主机的 DNS 查询只有 %d 次, 假 DNS 没有接管解析", got)
 			}

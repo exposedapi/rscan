@@ -134,7 +134,6 @@ function viewNew() {
       <input id="target" type="text" placeholder="${esc(t('new_placeholder'))}" value="${esc(draft.target)}" autofocus>
       <button class="btn" id="go">${esc(t('new_start'))}</button>
     </div>
-    <div class="muted" style="margin-top:9px">${esc(t('new_authz'))}</div>
 
     <div class="checks">
       ${FLAG_KEYS.map((k) => chk(k, t(FLAG_LABEL[k]))).join('')}

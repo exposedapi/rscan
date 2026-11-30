@@ -4,8 +4,6 @@ XSS 扫描器，覆盖反射型和 DOM 型。
 
 这个扫描器帮作者在微软漏洞赏金项目（MSRC）和 YesWeHack 上，靠 XSS 拿到了数万美元赏金。
 
-只扫你自己的资产，或赏金项目 scope 内的资产。
-
 > **English summary** — rscan is an XSS scanner covering reflected and DOM-based
 > vulnerabilities. It has earned its author tens of thousands of dollars in XSS
 > bounties, on Microsoft's MSRC program and on YesWeHack.
@@ -17,8 +15,7 @@ XSS 扫描器，覆盖反射型和 DOM 型。
 > The report gives you the context, the surviving characters and suggested
 > payloads; actually sending them is left to you, because bypasses are
 > context-specific and a human beats brute-forcing variants. Pass `--confirm` to
-> have it send payloads and confirm execution in a headless browser — meant for
-> environments you own.
+> have it send payloads and confirm execution in a headless browser.
 >
 > It also covers the half that decides a scanner's ceiling — finding the inputs:
 > subdomains from certificate transparency and passive DNS, endpoints and
@@ -886,13 +883,6 @@ go test ./... -short
 - `TestHTMLReportEscapesPayloads` —— 报告自己不会被 payload 打穿
 
 需要 Go 1.26 以上，以及本机安装的 Chrome 或 Edge。
-
----
-
-## 授权范围
-
-这是一款安全测试工具。默认模式只发无害探针，但 `--stored` 会向目标写入数据，
-`--confirm` 会发送真实攻击载荷。只扫你自己的资产，或赏金项目 scope 内的资产。
 
 ---
 

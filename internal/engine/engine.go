@@ -663,6 +663,13 @@ func reportLedger(d *report.Diagnostics, pages int, sink Sink) {
 			}
 			add("Note: %d URLs matched a destructive keyword (logout, delete and the like) and were not visited under the read-only rule, e.g. %s.", c.Dangerous, strings.Join(ex, "; "))
 		}
+		if c.ReadOnlySkipped > 0 {
+			ex := c.ReadOnlySamples
+			if len(ex) > ledgerFoldsShown {
+				ex = ex[:ledgerFoldsShown]
+			}
+			add("Note: %d write requests (POST forms, JSON endpoints) were not tested under the read-only rule, e.g. %s. To test them add --test-post, which submits data to the target.", c.ReadOnlySkipped, strings.Join(ex, "; "))
+		}
 		if c.LeftoverAtStop > 0 || c.LeftoverSeeds > 0 {
 			add("Note: when the scan was interrupted, %d discovered URLs were still queued and never fetched (plus %d late seeds never processed).", c.LeftoverAtStop, c.LeftoverSeeds)
 		}

@@ -40,13 +40,21 @@ type Config struct {
 	UserAgent string
 
 	// ---- detection ----
-	SkipParams   []string // parameter names that are not injected, such as csrf_token
-	TestHeaders  bool     // whether request headers such as Referer/UA count as injection points too
-	EnableDOM    bool     // whether to run DOM XSS runtime taint detection
-	EnableStored bool     // whether to run the Stored two-stage detection
-	VerifyExec   bool     // whether to verify actual execution with a headless browser
-	BrowserPath  string   // path to the Chrome/Edge executable, empty means probe for it automatically
-	BrowserPool  int      // number of concurrent browser tabs
+	SkipParams  []string // parameter names that are not injected, such as csrf_token
+	TestHeaders bool     // whether request headers such as Referer/UA count as injection points too
+	// ReadOnly drops every injection point whose request is not GET or HEAD: POST forms, and the
+	// JSON bodies seen at runtime.
+	//
+	// The probe itself is harmless, but the form is still submitted -- a comment posted, a contact
+	// request filed, an order placed. Default() leaves this off so that library callers and the
+	// existing tests keep the old behaviour; the CLI turns it on unless --test-post or --stored is
+	// given, and the web UI always turns it on.
+	ReadOnly     bool
+	EnableDOM    bool   // whether to run DOM XSS runtime taint detection
+	EnableStored bool   // whether to run the Stored two-stage detection
+	VerifyExec   bool   // whether to verify actual execution with a headless browser
+	BrowserPath  string // path to the Chrome/Edge executable, empty means probe for it automatically
+	BrowserPool  int    // number of concurrent browser tabs
 
 	// ---- output ----
 	OutJSON string
@@ -484,6 +492,24 @@ func (c *Config) SkipParam(name string) bool {
 		if strings.ToLower(s) == low {
 			return true
 		}
+	}
+	return false
+}
+
+// PinnedHeader reports whether the user fixed the value of this request header.
+//
+// Bug bounty programs often require an identifying User-Agent, or a custom header, on every single
+// request. A header probe replaces that header's value with the probe string, so a header the user
+// pinned must never be taken as an injection point: that one request would go out without the
+// value the program demands.
+func (c *Config) PinnedHeader(name string) bool {
+	for k := range c.Headers {
+		if strings.EqualFold(k, name) {
+			return true
+		}
+	}
+	if strings.EqualFold(name, "User-Agent") {
+		return c.UserAgent != "" && c.UserAgent != DefaultUserAgent
 	}
 	return false
 }

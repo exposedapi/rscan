@@ -463,6 +463,16 @@ func (c *Crawler) addPointsForRequest(r *model.Request, loc model.ParamLocation)
 	// The endpoint signature is still registered, it is what counts "how many distinct endpoints were found"
 	c.takeSignature(endpointSignature(r.Method, r.URL, names))
 
+	// A read-only scan stops here for anything that is not a plain read. The probe string itself is
+	// harmless, but sending it means the form was submitted: a comment posted, a contact request
+	// filed, an order placed. The endpoint is still counted as discovered just above -- it was
+	// found, it simply was not touched -- and the ledger says how many were passed over, so the
+	// report can point at --test-post.
+	if c.cfg.ReadOnly && r.Method != "" && r.Method != http.MethodGet && r.Method != http.MethodHead {
+		c.ledger.noteReadOnly(r.Method + " " + r.URL)
+		return
+	}
+
 	var added []*model.InjectionPoint
 	for name, vals := range r.Params {
 		if c.cfg.SkipParam(name) {
@@ -486,6 +496,12 @@ func (c *Crawler) addPointsForRequest(r *model.Request, loc model.ParamLocation)
 	// Request header injection points only need to be hung on the endpoint once
 	if c.cfg.TestHeaders {
 		for _, h := range injectableHeaders {
+			// A header the user pinned (--user-agent, or -H) is never probed: the probe would
+			// replace its value, and that one request would then go out without the value a bug
+			// bounty program requires on every request.
+			if c.cfg.PinnedHeader(h) {
+				continue
+			}
 			if !c.takeParam(r.Method, r.URL, model.LocHeader, h) {
 				continue
 			}

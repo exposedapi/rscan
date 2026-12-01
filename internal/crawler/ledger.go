@@ -166,6 +166,8 @@ type Ledger struct {
 	excluded      int
 	nonHTTP       int
 	dangerous     int
+	readOnly      int
+	roSamples     []string
 	danger        []report.DangerousSample
 	leftover      int
 	leftoverSeeds int
@@ -583,6 +585,23 @@ func (l *Ledger) noteDangerous(link, keyword string) {
 	}
 }
 
+// noteReadOnly records a write request (a POST form, a JSON body) that was not turned into
+// injection points because the scan is read-only.
+//
+// The count is what lets the report name the number and point at --test-post, instead of the
+// endpoint simply vanishing from the results with no explanation.
+func (l *Ledger) noteReadOnly(req string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.firstSeen('w', req) {
+		return
+	}
+	l.readOnly++
+	if len(l.roSamples) < maxDangerSamples {
+		l.roSamples = append(l.roSamples, clipClone(req, maxLedgerURLLen))
+	}
+}
+
 // noteSigFold records a URL that was folded because "the same endpoint shape already had enough
 // instances fetched".
 func (l *Ledger) noteSigFold(sig, example string) {
@@ -807,6 +826,8 @@ func (l *Ledger) snapshot(cl report.CrawlLedger, sibling func(host string) bool)
 	cl.Excluded = l.excluded
 	cl.NonHTTP = l.nonHTTP
 	cl.Dangerous = l.dangerous
+	cl.ReadOnlySkipped = l.readOnly
+	cl.ReadOnlySamples = append([]string(nil), l.roSamples...)
 	cl.DangerSamples = append([]report.DangerousSample(nil), l.danger...)
 	cl.LeftoverAtStop = l.leftover
 	cl.LeftoverSeeds = l.leftoverSeeds

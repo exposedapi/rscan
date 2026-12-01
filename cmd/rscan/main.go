@@ -44,6 +44,7 @@ type flags struct {
 	browserPool   int
 	stored        bool
 	noPath        bool
+	testPost      bool
 	noCombo       bool
 	sequential    bool
 	parallelDOM   bool
@@ -168,6 +169,8 @@ func newRootCmd() *cobra.Command {
 		"beyond reconnaissance, go on to send attack payloads and verify execution with the browser. it exposes the scanner's fingerprint, recommended only on your own environment")
 	fs.BoolVar(&f.noHeaders, "no-headers", false,
 		"do not use request headers such as Referer and User-Agent as injection points")
+	fs.BoolVar(&f.testPost, "test-post", false,
+		"test write requests too (POST forms, JSON endpoints). off by default: the probe is harmless, but the form really is submitted")
 
 	fs.IntVar(&f.maxHosts, "max-hosts", 40, "how many hosts a wildcard scan fetches at most, taken in discovery order")
 	fs.IntVar(&f.pagesPerHost, "pages-per-host", 40, "how many pages a wildcard scan fetches at most per host, 0 means unlimited")
@@ -271,6 +274,9 @@ func buildConfig(args []string, f *flags) (*config.Config, error) {
 	cfg.Timeout = f.timeout
 	cfg.Cookies = f.cookie
 	cfg.TestHeaders = !f.noHeaders
+	// Read-only unless asked otherwise. --stored has to submit forms to plant its seeds, so it
+	// implies --test-post.
+	cfg.ReadOnly = !f.testPost && !f.stored
 	cfg.EnableStored = f.stored
 	cfg.TestPath = !f.noPath
 	cfg.TestCombo = !f.noCombo

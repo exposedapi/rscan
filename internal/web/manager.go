@@ -660,6 +660,9 @@ func buildScanConfig(req ScanRequest) (*config.Config, engine.Options, error) {
 	// data into the target system. Both are things that should be asked for explicitly on the command
 	// line (--confirm / --stored), not be a checkbox in the UI.
 	cfg.EnableStored = false
+	// Same reasoning for POST forms: probing one submits it, which writes to the target. The UI is
+	// always read-only; --test-post exists on the command line only.
+	cfg.ReadOnly = true
 	cfg.VerifyExec = !req.NoBrowser
 	cfg.EnableDOM = !req.NoBrowser
 

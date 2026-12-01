@@ -388,6 +388,10 @@ type CrawlLedger struct {
 	// keyword (logout, delete and the like), with at most 20 samples attached.
 	Dangerous     int               `json:"dangerous,omitempty"`
 	DangerSamples []DangerousSample `json:"danger_samples,omitempty"`
+	// ReadOnlySkipped is the number of distinct write requests (POST forms, JSON bodies) that were
+	// not tested because the scan is read-only, with at most 20 samples attached.
+	ReadOnlySkipped int      `json:"read_only_skipped,omitempty"`
+	ReadOnlySamples []string `json:"read_only_samples,omitempty"`
 	// The next few are the numbers of URLs held back by each cap, the same numbers as the
 	// same-named fields in Coverage.
 	PageCapped  int `json:"page_capped,omitempty"`

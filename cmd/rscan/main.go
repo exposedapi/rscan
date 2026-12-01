@@ -470,7 +470,7 @@ func (s *cliSink) ScanProgress(ev scanner.Event) {
 	if ev.Total == 0 {
 		total = "   ?"
 	}
-	fmt.Fprintf(os.Stderr, "  [%4d/%s] %-4s %-58s %-18s %s\n",
+	fmt.Fprintf(os.Stderr, "  [%4d/%s] %-4s %-58s %-26s %s\n",
 		ev.Done, total, ev.Method, ev.URL, truncParam(ev.Param), ev.Result)
 }
 
@@ -782,10 +782,13 @@ func readURLFile(path string) ([]string, error) {
 
 // truncParam shortens a parameter name to keep the progress lines aligned.
 func truncParam(s string) string {
-	if len(s) <= 18 {
+	// Counting runes, not bytes: a parameter name on the target can be non-ASCII, and slicing by
+	// byte would cut a character in half and print a broken glyph.
+	r := []rune(s)
+	if len(r) <= 26 {
 		return s
 	}
-	return s[:15] + "..."
+	return string(r[:23]) + "..."
 }
 
 // shortenTarget shortens a URL to fit a single terminal line.

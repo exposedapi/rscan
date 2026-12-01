@@ -20,7 +20,12 @@ const angleProbe = "<x>"
 var htmlSinks = map[string]bool{
 	"innerHTML": true, "outerHTML": true, "insertAdjacentHTML": true,
 	"document.write": true, "document.writeln": true,
-	"DOMParser.parseFromString": true, "Range.createContextualFragment": true,
+	// The Range sink is spelled the way internal/verify/hook.go reports it, which is the bare
+	// method name: wrapFn(Range.prototype, "createContextualFragment", "createContextualFragment", 0).
+	// It used to be keyed "Range.createContextualFragment", which no label ever matches, so this
+	// entry was dead -- the sink fell through to the generic payload tail with no quote breakout,
+	// and needsAngle was false for it so the angle-bracket gate never applied either.
+	"DOMParser.parseFromString": true, "createContextualFragment": true,
 	"iframe.srcdoc": true, "setAttribute:srcdoc": true, "setHTML": true,
 	"shadowRoot.innerHTML": true,
 	"jQuery.html":          true, "jQuery.append": true, "jQuery.prepend": true,

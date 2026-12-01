@@ -80,7 +80,7 @@ func TestAngleSurvived(t *testing.T) {
 func TestNeedsAngleOnlyCoversHTMLSinks(t *testing.T) {
 	for _, s := range []string{
 		"innerHTML", "outerHTML", "insertAdjacentHTML", "document.write",
-		"DOMParser.parseFromString", "Range.createContextualFragment",
+		"DOMParser.parseFromString", "createContextualFragment",
 		"iframe.srcdoc", "jQuery.html",
 	} {
 		if !needsAngle(s) {

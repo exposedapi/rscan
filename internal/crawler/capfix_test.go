@@ -134,6 +134,7 @@ func TestHostEntriesRaisedKeepsDefaultEntries(t *testing.T) {
 // Following both pieces of advice from the panel (per-host + total) together, not one of the entries
 // the default adopted may be lost either, and no cap is hit any more.
 func TestHostAdviceFollowedKeepsDefaultsAndStopsTruncating(t *testing.T) {
+	wktNeedsOwnHosts(t)
 	apex, hosts := capShapeHosts(t, 30, capNewsAndAreas(12, 8))
 	def, dc := capRun(t, apex, hosts, nil, 100)
 	adv := dc.CapAdvice()
@@ -162,6 +163,7 @@ func TestHostAdviceFollowedKeepsDefaultsAndStopsTruncating(t *testing.T) {
 // 30 hosts with 25 candidates each that all differ: the default per-host 15 -> 450 entries pressed
 // down to 300 by the total of 300; after the per-host is raised to 25, 750 are needed.
 func TestHostAdviceIsJointlySufficient(t *testing.T) {
+	wktNeedsOwnHosts(t)
 	apex, hosts := capShapeHosts(t, 30, func(o string) []string {
 		var locs []string
 		for j := 0; j < 25; j++ {
@@ -213,6 +215,7 @@ func TestHostAdviceWarnsTotalBeforeItBinds(t *testing.T) {
 // 20 hosts with 60 candidates each, Pages per host 50 (half of it 25): the default 20 x 15 = 300;
 // after raising it to 25, 500.
 func TestHostAdviceIsClampedByPagesPerHost(t *testing.T) {
+	wktNeedsOwnHosts(t)
 	apex, hosts := capShapeHosts(t, 20, func(o string) []string {
 		var locs []string
 		for j := 0; j < 60; j++ {
@@ -245,6 +248,7 @@ func TestHostAdviceIsClampedByPagesPerHost(t *testing.T) {
 // writes the default values out explicitly, and a host whose candidates do not exceed the default
 // slots still keeps document order (the new logic did not switch it to round-robin).
 func TestHostEntriesDefaultOrderUnchanged(t *testing.T) {
+	wktNeedsOwnHosts(t)
 	apex := wktHostSite(t, nil, nil)
 	var hosts []*wktSite
 	for i := 0; i < 6; i++ {
@@ -433,6 +437,7 @@ func TestHostKeepOrder(t *testing.T) {
 // 18 hosts with 15 entries each and a budget of thirty thousand -> the default adopts only 150
 // entries, the advice is 270, and filling in 270 still yields only 150.
 func TestHostTotalAdviceWorksUnderSmallBudget(t *testing.T) {
+	wktNeedsOwnHosts(t)
 	for _, tc := range []struct {
 		name         string
 		hosts        int

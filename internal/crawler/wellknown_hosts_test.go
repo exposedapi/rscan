@@ -143,6 +143,7 @@ func TestDiscoveredHostRequestCostIsBounded(t *testing.T) {
 // one long queue and leave the crawl blank for minutes, nor may dozens of connections all be
 // opened at once.
 func TestDiscoveredHostsAreReadConcurrentlyAndBounded(t *testing.T) {
+	wktNeedsOwnHosts(t)
 	var inflight, peak atomic.Int32
 	slow := func(t *testing.T) *wktSite {
 		return newWktSite(t, func(w http.ResponseWriter, r *http.Request, o string) {
@@ -238,6 +239,7 @@ func TestDiscoveredHostSeedsAreSampledByFirstSegment(t *testing.T) {
 // At most 300 entries in all, split evenly by round-robin: with more hosts each gets fewer, but
 // nobody is eaten out by the ones that come first.
 func TestDiscoveredSeedsTotalCapIsFair(t *testing.T) {
+	wktNeedsOwnHosts(t)
 	apex := wktHostSite(t, nil, nil)
 	var hosts []*wktSite
 	for i := 0; i < 30; i++ {
@@ -557,6 +559,7 @@ func TestDiscoveredHostsReportProgress(t *testing.T) {
 // An entry the target origin already adopted is not adopted again when a discovered host's
 // sitemap lists it once more, and does not waste the host's quota.
 func TestDiscoveredSeedsSkipWhatTargetAlreadyAdopted(t *testing.T) {
+	wktNeedsOwnHosts(t)
 	apex := wktAdminSite(t)
 	h := newWktSite(t, func(w http.ResponseWriter, r *http.Request, o string) {
 		switch r.URL.Path {

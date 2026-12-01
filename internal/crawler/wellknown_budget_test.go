@@ -83,6 +83,7 @@ func wktWellKnownHits(hosts []*wktSite) (total, hostsRead int) {
 // Those numbers are the floor after the fix: when the budget is tight this step would rather read
 // nothing than eat the crawl's share.
 func TestDiscoveredPhaseDoesNotStarveCrawlAtSmallBudget(t *testing.T) {
+	wktNeedsOwnHosts(t)
 	apex, hosts, seedURLs := wktStarveFixture(t, 40)
 
 	for _, tc := range []struct {
@@ -134,6 +135,7 @@ func TestDiscoveredPhaseDoesNotStarveCrawlAtSmallBudget(t *testing.T) {
 // /exp/ on each) are all fetched.
 // The same holds when there is no budget limit (MaxRequests <= 0).
 func TestDiscoveredPhaseIsUnchangedAtDefaultBudget(t *testing.T) {
+	wktNeedsOwnHosts(t)
 	apex, hosts, seedURLs := wktStarveFixture(t, 40)
 
 	for _, budget := range []int{config.DefaultMaxRequests, 0} {
@@ -178,6 +180,7 @@ func TestDiscoveredPhaseIsUnchangedAtDefaultBudget(t *testing.T) {
 // The share at budget 3000 is 60, and 3 each only fits 20 hosts: the first 20 are read (in
 // SeedURLs order), the rest are not.
 func TestDiscoveredPhaseScalesToTheBudgetShare(t *testing.T) {
+	wktNeedsOwnHosts(t)
 	apex, hosts, seedURLs := wktStarveFixture(t, 40)
 
 	for _, tc := range []struct {

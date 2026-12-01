@@ -516,6 +516,7 @@ func perHostCount(seeds []string) map[string]int {
 // entries per discovered host: 15 by default; raised to 30 it takes 30 (half of the per-host page count 100,
 // i.e. 50, does not hold it down).
 func TestHostEntriesRaisedTakesEffect(t *testing.T) {
+	wktNeedsOwnHosts(t)
 	apex, hosts := capHostFixture(t, 3, 40)
 	tune := func(_ *config.Config, c *Crawler) { c.MaxPagesPerHost = 100 }
 
@@ -559,6 +560,7 @@ func TestHostEntriesRaisedTakesEffect(t *testing.T) {
 // total entries across discovered hosts: 300 by default (30 hosts x 15 = 450 held down to 300); raised to
 // 450 everything is adopted.
 func TestHostEntriesTotalRaisedTakesEffect(t *testing.T) {
+	wktNeedsOwnHosts(t)
 	apex, hosts := capHostFixture(t, 30, 15) // exactly 15 candidates each, only the total cap holds anything back
 	tune := func(_ *config.Config, c *Crawler) { c.MaxPagesPerHost = 100 }
 

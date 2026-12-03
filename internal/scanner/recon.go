@@ -3,6 +3,7 @@ package scanner
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 
@@ -67,6 +68,15 @@ type reconResult struct {
 	// were classed as "encoded" and the report gave 0 findings, while a sizeable part of
 	// them were in fact just parameters with a length limit that truncated the probe.
 	partial bool
+	// unexamined means reflection sites still worth probing were left unprobed because the
+	// per-point sequence budget ran out, so "there is no way through" was never established for
+	// all of them.
+	//
+	// It is kept apart from partial for the same reason partial is kept apart from "encoded":
+	// filing it under "the protection did its job" would be a safety verdict about sites nobody
+	// looked at. The reason differs from partial's, though -- the probe came back whole, the
+	// asking simply stopped -- so it says so in its own words and only shares the total.
+	unexamined bool
 	// rateLimited means the probing of this injection point received a rate limited
 	// response (HTTP 429, or a 503 carrying Retry-After) and still did not establish
 	// "injectable": the verdict is "inconclusive", not "no reflection" and not
@@ -158,6 +168,8 @@ func describeRecon(r reconResult) string {
 		return fmt.Sprintf("injectable (reflected at %d sites)", r.reflected)
 	case r.partial:
 		return fmt.Sprintf("reflected, but the probe did not come back in full (%d sites)", r.reflected)
+	case r.unexamined:
+		return fmt.Sprintf("reflected, and not every site could be checked within the probe budget (%d sites)", r.reflected)
 	default:
 		return fmt.Sprintf("reflected but encoded (%d sites)", r.reflected)
 	}
@@ -244,8 +256,8 @@ func (s *Scanner) probePointCore(ctx context.Context, p *model.InjectionPoint, r
 	// to exploit rather than the first one met -- when the same value appears both in an
 	// href attribute and in a JS string, the latter is far easier to exploit, and
 	// reporting the former makes people underestimate the risk.
-	best := bestSurvival(survs)
-	if best == nil {
+	cands := rankSurvivals(survs)
+	if len(cands) == 0 {
 		// The full probe did not establish "exploitable". First tell the two cases apart:
 		// the probe was truncated (we did not see clearly) or the characters really were
 		// encoded (the protection did its job).
@@ -258,44 +270,18 @@ func (s *Scanner) probePointCore(ctx context.Context, p *model.InjectionPoint, r
 				s.Stats.ShortProbes.Add(1)
 			}
 			if payload.Feasible(cand.Context, cand.Quote, cand) {
-				best = cand
+				cands = append(cands, cand)
 			} else if len(unresolvedChars(cand)) > 0 {
 				out.partial = true
 			}
 		}
 	}
-	if best != nil {
-		// If the verdict rests entirely on one particular string of characters, first
-		// confirm that string really can pass through verbatim.
-		//
-		// Character-by-character probing cannot see this: the probe inserts a delimiter
-		// between every character, so those characters never appear adjacent, while the
-		// protection is perfectly free to watch only for the adjacent string.
-		// The OpenerRedirect on cafe.example.com measured exactly like that -- < > / each
-		// survived one by one, but the server blocks </script specifically, and turns <
-		// into &lt; the moment it appears. The only way out there was precisely
-		// </script>, so that "High" could not in fact be exploited.
-		//
-		// The neutralising forms differ completely from site to site, too: for the same
-		// </script, one portal's community site turns it into &lt;/script, the sm
-		// parameter on its search site into </script, and dtm_source on the same site
-		// into <\/script. The last of those is especially sneaky -- < and / each survive
-		// when probed on their own, and only joined up does a backslash get inserted.
-		// Tag names are the same: one and the same site blocks <img yet lets <svg
-		// through. So the only option is to ask one at a time.
-		if seqs := needsSeqChecks(best); len(seqs) > 0 {
-			s.confirmSeqs(ctx, p, best, seqs)
-			if !payload.Feasible(best.Context, best.Quote, best) {
-				// The sequence did not pass through, the way out is cut off. Fall back and
-				// handle it as "reflected but no way through".
-				best = nil
-			}
-		}
-	}
+	best, unasked := s.settleCandidate(ctx, p, survs, cands)
+	out.unexamined = unasked
 	if best != nil {
 		out.feasible = true
 		s.recordRecon(p, req, best, len(survs))
-	} else if cand := mostPromising(survs); cand != nil {
+	} else {
 		// Reflections with no way through need their details kept too.
 		//
 		// Writing only "reflected but encoded" in the report is not enough -- one scan of
@@ -304,13 +290,28 @@ func (s *Scanner) probePointCore(ctx context.Context, p *model.InjectionPoint, r
 		// into, there is no way to judge whether the protection really did its job or
 		// whether we are missing some exploitation path.
 		// It goes down the Verbose channel so it does not disturb normal output.
-		blocked := ""
-		if bs := cand.BlockedSeqs(); len(bs) > 0 {
-			blocked = "  blocked sequences: " + strings.Join(bs, ", ")
+		//
+		// The sites named are the ones the walk actually condemned: those carrying a sequence
+		// refusal measured at themselves. This used to name mostPromising(survs) instead, which
+		// ranks on the context alone and over every reflection rather than the exploitable ones,
+		// so the site printed was often not the site measured -- its blocked-sequence list came
+		// out empty while the refusal that decided the verdict was never shown. That line is how
+		// the multi-reflection false negative was spotted from the outside, so it has to describe
+		// the reflection the verdict came from. It falls back to mostPromising when no sequence
+		// was refused anywhere, which is the ordinary "the characters are simply encoded" case.
+		named := 0
+		for _, sv := range cands {
+			if len(sv.BlockedSeqs()) == 0 {
+				continue
+			}
+			s.noteNoWayThrough(p, sv)
+			named++
 		}
-		s.Verbose("  [no way through] %s %s  context=%s  kept=%q  filtered: %s%s",
-			p.Base.Method, shortURL(effectiveURL(p.Base)), cand.Context,
-			cand.KeptString(), cand.FilteredString(), blocked)
+		if named == 0 {
+			if cand := mostPromising(survs); cand != nil {
+				s.noteNoWayThrough(p, cand)
+			}
+		}
 	}
 	// The verdict is filed away for the later combo analysis to reuse.
 	//
@@ -339,10 +340,11 @@ func (s *Scanner) probePointCore(ctx context.Context, p *model.InjectionPoint, r
 		// follow-up that never got asked, so it says nothing about whether the protection
 		// did its job. It counts neither as "protection holds" nor as "did not come back
 		// in full"; probePoint records it as inconclusive.
-	case out.partial:
-		// The probe did not come back in full, and some characters still have no verdict.
-		// This is not "protection holds"; only a separate count lets the report state
-		// clearly "how many we did not see".
+	case out.partial, out.unexamined:
+		// Either the probe did not come back in full, so some characters still have no
+		// verdict, or sites that were still worth probing were left unasked when the
+		// per-point sequence budget ran out. Neither is "protection holds"; only a
+		// separate count lets the report state clearly "how many we did not see".
 		s.Stats.PointsPartial.Add(1)
 	default:
 		// Everything that needed asking was asked, and the required characters really are
@@ -381,11 +383,120 @@ func contextRank(c model.Context) int {
 	return 9
 }
 
-// bestSurvival picks the easiest to exploit out of several reflection sites.
-func bestSurvival(survs []detect.Survival) *detect.Survival {
-	var best *detect.Survival
-	bestScore := 1 << 30
+// noteNoWayThrough writes one reflection site's details down the Verbose channel, including what
+// each character came back as and which sequences were refused at that site.
+func (s *Scanner) noteNoWayThrough(p *model.InjectionPoint, sv *detect.Survival) {
+	blocked := ""
+	if bs := sv.BlockedSeqs(); len(bs) > 0 {
+		blocked = "  blocked sequences: " + strings.Join(bs, ", ")
+	}
+	s.Verbose("  [no way through] %s %s  context=%s  kept=%q  filtered: %s%s",
+		p.Base.Method, shortURL(effectiveURL(p.Base)), sv.Context,
+		sv.KeptString(), sv.FilteredString(), blocked)
+}
 
+// maxSeqProbesPerPoint caps how many sequence-confirming attempts one injection point may cost.
+//
+// Each one is a request. Before the ranking preferred sites that need nothing confirmed, there was
+// only ever one, because there was only ever one candidate; now the ranking puts the sites that
+// need no confirmation first, so the second attempt is reached only when every site worth
+// reporting rests on a sequence and the first bet was lost. Two is enough to tell "this one string
+// is filtered here" from "the server strips these strings everywhere": after two sites have
+// refused, a third is unlikely to answer differently, and the budget matters more.
+const maxSeqProbesPerPoint = 2
+
+// settleCandidate decides which reflection site the report should speak about.
+//
+// If the verdict at a site rests entirely on one particular string of characters, that string is
+// first confirmed to pass through verbatim.
+//
+// Character-by-character probing cannot see this: the probe inserts a delimiter between every
+// character, so those characters never appear adjacent, while the protection is perfectly free to
+// watch only for the adjacent string. The OpenerRedirect on cafe.example.com measured exactly like
+// that -- < > / each survived one by one, but the server blocks </script specifically, and turns <
+// into &lt; the moment it appears. The only way out there was precisely </script>, so that "High"
+// could not in fact be exploited.
+//
+// The neutralising forms differ completely from site to site, too: for the same </script, one
+// portal's community site turns it into &lt;/script, the sm parameter on its search site into
+// </script, and dtm_source on the same site into <\/script. The last of those is especially sneaky
+// -- < and / each survive when probed on their own, and only joined up does a backslash get
+// inserted. Tag names are the same: one and the same site blocks <img yet lets <svg through. So the
+// only option is to ask one at a time.
+//
+// What is new here is what happens when the answer is no. A sequence being filtered cuts off the
+// way out of ONE reflection site; it says nothing about the others. This used to drop the whole
+// injection point, which is how a parameter reflected five times in one page -- two of those times
+// directly exploitable -- was reported as properly escaped: the leader's bet was lost and nobody
+// asked the rest. Now the ranking is walked, and a site is only given up on once the sequence it
+// needs has actually been refused at that site.
+// The second return value says the walk ran out of budget with sites still worth asking about.
+// The caller has to keep that apart from "every site was asked and refused": the two look the
+// same from here -- no site settled -- and only one of them is a statement about the protection.
+func (s *Scanner) settleCandidate(ctx context.Context, p *model.InjectionPoint, survs []detect.Survival, cands []*detect.Survival) (*detect.Survival, bool) {
+	spent, unasked := 0, false
+	for _, sv := range cands {
+		seqs := needsSeqChecks(sv)
+		if len(seqs) == 0 {
+			return sv, false // nothing rests on an unconfirmed string, so there is nothing to ask
+		}
+		if spent >= maxSeqProbesPerPoint {
+			// No budget left to settle this one. A site further down that needs nothing
+			// confirmed is still free, so keep walking rather than stopping here -- but
+			// remember that this one was never asked, so that nothing downstream reads the
+			// silence as a clean bill of health.
+			unasked = true
+			continue
+		}
+		s.confirmSeqs(ctx, p, survs, sv, seqs)
+		spent++
+		if payload.Feasible(sv.Context, sv.Quote, sv) {
+			return sv, false
+		}
+		// The sequence did not pass through at this site and the way out there is cut off. The
+		// next site is a different place with its own escaping, so it gets its own turn.
+	}
+	return nil, unasked
+}
+
+// survivalScore rates a reflection site; the lower the number, the more worth reporting.
+//
+// The context sets the order of magnitude, and the two refinements inside it are deliberately
+// worth less than one rank step: they add up to 7 at most against a step of 10, so neither can
+// ever promote a site past a context that is genuinely closer to code execution. Among sites that
+// were previously scored exactly the same, they decide; anything the old scoring already put in
+// order stays in that order.
+func survivalScore(sv *detect.Survival) int {
+	score := contextRank(sv.Context) * 10
+	// one that works in the direct form is more worth reporting than one that only
+	// works by encoding its way around
+	if !payload.FeasibleTier(sv.Context, sv.Quote, sv, payload.TierDirect) {
+		score += 5
+	}
+	// A site exploitable on what has already been measured outranks one that still rests on a
+	// sequence nobody has asked about yet.
+	//
+	// This is the half of the reported false negative that the anchor fix does not cover. One
+	// parameter came back in two JS strings: the first with its quote escaped, so the only way out
+	// was </script><svg onload=...; the second with nothing escaped at all, where closing the
+	// quote is enough. Both are CtxScriptString and both work in the direct form, so both scored
+	// 10, and the tie went to whichever came first in the page -- the one whose exploitability was
+	// still a bet. Lose that bet and the whole injection point was dropped, the free one along
+	// with it. Preferring the site that needs nothing confirmed costs no request, reports the
+	// stronger finding, and leaves the bet to be taken only when there is nothing better.
+	if !seqFree(sv) {
+		score += 2
+	}
+	return score
+}
+
+// rankSurvivals returns every exploitable reflection site, the most worth reporting first.
+//
+// All of them, not just the winner: a sequence check can still knock the leader out, and when it
+// does the point is not safe, it is exploitable at the next site down. Returning the whole ranking
+// is what lets the caller go on to the next one instead of discarding the parameter.
+func rankSurvivals(survs []detect.Survival) []*detect.Survival {
+	var out []*detect.Survival
 	for i := range survs {
 		sv := &survs[i]
 		// No longer skipped just because "the probe did not come back in full".
@@ -403,17 +514,29 @@ func bestSurvival(survs []detect.Survival) *detect.Survival {
 		if !payload.Feasible(sv.Context, sv.Quote, sv) {
 			continue
 		}
-		score := contextRank(sv.Context) * 10
-		// one that works in the direct form is more worth reporting than one that only
-		// works by encoding its way around
-		if !payload.FeasibleTier(sv.Context, sv.Quote, sv, payload.TierDirect) {
-			score += 5
-		}
-		if score < bestScore {
-			bestScore, best = score, sv
-		}
+		out = append(out, sv)
 	}
-	return best
+	// The score is worked out once per site rather than inside the comparison. Both halves of it
+	// walk the whole template table, and seqFree builds a map as it goes, so letting the sort call
+	// it O(n log n) times would be paying for the same answer over and over.
+	score := make(map[*detect.Survival]int, len(out))
+	for _, sv := range out {
+		score[sv] = survivalScore(sv)
+	}
+	// A stable sort, so that document order stays the tie-break of last resort and two runs
+	// against the same page report the same site.
+	sort.SliceStable(out, func(i, j int) bool {
+		return score[out[i]] < score[out[j]]
+	})
+	return out
+}
+
+// bestSurvival picks the easiest to exploit out of several reflection sites.
+func bestSurvival(survs []detect.Survival) *detect.Survival {
+	if c := rankSurvivals(survs); len(c) > 0 {
+		return c[0]
+	}
+	return nil
 }
 
 // recordRecon records one reconnaissance verdict.

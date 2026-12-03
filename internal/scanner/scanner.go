@@ -45,7 +45,11 @@ type Stats struct {
 	Escalations    atomic.Int64 // times a block escalated to the evasion tier
 	ShortProbes    atomic.Int64 // times short probes were sent as a follow-up because the probe was truncated
 	SeqProbes      atomic.Int64 // times an inert probe was sent as a follow-up to confirm whether a multi-character sequence gets through
-	PointsPartial  atomic.Int64 // injection points that reflect, but whose probe did not come back in full, so the verdict is unreliable
+	// PointsPartial is the number of injection points that reflect but whose verdict is
+	// unreliable: the probe did not come back in full, so some characters have no verdict, or a
+	// site still worth probing was left unasked when the per-point sequence budget ran out.
+	// Either way it is not "protection holds", which is what the separate count is for.
+	PointsPartial atomic.Int64
 	// ProbesInconclusive is the number of injection points that are inconclusive because the target
 	// is rate limiting (HTTP 429, or a 503 carrying Retry-After): they are neither "no reflection"
 	// nor "protection holds". AuxInconclusive is the number of times auxiliary probes

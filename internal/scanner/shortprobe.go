@@ -128,9 +128,14 @@ func pickMatching(survs []detect.Survival, want model.Context) *detect.Survival 
 
 // mostPromising picks out the reflection site most worth a follow-up from a group of them.
 //
-// The basis for the choice is how hard the context is to exploit, identical to bestSurvival -- the
-// same value may land both in a link attribute and in a JS string, and the latter is closer to code
-// execution, so the follow-up should be spent on it first.
+// The basis for the choice is how hard the context is to exploit, the same contextRank that leads
+// survivalScore -- the same value may land both in a link attribute and in a JS string, and the
+// latter is closer to code execution, so the follow-up should be spent on it first.
+//
+// Only the rank, not the whole score: this is reached when no site is exploitable yet, so the
+// refinements survivalScore adds on top (does the direct form work, does it rest on an unconfirmed
+// sequence) are answers about a payload that cannot be built at all, and say nothing here. Which
+// characters are still unaccounted for is what decides the follow-up, and that is the caller's job.
 func mostPromising(survs []detect.Survival) *detect.Survival {
 	var best *detect.Survival
 	rank := 1 << 30

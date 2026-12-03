@@ -266,7 +266,7 @@ func (s *Scanner) probePointCore(ctx context.Context, p *model.InjectionPoint, r
 		// sites, and without the follow-up a whole batch of injection points that should
 		// have been reported is thrown away as "protection holds".
 		if cand := mostPromising(survs); cand != nil && !cand.Complete {
-			if s.fillWithShortProbes(ctx, p, cand) {
+			if s.fillWithShortProbes(ctx, p, survs, cand) {
 				s.Stats.ShortProbes.Add(1)
 			}
 			if payload.Feasible(cand.Context, cand.Quote, cand) {

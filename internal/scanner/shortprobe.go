@@ -54,7 +54,7 @@ func unresolvedChars(sv *detect.Survival) []byte {
 // It is called only when the full probe did not come back whole, and it fills in only the characters
 // still missing -- the fewer are missing, the fewer follow-up requests are needed.
 // It returns whether any new conclusion was filled in.
-func (s *Scanner) fillWithShortProbes(ctx context.Context, p *model.InjectionPoint, sv *detect.Survival) bool {
+func (s *Scanner) fillWithShortProbes(ctx context.Context, p *model.InjectionPoint, survs []detect.Survival, sv *detect.Survival) bool {
 	missing := map[byte]bool{}
 	for _, c := range unresolvedChars(sv) {
 		missing[c] = true
@@ -87,8 +87,8 @@ func (s *Scanner) fillWithShortProbes(ctx context.Context, p *model.InjectionPoi
 		if err != nil || resp.Blocked || !resp.IsHTML() {
 			continue
 		}
-		survs := pr.Inspect(resp.Text())
-		best := pickMatching(survs, sv.Context)
+		got := pr.Inspect(resp.Text())
+		best := pickMatching(got, sv, ordinalOf(survs, sv), len(survs))
 		if best == nil {
 			continue
 		}
@@ -104,24 +104,42 @@ func (s *Scanner) fillWithShortProbes(ctx context.Context, p *model.InjectionPoi
 	return gained
 }
 
-// pickMatching picks out the one reflection site with the same context from a group of them.
+// pickMatching picks out, from the copies a follow-up probe came back as, the one that is the same
+// reflection site as sv.
 //
 // The same parameter may reflect in several places. The follow-up has to pick the same syntactic
-// position back, or another site's escaping rules get pinned wrongly on this one. When no site with
-// the same context is found, it falls back to the first complete one.
-func pickMatching(survs []detect.Survival, want model.Context) *detect.Survival {
+// position back, or another site's escaping rules get pinned wrongly on this one -- and here that
+// is not a mislabelling but a rewrite: fillWithShortProbes copies the chosen copy's Raw and Kept
+// straight into sv, so a copy picked wrongly hands sv another site's answers about the very
+// characters the verdict turns on. Whichever way the two sites differ, the result is wrong: a
+// stricter sibling buries a real finding, a laxer one invents one.
+//
+// It used to take the first copy with a matching context, falling back to the first complete copy
+// and then to the first copy of all. Those fallbacks are the clearest part of the problem -- the
+// last two hand over a copy from a context nobody asked for -- but matching on the context alone
+// is not enough either, because a page may well put the same parameter in two JS strings and
+// escape them differently, which is exactly the shape of the bug this went in with.
+//
+// So the copy is identified the way the sequence probe identifies it: by the ordinal while the
+// copy count is unchanged, checked against the shape of the place, and otherwise by that shape
+// alone when it picks out exactly one. ord and total describe sv's position in the first probe's
+// results. Nothing is returned when the copy cannot be told from its siblings, and the caller then
+// leaves those characters unresolved, which is what the "we did not see clearly" count is for.
+func pickMatching(survs []detect.Survival, sv *detect.Survival, ord, total int) *detect.Survival {
+	same := func(i int) bool {
+		return sameSite(sv, survs[i].Context, survs[i].TagName, survs[i].AttrName, survs[i].Quote)
+	}
+	if len(survs) == total && ord >= 0 && ord < len(survs) && same(ord) {
+		return &survs[ord]
+	}
+	hit, n := -1, 0
 	for i := range survs {
-		if survs[i].Context == want {
-			return &survs[i]
+		if same(i) {
+			hit, n = i, n+1
 		}
 	}
-	for i := range survs {
-		if survs[i].Complete {
-			return &survs[i]
-		}
-	}
-	if len(survs) > 0 {
-		return &survs[0]
+	if n == 1 {
+		return &survs[hit]
 	}
 	return nil
 }

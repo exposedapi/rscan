@@ -142,8 +142,7 @@ func seqAnchor(body string, starts []int, sv *detect.Survival, ord, total int) (
 	}
 	same := func(k int) bool {
 		r := byOffset[starts[k]]
-		return r != nil && r.Context == sv.Context && r.TagName == sv.TagName &&
-			r.AttrName == sv.AttrName && r.Quote == sv.Quote
+		return r != nil && sameSite(sv, r.Context, r.TagName, r.AttrName, r.Quote)
 	}
 
 	if len(starts) == total && ord >= 0 && ord < len(starts) && same(ord) {
@@ -159,6 +158,18 @@ func seqAnchor(body string, starts []int, sv *detect.Survival, ord, total int) (
 		return starts[hit], hit, true
 	}
 	return 0, 0, false
+}
+
+// sameSite reports whether a copy found in a follow-up response sits in the same kind of place as
+// the copy a verdict is about.
+//
+// The shape of the place is all there is to go on. A follow-up probe is a separate request
+// carrying a different value, so nothing positional carries over -- not the offset, and not the
+// surrounding bytes. The context, the host tag, the attribute and the quote do, because they come
+// from the template rather than from the value.
+func sameSite(sv *detect.Survival, ctx model.Context, tag, attr string, quote byte) bool {
+	return sv != nil && ctx == sv.Context && tag == sv.TagName &&
+		attr == sv.AttrName && quote == sv.Quote
 }
 
 // ordinalOf returns the position of sv among survs, counted the same way the sequence probe counts
